@@ -80,6 +80,14 @@ namespace MultiTerminal.StartScreen
         public event EventHandler JustClaudeRequested;
 
         /// <summary>
+        /// Raised when the user clicks "Launch Monitor" (task a54d93bd): a terminal whose job is to
+        /// watch other terminals read-only. It launches with no project, like Just Claude, and asks in
+        /// chat who to watch — there is deliberately no target picker, because the useful part of that
+        /// conversation is what to REPORT, which a checkbox list cannot capture.
+        /// </summary>
+        public event EventHandler LaunchMonitorRequested;
+
+        /// <summary>
         /// Raised when the user clicks a project card's trash button. Carries the project ID.
         /// TerminalDocument forwards it to MainForm, which confirms (native MessageBox) and runs
         /// the canonical <c>MessageBroker.DeleteProject</c>, then refreshes the start screen.
@@ -358,6 +366,10 @@ namespace MultiTerminal.StartScreen
 
                     case "just_claude":
                         JustClaudeRequested?.Invoke(this, EventArgs.Empty);
+                        break;
+
+                    case "launch_monitor":
+                        LaunchMonitorRequested?.Invoke(this, EventArgs.Empty);
                         break;
 
                     case "open_powershell":

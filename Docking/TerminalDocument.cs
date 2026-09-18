@@ -223,6 +223,9 @@ namespace MultiTerminal.Docking
         /// </summary>
         public event EventHandler StartScreenJustClaudeRequested;
 
+        /// <summary>Home's "Launch Monitor" (task a54d93bd), forwarded to MainForm.</summary>
+        public event EventHandler StartScreenLaunchMonitorRequested;
+
         /// <summary>
         /// Forwarded from StartScreenControl: user clicked a project card's trash button.
         /// Carries the project ID. MainForm confirms and runs the canonical broker delete,
@@ -899,6 +902,7 @@ namespace MultiTerminal.Docking
             _startScreen.OpenPowerShellRequested += (s, e) => StartScreenOpenPowerShellRequested?.Invoke(this, e);
             _startScreen.NewProjectRequested += (s, e) => StartScreenNewProjectRequested?.Invoke(this, e);
             _startScreen.JustClaudeRequested += (s, e) => StartScreenJustClaudeRequested?.Invoke(this, e);
+            _startScreen.LaunchMonitorRequested += (s, e) => StartScreenLaunchMonitorRequested?.Invoke(this, e);
             _startScreen.ProjectDeleteRequested += (s, id) => StartScreenProjectDeleteRequested?.Invoke(this, id);
             Controls.Add(_startScreen);
             _startScreen.BringToFront();
@@ -1208,7 +1212,7 @@ namespace MultiTerminal.Docking
         /// <param name="isTeamLead">Whether this terminal is a team lead (sets MULTITERMINAL_TEAM_LEAD env var)</param>
         /// <param name="gatewayProfile">MCP Gateway profile name (sets MCP_GATEWAY_PROFILE env var)</param>
         /// <param name="taskWorktreePath">Per-task worktree path resolved from the active task (sets MULTITERMINAL_TASK_WORKTREE env var). Empty when no task worktree is in play.</param>
-        public void StartTerminal(string workingDirectory = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null)
+        public void StartTerminal(string workingDirectory = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, MultiTerminal.Terminal.TerminalLaunchKind launchKind = MultiTerminal.Terminal.TerminalLaunchKind.Normal)
         {
             _debugLogService?.Info("TerminalDocument.StartTerminal", $"===== START =====");
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"workingDirectory: '{workingDirectory ?? "null"}'");
@@ -1221,7 +1225,7 @@ namespace MultiTerminal.Docking
 
             // The tab's role label, from the SAME resolver that decides MULTITERMINAL_PROJECT_PM for this
             // launch (task ad7f6721) — so a tab can never advertise a role the session-start hook withheld.
-            _terminalRole = MultiTerminal.Terminal.TerminalRoles.Resolve(projectId, spawnerName);
+            _terminalRole = MultiTerminal.Terminal.TerminalRoles.Resolve(projectId, spawnerName, launchKind);
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"terminalRole: '{_terminalRole}'");
 
             // Hide start screen before launching the shell
@@ -1283,7 +1287,7 @@ namespace MultiTerminal.Docking
             // the SWAPDIAG REGISTER lines to detect a doc↔docId cross. Remove after root cause.
             _debugLogService?.Info("SWAPDIAG",
                 $"LAUNCH inst={InstanceId} docId={_docId} name='{terminalName}' projectId='{projectId}' dir='{workingDirectory}'");
-            _terminal.Start(workingDirectory, _docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, _launchNonce);
+            _terminal.Start(workingDirectory, _docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, _launchNonce, launchKind);
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"_terminal.Start returned");
 
             // Update status bar after terminal starts
