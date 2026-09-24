@@ -208,7 +208,7 @@ namespace MultiTerminal.Services
         /// </summary>
         /// <exception cref="InvalidOperationException">Thrown when HEAD is detached or
         /// on a task branch — i.e. not a usable trunk to fork from.</exception>
-        private static async Task<string> ResolveTrunkAsync(string repoRoot)
+        internal static async Task<string> ResolveTrunkAsync(string repoRoot)
         {
             var (exitCode, stdout, stderr) = await GitExec.RunAsync(
                 repoRoot, "rev-parse", "--abbrev-ref", "HEAD").ConfigureAwait(false);
@@ -252,7 +252,7 @@ namespace MultiTerminal.Services
         // No CA3003 pragma needed (unlike the path-touching helpers below): this method
         // runs a git subprocess and string-manipulates its stdout — it performs no
         // filesystem path operation on caller-supplied input.
-        private static async Task<string> ResolveMainCheckoutRootAsync(string repoRoot)
+        internal static async Task<string> ResolveMainCheckoutRootAsync(string repoRoot)
         {
             var (exitCode, stdout, stderr) = await GitExec.RunAsync(
                 repoRoot, "rev-parse", "--path-format=absolute", "--git-common-dir").ConfigureAwait(false);
@@ -638,7 +638,7 @@ namespace MultiTerminal.Services
         // names are a hardcoded literal allowlist. Path.Combine outputs are not
         // user-supplied path text. Same trust model as CreateForTaskAsync above.
 #pragma warning disable CA3003
-        private static void SeedVendoredArtifacts(string repoRoot, string worktreePath)
+        internal static void SeedVendoredArtifacts(string repoRoot, string worktreePath)
         {
             string[] seedDirs = { "tools" };
             foreach (string dir in seedDirs)

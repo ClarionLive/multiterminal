@@ -1166,6 +1166,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               description: "The helper's job. Handed over as ONE prompt that the helper collects itself (get_my_spawn_job) within seconds of booting; the 120s elsewhere is the give-up bound, not the expected wait. Line breaks are kept. Optional — without it the helper boots and waits, idle, for someone to tell it what to do.",
             },
+            branch: {
+              type: "string",
+              description: "Optional: give the helper its OWN git worktree on this branch, e.g. \"task/w5-s\". MultiTerminal creates the worktree under <repo>/.claude/worktrees/ (or reuses one that is ALREADY ON this branch; any other existing tree is refused), and the helper starts with its cwd inside it and MULTITERMINAL_TASK_WORKTREE set to it. The repository comes from workingDir or projectId, one of which is then required. Nothing is ever removed: after merging the branch, remove the worktree yourself (git worktree remove).",
+            },
+            worktree: {
+              type: "string",
+              description: "Optional worktree NAME (one segment, no slashes) under .claude/worktrees/. Defaults to the branch's last segment (\"task/w5-s\" -> \"w5-s\"). Requires branch.",
+            },
+            baseRef: {
+              type: "string",
+              description: "Optional commit, tag or branch a NEW branch starts at, e.g. \"ef3b7ff\". Default: the main checkout's current branch. If the branch already exists, baseRef is a check instead: the spawn is refused unless the branch contains it. Requires branch.",
+            },
           },
           required: ["agentName", "spawnerName"],
         },
@@ -4047,6 +4059,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           initialPrompt: args.initialPrompt || null,
           spawnerName: String(args.spawnerName).trim(),
           model: args.model ? String(args.model).trim() : null,
+          // Task dbb3165a: the helper's own worktree. The server validates and refuses; nothing to check here.
+          branch: args.branch || null,
+          worktree: args.worktree || null,
+          baseRef: args.baseRef || null,
         }, API_TIMEOUT_MS, spawnerNonce ? { "X-MultiTerminal-Launch-Nonce": spawnerNonce } : null);
 
         // What the API's success means: the PANE exists and its identity is registered. The helper
@@ -4058,6 +4074,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         let text = `🪟 Pane created for helper "${spawned.terminalName}" (docId ${spawned.docId}), spawner: ${spawner}. NOT booted yet.\n`;
         if (renamed) {
           text += `⚠️ "${spawned.requestedName}" was already held on this MultiTerminal, so the helper is registered as "${spawned.terminalName}" — use THAT name from here on.\n`;
+        }
+        if (spawned.worktree) {
+          const wt = spawned.worktree;
+          const how = !wt.createdWorktree
+            ? "reused (it was already on this branch)"
+            : wt.createdBranch ? "created, with a new branch" : "created from the existing branch";
+          text += `🌳 Worktree ${how}: ${wt.path} on ${wt.branch} at ${wt.headCommit ? String(wt.headCommit).slice(0, 7) : "(unknown commit)"}. The helper starts inside it. Remove it yourself after merging (git worktree remove).\n`;
         }
         text += args.initialPrompt
           ? `Its job (${String(args.initialPrompt).length} chars) is held until the helper collects it as its first action — expect that within seconds of it booting, NOT minutes. If it has not collected the job within 120s, a spawn_failed message lands in your inbox (get_inbox), and in the Owner's inbox if your spawnerName is not a live terminal.\n`

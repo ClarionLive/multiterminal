@@ -13,18 +13,20 @@ namespace MultiTerminal.MCPServer.Services
     {
         /// <summary>
         /// Callback to spawn a new ConPTY terminal.
-        /// Parameters: (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel).
+        /// Parameters: (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel, helperWorktreePath).
         /// requestedModel is spawn_helper's optional model (ticket b0d2f090); null means the project's or
         /// the global helper model. A name the model allow-pattern rejects is refused with an error and no pane.
         /// spawnerDocId is the pane the caller's launch nonce PROVED, or null (ticket c8ee0eec: a helper
         /// in a folder no project owns inherits that pane's Claude profile); spawnerName is only what
         /// the caller said its name was.
+        /// helperWorktreePath (task dbb3165a) is null, or a worktree SpawnController already made: the helper
+        /// starts inside it, while workingDir stays the repository the project and launch command come from.
         /// Returns: (success, docId, errorMessage, terminalName) — terminalName is the identity the
         /// broker ACTUALLY registered (task 77d1182f): a requested name that was already held comes
         /// back suffixed ("Name-2"), so callers must report and address the returned name, not the
         /// one they asked for.
         /// </summary>
-        public Func<string, string, string, string, string, string, string, Task<(bool success, string docId, string error, string terminalName)>> OnSpawnRequested { get; set; }
+        public Func<string, string, string, string, string, string, string, string, Task<(bool success, string docId, string error, string terminalName)>> OnSpawnRequested { get; set; }
 
         /// <summary>
         /// Callback to spawn a headless AgentProcess.
@@ -87,7 +89,8 @@ namespace MultiTerminal.MCPServer.Services
             string initialPrompt,
             string spawnerName,
             string spawnerDocId = null,
-            string requestedModel = null)
+            string requestedModel = null,
+            string helperWorktreePath = null)
         {
             if (OnSpawnRequested == null)
             {
@@ -117,7 +120,7 @@ namespace MultiTerminal.MCPServer.Services
 
             try
             {
-                var result = await OnSpawnRequested(agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel);
+                var result = await OnSpawnRequested(agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel, helperWorktreePath);
                 return result;
             }
             catch (Exception ex)

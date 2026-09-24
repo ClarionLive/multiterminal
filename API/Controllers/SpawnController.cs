@@ -146,6 +146,24 @@ namespace MultiTerminal.API.Controllers
             // profile (ticket c8ee0eec), and used again below for close_helper.
             var provenSpawner = _broker?.GetConnectedPaneByLaunchNonce(launchNonce);
 
+            // The helper's own worktree (task dbb3165a), made BEFORE the pane so a refusal spawns nothing.
+            // Reused only when it is already on the requested branch; see HelperWorktreeProvisioner.
+            HelperWorktreeResult worktree = null;
+            bool wantsWorktree = !string.IsNullOrWhiteSpace(request.Branch)
+                || !string.IsNullOrWhiteSpace(request.Worktree)
+                || !string.IsNullOrWhiteSpace(request.BaseRef);
+            if (wantsWorktree)
+            {
+                if (string.IsNullOrWhiteSpace(request.Branch))
+                    return Problem(detail: "branch is required when worktree or baseRef is given.", statusCode: 400);
+                if (string.IsNullOrWhiteSpace(workingDir))
+                    return Problem(detail: "A worktree needs a repository: pass workingDir or projectId.", statusCode: 400);
+
+                worktree = await HelperWorktreeProvisioner.ProvisionAsync(workingDir, request.Branch, request.Worktree, request.BaseRef);
+                if (!worktree.Success)
+                    return Problem(detail: worktree.Error, statusCode: 400);
+            }
+
             var (success, docId, error, terminalName) = await _spawnService.SpawnTeammateAsync(
                 agentName,
                 agentType: null,
@@ -153,10 +171,17 @@ namespace MultiTerminal.API.Controllers
                 initialPrompt: initialPrompt,
                 spawnerName: spawnerName,
                 spawnerDocId: provenSpawner?.DocId,
-                requestedModel: requestedModel);
+                requestedModel: requestedModel,
+                helperWorktreePath: worktree?.WorktreePath);
 
             if (!success)
-                return Problem(detail: error, statusCode: 400);
+            {
+                // Say what was left behind: the worktree is kept, and a retry with the same branch reuses it.
+                string kept = worktree != null && worktree.CreatedWorktree
+                    ? $" The worktree {worktree.WorktreePath} (branch {worktree.Branch}) was created and kept; spawning again with the same branch reuses it."
+                    : string.Empty;
+                return Problem(detail: error + kept, statusCode: 400);
+            }
 
             // Remember which PANE asked, for close_helper (task 7f389704). The spawner is taken from the
             // caller's launch nonce, never from spawnerName, which is whatever the caller typed. No nonce
@@ -196,6 +221,17 @@ namespace MultiTerminal.API.Controllers
                 requestedName = agentName,
                 docId,
                 closableBySpawner,
+
+                // Null when no worktree was asked for. The helper's shell starts inside worktree.path, and
+                // MULTITERMINAL_TASK_WORKTREE is set to it.
+                worktree = worktree == null ? null : new
+                {
+                    path = worktree.WorktreePath,
+                    branch = worktree.Branch,
+                    headCommit = worktree.HeadCommit,
+                    createdWorktree = worktree.CreatedWorktree,
+                    createdBranch = worktree.CreatedBranch,
+                },
                 ready = false,
                 readiness = "pane created; the helper boots and the plugin's SessionStart hook registers it in ~10-30s — it is messageable once list_terminals shows it with a channel port",
             });
@@ -376,6 +412,22 @@ namespace MultiTerminal.API.Controllers
         /// and creates no pane.
         /// </summary>
         public string Model { get; set; }
+
+        /// <summary>
+        /// Optional (task dbb3165a): the branch the helper works on. When set, MT creates (or reuses, only if
+        /// it is already on this branch) a worktree under <c>.claude/worktrees/</c> and starts the helper
+        /// inside it. Needs <see cref="WorkingDir"/> or <see cref="ProjectId"/> to name the repository.
+        /// </summary>
+        public string Branch { get; set; }
+
+        /// <summary>Optional worktree NAME under <c>.claude/worktrees/</c>; defaults to the branch's last segment.</summary>
+        public string Worktree { get; set; }
+
+        /// <summary>
+        /// Optional commit-ish a NEW branch starts at (default: the main checkout's branch). For a branch that
+        /// already exists it is a check instead: the branch must contain it.
+        /// </summary>
+        public string BaseRef { get; set; }
     }
 
     public class CloseSpawnedTerminalRequest
