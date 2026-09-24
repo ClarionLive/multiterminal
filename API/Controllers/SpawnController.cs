@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using MultiTerminal.MCPServer.Services;
@@ -16,12 +17,14 @@ namespace MultiTerminal.API.Controllers
         private readonly SpawnService _spawnService;
         private readonly ProjectDatabase _projectDatabase;
         private readonly MessageBroker _broker;
+        private readonly BriefBlockStore _briefBlocks;
 
-        public SpawnController(SpawnService spawnService, ProjectDatabase projectDatabase, MessageBroker broker)
+        public SpawnController(SpawnService spawnService, ProjectDatabase projectDatabase, MessageBroker broker, BriefBlockStore briefBlocks = null)
         {
             _spawnService = spawnService;
             _projectDatabase = projectDatabase;
             _broker = broker;
+            _briefBlocks = briefBlocks;
         }
 
         /// <summary>
@@ -146,6 +149,28 @@ namespace MultiTerminal.API.Controllers
             // profile (ticket c8ee0eec), and used again below for close_helper.
             var provenSpawner = _broker?.GetConnectedPaneByLaunchNonce(launchNonce);
 
+            // Brief blocks (task 744d5641): {{block:name}} / {{block:name@N}} are replaced with the saved text
+            // HERE, at spawn, not when the helper collects. So an unknown block or an oversized result is
+            // refused before any pane or worktree exists, and the helper gets exactly the text the spawner
+            // was told about. The typed brief keeps its 16,000 cap above; the expanded one has its own.
+            string briefProjectId = !string.IsNullOrWhiteSpace(request.ProjectId) ? request.ProjectId.Trim() : request.BriefProjectId?.Trim();
+            BriefBlockExpansion expansion = null;
+            if (initialPrompt != null && BriefBlockExpander.HasReferences(initialPrompt))
+            {
+                if (string.IsNullOrEmpty(briefProjectId))
+                    return Problem(detail: "initialPrompt references brief blocks ({{block:...}}) but no project was given to look them up in: pass projectId or briefProjectId.", statusCode: 400);
+                if (_briefBlocks == null)
+                    return Problem(detail: "Brief blocks are not available on this MultiTerminal, so {{block:...}} references cannot be expanded.", statusCode: 503);
+
+                expansion = BriefBlockExpander.Expand(initialPrompt, (name, version) => _briefBlocks.Get(briefProjectId, name, version));
+                if (!expansion.Success)
+                    return Problem(detail: $"initialPrompt references brief blocks that do not exist in project '{briefProjectId}': {string.Join(", ", expansion.Missing)}. Nothing was spawned. list_brief_blocks shows what is saved.", statusCode: 400);
+                if (expansion.Text.Length > MaxExpandedPromptChars)
+                    return Problem(detail: $"initialPrompt is {expansion.Text.Length} chars once its brief blocks are expanded; the limit is {MaxExpandedPromptChars}. Nothing was spawned.", statusCode: 400);
+
+                initialPrompt = expansion.Text;
+            }
+
             // The helper's own worktree (task dbb3165a), made BEFORE the pane so a refusal spawns nothing.
             // Reused only when it is already on the requested branch; see HelperWorktreeProvisioner.
             HelperWorktreeResult worktree = null;
@@ -216,6 +241,9 @@ namespace MultiTerminal.API.Controllers
             // So get_active_worktree can answer for this helper, which has a worktree but no active task.
             _spawnService.HelperWorktrees.Record(docId, worktree?.WorktreePath, worktree?.Branch);
 
+            // Which block versions this helper was given, so a later save can tell it (task 744d5641).
+            _spawnService.BlockUsage.Record(docId, terminalName, briefProjectId, expansion?.Used);
+
             // What "success" means here (pipeline Run 1, cross-model adversary): the PANE exists and
             // MT has pre-registered the identity. The helper itself has NOT booted — claude has not
             // started, the plugin's SessionStart hook has not run, and there is no channel port yet.
@@ -254,6 +282,12 @@ namespace MultiTerminal.API.Controllers
                     createdBranch = worktree.CreatedBranch,
                     warning = worktree.Warning,
                 },
+
+                // The block versions expanded into the job; empty when it referenced none.
+                briefBlocks = expansion == null
+                    ? Array.Empty<object>()
+                    : expansion.Used.Select(u => (object)new { name = u.Name, version = u.Version }).ToArray(),
+                jobChars = initialPrompt?.Length ?? 0,
                 ready = false,
                 readiness = "pane created; the helper boots and the plugin's SessionStart hook registers it in ~10-30s — it is messageable once list_terminals shows it with a channel port",
             });
@@ -406,6 +440,13 @@ namespace MultiTerminal.API.Controllers
 
         /// <summary>Upper bound on <see cref="SpawnTerminalRequest.InitialPrompt"/>, in characters.</summary>
         internal const int MaxInitialPromptChars = 16_000;
+
+        /// <summary>
+        /// Upper bound on the job AFTER its brief blocks are expanded (task 744d5641): four full blocks' worth.
+        /// Separate from <see cref="MaxInitialPromptChars"/> so a shared block no longer eats the typed brief's
+        /// budget, while an expanded job is still bounded.
+        /// </summary>
+        internal const int MaxExpandedPromptChars = 64_000;
     }
 
     public class SpawnTerminalRequest
@@ -456,6 +497,13 @@ namespace MultiTerminal.API.Controllers
         /// already exists it is a check instead: the branch must contain it.
         /// </summary>
         public string BaseRef { get; set; }
+
+        /// <summary>
+        /// Optional (task 744d5641): the project whose brief blocks <c>{{block:name}}</c> in
+        /// <see cref="InitialPrompt"/> refer to. <see cref="ProjectId"/> wins when both are given. spawn_helper
+        /// fills it with the caller's own project.
+        /// </summary>
+        public string BriefProjectId { get; set; }
     }
 
     public class CloseSpawnedTerminalRequest

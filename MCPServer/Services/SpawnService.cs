@@ -56,6 +56,13 @@ namespace MultiTerminal.MCPServer.Services
         public HelperWorktreeRegistry HelperWorktrees { get; } = new HelperWorktreeRegistry();
 
         /// <summary>
+        /// Which helper pane's job was expanded from which brief block versions (task 744d5641): SpawnController
+        /// records into it, BriefBlocksController reads it to tell helpers a block changed, and MainForm forgets
+        /// a pane when it leaves the dock.
+        /// </summary>
+        public BriefBlockUsageRegistry BlockUsage { get; } = new BriefBlockUsageRegistry();
+
+        /// <summary>
         /// Callback that closes a terminal pane by DocId, set by MainForm (task 7f389704). It closes the
         /// pane exactly as clicking its tab's ✕ does, which kills the pane's process tree. Returns
         /// whether a pane with that DocId was open. Authorization is the caller's job, not this one's.

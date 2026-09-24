@@ -181,6 +181,7 @@ namespace MultiTerminal.API
                 builder.Services.AddSingleton<MultiTerminal.Services.VersioningService>();
                 builder.Services.AddSingleton<MultiTerminal.Services.ChangelogService>();
                 builder.Services.AddSingleton<MultiTerminal.Services.ProjectDatabase>();
+                builder.Services.AddSingleton<MultiTerminal.Services.BriefBlockStore>(); // task 744d5641: SpawnController + BriefBlocksController
                 builder.Services.AddSingleton<MultiTerminal.Services.ProjectContextService>();
                 builder.Services.AddSingleton<MultiTerminal.Services.ProjectJsonMigrationService>();
                 builder.Services.AddSingleton<MultiTerminal.Services.McpConfigService>();

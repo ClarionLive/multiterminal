@@ -1164,7 +1164,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             initialPrompt: {
               type: "string",
-              description: "The helper's job. Handed over as ONE prompt that the helper collects itself (get_my_spawn_job) within seconds of booting; the 120s elsewhere is the give-up bound, not the expected wait. Line breaks are kept. Optional — without it the helper boots and waits, idle, for someone to tell it what to do.",
+              description: "The helper's job. Handed over as ONE prompt that the helper collects itself (get_my_spawn_job) within seconds of booting; the 120s elsewhere is the give-up bound, not the expected wait. Line breaks are kept. Optional — without it the helper boots and waits, idle, for someone to tell it what to do. May contain {{block:name}} / {{block:name@N}} references to saved brief blocks (save_brief_block): they are replaced with the block text at spawn, an unknown block refuses the spawn, and the expanded job may be up to 64,000 chars (the text you type is still capped at 16,000).",
+            },
+            briefProjectId: {
+              type: "string",
+              description: "Optional: the project whose brief blocks the {{block:...}} references name. Defaults to projectId if given, else your terminal's project.",
             },
             branch: {
               type: "string",
@@ -1206,6 +1210,44 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
           },
           required: ["terminalName"],
+        },
+      },
+      {
+        name: "save_brief_block",
+        description: "Save a named BRIEF BLOCK for spawn_helper jobs: text you would otherwise paste into every helper's brief (standing rules, build/test commands, reporting protocol). Reference it from a spawn_helper initialPrompt as {{block:name}} (latest version) or {{block:name@3}} (a pinned version); MultiTerminal replaces the reference with the block's text when the helper is spawned.\n\nEvery save is a NEW VERSION; old versions are kept unchanged, so a helper spawned earlier still has the text it was given. Blocks belong to a project (default: yours). Names: lowercase letters, digits, '.', '_', '-'. Content: at most 16,000 chars.\n\nnotifyHelpers:true also sends the new text, as a message, to every helper that was spawned with an OLDER version of this block and is still open (it is sent from you, so updatedBy must be your own terminal name). The result lists who was told and who was not, and why. Without it, the result still lists the helpers on an older version, so you can decide.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Block name, e.g. \"standing-rules\". Lowercase letters, digits, '.', '_', '-'." },
+            content: { type: "string", description: "The block's full text (max 16,000 chars). Line breaks are kept." },
+            updatedBy: { type: "string", description: "YOUR terminal name. Recorded with the version, and the sender of any notices." },
+            projectId: { type: "string", description: "Project the block belongs to. Optional; defaults to your terminal's project." },
+            notifyHelpers: { type: "boolean", description: "Send the new text to open helpers spawned with an older version. Default false." },
+          },
+          required: ["name", "content", "updatedBy"],
+        },
+      },
+      {
+        name: "list_brief_blocks",
+        description: "List the brief blocks saved for a project (the latest version of each, with a short preview). Reference one from a spawn_helper initialPrompt as {{block:name}}.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            projectId: { type: "string", description: "Optional; defaults to your terminal's project." },
+          },
+        },
+      },
+      {
+        name: "get_brief_block",
+        description: "Read one brief block's full text: the latest version, or a given one.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Block name." },
+            version: { type: "number", description: "Optional version number; omitted means the latest." },
+            projectId: { type: "string", description: "Optional; defaults to your terminal's project." },
+          },
+          required: ["name"],
         },
       },
       {
@@ -4073,6 +4115,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           worktree: args.worktree || null,
           worktreePath: args.worktreePath || null,
           baseRef: args.baseRef || null,
+          // Task 744d5641: where {{block:...}} references are looked up. Only resolved when the job has one,
+          // so a spawn without blocks never waits on project resolution.
+          briefProjectId: args.briefProjectId
+            || (args.initialPrompt && /\{\{block:/.test(String(args.initialPrompt)) ? await resolveProjectId() : null),
         }, API_TIMEOUT_MS, spawnerNonce ? { "X-MultiTerminal-Launch-Nonce": spawnerNonce } : null);
 
         // What the API's success means: the PANE exists and its identity is registered. The helper
@@ -4093,8 +4139,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           text += `🌳 Worktree ${how}: ${wt.path} on ${wt.branch} at ${wt.headCommit ? String(wt.headCommit).slice(0, 7) : "(unknown commit)"}. The helper starts inside it. Remove it yourself after merging (git worktree remove).\n`;
           if (wt.warning) text += `⚠️ ${wt.warning}\n`;
         }
+        if (Array.isArray(spawned.briefBlocks) && spawned.briefBlocks.length) {
+          text += `📎 Brief blocks expanded into the job: ${spawned.briefBlocks.map((b) => `${b.name}@${b.version}`).join(", ")} (${spawned.jobChars} chars in all).\n`;
+        }
         text += args.initialPrompt
-          ? `Its job (${String(args.initialPrompt).length} chars) is held until the helper collects it as its first action — expect that within seconds of it booting, NOT minutes. If it has not collected the job within 120s, a spawn_failed message lands in your inbox (get_inbox), and in the Owner's inbox if your spawnerName is not a live terminal.\n`
+          ? `Its job (${spawned.jobChars || String(args.initialPrompt).length} chars) is held until the helper collects it as its first action — expect that within seconds of it booting, NOT minutes. If it has not collected the job within 120s, a spawn_failed message lands in your inbox (get_inbox), and in the Owner's inbox if your spawnerName is not a live terminal.\n`
           : `No initialPrompt given — it will boot and sit idle until told what to do.\n`;
         text += `${spawned.readiness || "It is messageable once list_terminals shows it with a channel port (~10-30s)"}; then send_message to "${spawned.terminalName}".`;
         text += spawned.closableBySpawner
@@ -4213,6 +4262,69 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         );
         return {
           content: [{ type: "text", text: `🗙 Closed helper "${r.terminalName}" (docId ${r.docId}). Its pane is gone and its process has ended.` }],
+        };
+      }
+
+      case "save_brief_block": {
+        // Task 744d5641. The project defaults to the caller's own, so a PM never has to look its id up.
+        const projectId = args.projectId || await resolveProjectId();
+        if (!projectId) {
+          return {
+            content: [{ type: "text", text: "❌ No project: this terminal's project could not be resolved. Pass projectId." }],
+            isError: true,
+          };
+        }
+        const r = await apiCall("/api/brief-blocks", "POST", {
+          projectId,
+          name: args.name,
+          content: args.content,
+          updatedBy: args.updatedBy,
+          notifyHelpers: args.notifyHelpers === true,
+        });
+        let text = `📎 Saved brief block "${r.name}" version ${r.version} (${r.chars} chars) in project ${r.projectId}. Reference it as {{block:${r.name}}}.\n`;
+        const older = r.helpersOnOlderVersion || [];
+        if (args.notifyHelpers === true) {
+          if (r.notified.length) text += `Told: ${r.notified.map((n) => `${n.helper} (had v${n.versionHeld})`).join(", ")}.\n`;
+          if (r.notNotified.length) text += `⚠️ NOT told: ${r.notNotified.map((n) => `${n.helper} (v${n.versionHeld}: ${n.reason})`).join("; ")}.\n`;
+          if (!r.notified.length && !r.notNotified.length) text += "No open helper was spawned with an older version.\n";
+        } else if (older.length) {
+          text += `Helpers still on an older version (not told; pass notifyHelpers:true to send them the new text): ${older.map((n) => `${n.helper} (v${n.versionHeld})`).join(", ")}.\n`;
+        }
+        return { content: [{ type: "text", text }] };
+      }
+
+      case "list_brief_blocks": {
+        const projectId = args.projectId || await resolveProjectId();
+        if (!projectId) {
+          return {
+            content: [{ type: "text", text: "❌ No project: this terminal's project could not be resolved. Pass projectId." }],
+            isError: true,
+          };
+        }
+        const r = await apiCall(`/api/brief-blocks?projectId=${encodeURIComponent(projectId)}`);
+        if (!r.blocks.length) {
+          return { content: [{ type: "text", text: `No brief blocks in project ${r.projectId}. save_brief_block creates one.` }] };
+        }
+        let text = `📎 Brief blocks in project ${r.projectId} (latest versions):\n`;
+        for (const b of r.blocks) {
+          text += `• {{block:${b.name}}} v${b.version}, ${b.chars} chars, by ${b.createdBy || "?"}: ${String(b.preview).replace(/\s+/g, " ")}\n`;
+        }
+        return { content: [{ type: "text", text }] };
+      }
+
+      case "get_brief_block": {
+        const projectId = args.projectId || await resolveProjectId();
+        if (!projectId) {
+          return {
+            content: [{ type: "text", text: "❌ No project: this terminal's project could not be resolved. Pass projectId." }],
+            isError: true,
+          };
+        }
+        let url = `/api/brief-blocks/${seg(projectId)}/${seg(args.name)}`;
+        if (args.version !== undefined && args.version !== null) url += `?version=${encodeURIComponent(args.version)}`;
+        const r = await apiCall(url);
+        return {
+          content: [{ type: "text", text: `📎 Brief block "${r.name}" v${r.version} (project ${r.projectId}, by ${r.createdBy || "?"}, ${r.createdUtc}):\n\n${r.content}` }],
         };
       }
 
