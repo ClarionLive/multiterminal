@@ -146,6 +146,8 @@ namespace MultiTerminal.Tests
         [InlineData("task/x", "..", null, "must be a single name")]
         [InlineData("task/x", "...", null, "must be a single name")]
         [InlineData("task/x", "trailing.", null, "must be a single name")]
+        [InlineData("task/x", "nul", null, "must be a single name")]
+        [InlineData("task/x", "COM1.txt", null, "must be a single name")]
         [InlineData("-x", null, null, "must not start with '-'")]
         [InlineData("task/x", null, "--output=pwned", "must not start with '-'")]
         [InlineData("bad..name", null, null, "is not a valid branch name")]
@@ -179,6 +181,41 @@ namespace MultiTerminal.Tests
             Assert.False(r.Success);
             Assert.Contains("is not a git worktree", r.Error, StringComparison.Ordinal);
             Assert.NotEqual(0, GitExit(_repo, "show-ref", "--verify", "--quiet", "refs/heads/task/empty"));
+        }
+
+        [Fact]
+        public async Task A_junction_at_claude_is_refused_and_nothing_is_created_behind_it()
+        {
+            string outside = Path.Combine(Path.GetTempPath(), $"mt_hwp_outside_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(outside);
+            try
+            {
+                var psi = new ProcessStartInfo("cmd.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+                psi.ArgumentList.Add("/c");
+                psi.ArgumentList.Add("mklink");
+                psi.ArgumentList.Add("/J");
+                psi.ArgumentList.Add(Path.Combine(_repo, ".claude"));
+                psi.ArgumentList.Add(outside);
+                using (var p = Process.Start(psi))
+                {
+                    p.StandardOutput.ReadToEnd();
+                    p.WaitForExit();
+                    Assert.True(p.ExitCode == 0, "could not create the junction this test needs");
+                }
+
+                var r = await HelperWorktreeProvisioner.ProvisionAsync(_repo, "task/linked", null, null);
+
+                Assert.False(r.Success);
+                Assert.Contains("junction or symbolic link", r.Error, StringComparison.Ordinal);
+                Assert.Empty(Directory.GetFileSystemEntries(outside));
+            }
+            finally
+            {
+                // Remove the junction itself first, so deleting the repo never follows it.
+                if (Directory.Exists(Path.Combine(_repo, ".claude")))
+                    Directory.Delete(Path.Combine(_repo, ".claude"));
+                Directory.Delete(outside, recursive: true);
+            }
         }
 
         [Fact]

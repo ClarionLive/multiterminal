@@ -57,8 +57,22 @@ namespace MultiTerminal.API.Controllers
                 // a worktree, and saying "none" would be a plausible wrong answer (pipeline Run 1, cross-model
                 // adversary). Looked up by the CONNECTED pane's DocId, so a later pane reusing the name does
                 // not inherit it. An active task, when there is one, still wins above.
+                //
+                // Project scope holds here too (pipeline Run 2, debugger + Codex): when projectId is given, the
+                // worktree is reported only if it belongs to that project's repository, either inside the
+                // project's path or with the project inside its repo. An unknown project matches nothing.
                 var pane = _broker.GetTerminal(agentName);
                 var helperWorktree = _spawnService?.HelperWorktrees.Get(pane?.DocId);
+                if (helperWorktree != null && !string.IsNullOrEmpty(projectId))
+                {
+                    string projectPath = _broker.GetProjectsList()?.Find(p => string.Equals(p.Id, projectId, StringComparison.Ordinal))?.Path;
+                    bool inProject = !string.IsNullOrEmpty(projectPath)
+                        && (MultiTerminal.Services.LaunchCommandBuilder.IsWithinRepo(helperWorktree.WorktreePath, projectPath)
+                            || MultiTerminal.Services.LaunchCommandBuilder.IsWithinRepo(projectPath, helperWorktree.RepoRoot));
+                    if (!inProject)
+                        helperWorktree = null;
+                }
+
                 if (helperWorktree != null)
                 {
                     return Ok(new

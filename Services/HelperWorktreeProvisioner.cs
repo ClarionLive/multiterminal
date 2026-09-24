@@ -55,6 +55,13 @@ namespace MultiTerminal.Services
         private static readonly Regex WorktreeNamePattern = new(@"^[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9_-])?$", RegexOptions.CultureInvariant);
 
         /// <summary>
+        /// Windows device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9), alone or with an extension, in any case.
+        /// Windows rewrites a path segment with one of these names to the device, the same class of silent
+        /// path change as a trailing dot (pipeline Run 2, debugger).
+        /// </summary>
+        private static readonly Regex ReservedDeviceName = new(@"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        /// <summary>
         /// Creates or reuses the helper's worktree. <paramref name="branch"/> is required;
         /// <paramref name="worktreeName"/> defaults to the branch's last path segment; <paramref name="baseRef"/>
         /// defaults to the main checkout's current branch, and is only used as a start point when the
@@ -83,7 +90,7 @@ namespace MultiTerminal.Services
 
             if (string.IsNullOrEmpty(worktreeName))
                 worktreeName = branch.Substring(branch.LastIndexOf('/') + 1);
-            if (!WorktreeNamePattern.IsMatch(worktreeName))
+            if (!WorktreeNamePattern.IsMatch(worktreeName) || ReservedDeviceName.IsMatch(worktreeName))
             {
                 return HelperWorktreeResult.Refused(
                     $"worktree '{worktreeName}' must be a single name (letters, digits, '.', '_', '-'; at most 64; not starting or ending with '.'), not a path. It is created under .claude/worktrees/.");
@@ -151,6 +158,15 @@ namespace MultiTerminal.Services
             // would have git populate a directory outside .claude/worktrees while the path still looks inside.
             if (Directory.Exists(worktreePath) || File.Exists(worktreePath))
                 return HelperWorktreeResult.Refused($"{worktreePath} already exists and is not a git worktree. Nothing was created.");
+
+            // The same redirect one or two levels up: if .claude or .claude/worktrees is itself a junction or
+            // symlink, the worktree lands wherever it points while every path check here still reads "inside"
+            // (pipeline Run 2, debugger). The path text is compared, not where links lead, so refuse links.
+            foreach (string parent in new[] { Path.Combine(mainRoot, ".claude"), Path.Combine(mainRoot, ".claude", "worktrees") })
+            {
+                if (Directory.Exists(parent) && (File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0)
+                    return HelperWorktreeResult.Refused($"{parent} is a junction or symbolic link, so a worktree under it could land outside the repository. Nothing was created.");
+            }
 
             bool branchExists = await ResolveCommitAsync(mainRoot, $"refs/heads/{branch}").ConfigureAwait(false) != null;
             if (branchExists)

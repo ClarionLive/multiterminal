@@ -62,6 +62,20 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
+        public void A_query_scoped_to_a_project_the_worktree_is_not_in_gets_no_worktree()
+        {
+            // The active-task path is project-scoped; the helper fallback must be too (pipeline Run 2).
+            using var broker = new MessageBroker();
+            broker.RegisterTerminal("Helper", docId: "DH", nonce: null);
+            var spawn = new SpawnService();
+            spawn.HelperWorktrees.Record("DH", WorktreePath, "task/w5-s");
+
+            var body = ((OkObjectResult)new WorktreesController(broker, spawn).GetActiveWorktree("Helper", projectId: "some-other-project")).Value;
+
+            Assert.Null(Read(body, "worktreePath"));
+        }
+
+        [Fact]
         public void A_later_pane_reusing_the_name_does_not_inherit_the_worktree()
         {
             using var broker = new MessageBroker();
