@@ -60,7 +60,12 @@ namespace MultiTerminal.Services
         /// defaults to the main checkout's current branch, and is only used as a start point when the
         /// branch does not exist yet (otherwise it is a check: the branch must contain it).
         /// </summary>
-        public static async Task<HelperWorktreeResult> ProvisionAsync(string? workingDir, string? branch, string? worktreeName, string? baseRef)
+        /// <param name="expectedPath">
+        /// Optional full path the caller expects the worktree at. When given, the request is refused unless it
+        /// is exactly where <paramref name="worktreeName"/> goes, so a path outside <c>.claude/worktrees</c> is
+        /// refused rather than quietly replaced with one inside it.
+        /// </param>
+        public static async Task<HelperWorktreeResult> ProvisionAsync(string? workingDir, string? branch, string? worktreeName, string? baseRef, string? expectedPath = null)
         {
             branch = branch?.Trim();
             worktreeName = worktreeName?.Trim();
@@ -109,6 +114,11 @@ namespace MultiTerminal.Services
             }
 
             string worktreePath = Path.Combine(mainRoot, ".claude", "worktrees", worktreeName);
+            if (!string.IsNullOrWhiteSpace(expectedPath)
+                && (!Path.IsPathFullyQualified(expectedPath.Trim()) || !SamePath(expectedPath.Trim(), worktreePath)))
+            {
+                return HelperWorktreeResult.Refused($"worktreePath '{expectedPath}' is not allowed: a helper's worktree is always {worktreePath}. Pass that path, or just the name '{worktreeName}'.");
+            }
 
             string? baseCommit = null;
             if (!string.IsNullOrEmpty(baseRef))

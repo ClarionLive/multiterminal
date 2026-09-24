@@ -57,7 +57,7 @@ test("spawn_helper handler calls the spawn endpoint and forwards the four fields
 test("spawn_helper offers and forwards branch/worktree/baseRef, and reports the worktree (task dbb3165a)", () => {
   const d = defBlock();
   const h = handlerBlock();
-  for (const field of ["branch", "worktree", "baseRef"]) {
+  for (const field of ["branch", "worktree", "worktreePath", "baseRef"]) {
     assert.ok(new RegExp(`\\n\\s+${field}: \\{`).test(d), `schema must declare '${field}'`);
     assert.ok(new RegExp(`\\b${field}: args\\.${field}\\b`).test(h), `handler must forward '${field}' from args`);
   }

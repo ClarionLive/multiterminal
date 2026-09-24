@@ -1168,11 +1168,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             branch: {
               type: "string",
-              description: "Optional: give the helper its OWN git worktree on this branch, e.g. \"task/w5-s\". MultiTerminal creates the worktree under <repo>/.claude/worktrees/ (or reuses one that is ALREADY ON this branch; any other existing tree is refused), and the helper starts with its cwd inside it and MULTITERMINAL_TASK_WORKTREE set to it. The repository comes from workingDir or projectId, one of which is then required. Nothing is ever removed: after merging the branch, remove the worktree yourself (git worktree remove).",
+              description: "Optional: give the helper its OWN git worktree on this branch, e.g. \"task/w5-s\". MultiTerminal creates the worktree under <repo>/.claude/worktrees/ (or reuses one that is ALREADY ON this branch; any other existing tree is refused), and the helper starts with its cwd inside it and MULTITERMINAL_TASK_WORKTREE set to it; get_active_worktree also reports it for the helper. The repository comes from workingDir or projectId, one of which is then required. Nothing is ever removed: after merging the branch, remove the worktree yourself (git worktree remove).",
             },
             worktree: {
               type: "string",
               description: "Optional worktree NAME (one segment, no slashes) under .claude/worktrees/. Defaults to the branch's last segment (\"task/w5-s\" -> \"w5-s\"). Requires branch.",
+            },
+            worktreePath: {
+              type: "string",
+              description: "Optional alternative to worktree: the full path. Accepted only when it is exactly <repo>/.claude/worktrees/<name>; any other path is refused, never moved. Requires branch.",
             },
             baseRef: {
               type: "string",
@@ -3999,8 +4003,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
 
         let text = `🌳 Active worktree for ${agentName}:\n`;
-        text += `  taskId:       ${result.taskId}\n`;
-        text += `  taskTitle:    ${result.taskTitle}\n`;
+        if (result.taskId) {
+          text += `  taskId:       ${result.taskId}\n`;
+          text += `  taskTitle:    ${result.taskTitle}\n`;
+        } else if (result.message) {
+          // Task dbb3165a: a helper spawned into its own worktree has one but no active task.
+          text += `  (${result.message})\n`;
+        }
         text += `  worktreePath: ${result.worktreePath}\n`;
         if (result.repoRoot) text += `  repoRoot:     ${result.repoRoot}\n`;
         if (result.branchName) text += `  branchName:   ${result.branchName}\n`;
@@ -4062,6 +4071,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           // Task dbb3165a: the helper's own worktree. The server validates and refuses; nothing to check here.
           branch: args.branch || null,
           worktree: args.worktree || null,
+          worktreePath: args.worktreePath || null,
           baseRef: args.baseRef || null,
         }, API_TIMEOUT_MS, spawnerNonce ? { "X-MultiTerminal-Launch-Nonce": spawnerNonce } : null);
 

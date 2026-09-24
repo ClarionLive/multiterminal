@@ -151,6 +151,7 @@ namespace MultiTerminal.API.Controllers
             HelperWorktreeResult worktree = null;
             bool wantsWorktree = !string.IsNullOrWhiteSpace(request.Branch)
                 || !string.IsNullOrWhiteSpace(request.Worktree)
+                || !string.IsNullOrWhiteSpace(request.WorktreePath)
                 || !string.IsNullOrWhiteSpace(request.BaseRef);
             if (wantsWorktree)
             {
@@ -164,7 +165,19 @@ namespace MultiTerminal.API.Controllers
                 if (agentName.Equals("Unassigned", StringComparison.OrdinalIgnoreCase) || agentName.StartsWith("Agent ", StringComparison.OrdinalIgnoreCase))
                     return Problem(detail: $"'{agentName}' cannot be a helper's name: it is a shared/temporary identity. Choose a distinct name.", statusCode: 400);
 
-                worktree = await HelperWorktreeProvisioner.ProvisionAsync(workingDir, request.Branch, request.Worktree, request.BaseRef);
+                // worktreePath is accepted as an alias for the name, and CHECKED rather than trusted: its last
+                // segment is the name, and the provisioner refuses it unless it is exactly where that name goes
+                // (pipeline Run 1, cross-model adversary: an unknown field used to be dropped silently).
+                string worktreeName = request.Worktree;
+                if (!string.IsNullOrWhiteSpace(request.WorktreePath))
+                {
+                    string fromPath = System.IO.Path.GetFileName(request.WorktreePath.Trim().TrimEnd('\\', '/'));
+                    if (!string.IsNullOrWhiteSpace(worktreeName) && !string.Equals(worktreeName.Trim(), fromPath, StringComparison.Ordinal))
+                        return Problem(detail: $"worktree '{worktreeName}' and worktreePath '{request.WorktreePath}' disagree; pass one of them.", statusCode: 400);
+                    worktreeName = fromPath;
+                }
+
+                worktree = await HelperWorktreeProvisioner.ProvisionAsync(workingDir, request.Branch, worktreeName, request.BaseRef, request.WorktreePath);
                 if (!worktree.Success)
                     return Problem(detail: worktree.Error, statusCode: 400);
             }
@@ -199,6 +212,9 @@ namespace MultiTerminal.API.Controllers
             // is the broker's row for the nonce-proven pane, not the typed spawnerName above.
             bool closableBySpawner = _spawnService.Panes.Record(
                 docId, terminalName, provenSpawner?.DocId, provenSpawner == null ? null : launchNonce, provenSpawner?.Name);
+
+            // So get_active_worktree can answer for this helper, which has a worktree but no active task.
+            _spawnService.HelperWorktrees.Record(docId, worktree?.WorktreePath, worktree?.Branch);
 
             // What "success" means here (pipeline Run 1, cross-model adversary): the PANE exists and
             // MT has pre-registered the identity. The helper itself has NOT booted — claude has not
@@ -428,6 +444,12 @@ namespace MultiTerminal.API.Controllers
 
         /// <summary>Optional worktree NAME under <c>.claude/worktrees/</c>; defaults to the branch's last segment.</summary>
         public string Worktree { get; set; }
+
+        /// <summary>
+        /// Optional alternative to <see cref="Worktree"/>: the full path. Accepted only when it is exactly
+        /// <c>&lt;main checkout&gt;/.claude/worktrees/&lt;name&gt;</c>; anything else is refused, not moved.
+        /// </summary>
+        public string WorktreePath { get; set; }
 
         /// <summary>
         /// Optional commit-ish a NEW branch starts at (default: the main checkout's branch). For a branch that

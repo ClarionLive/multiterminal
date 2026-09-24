@@ -73,6 +73,49 @@ namespace MultiTerminal.Tests
             Assert.Equal("task/w5-s", Read(wt, "branch"));
             Assert.Equal(_firstCommit, Read(wt, "headCommit"));
             Assert.Equal(true, Read(wt, "createdWorktree"));
+
+            // Recorded for get_active_worktree, under the pane the callback created.
+            Assert.Equal(reportedPath, seen.Service.HelperWorktrees.Get("doc-1")?.WorktreePath);
+        }
+
+        [Fact]
+        public async Task A_worktreePath_outside_claude_worktrees_is_refused_not_moved()
+        {
+            var (controller, seen) = Harness();
+
+            var result = await controller.SpawnTerminal(new SpawnTerminalRequest
+            {
+                AgentName = "Helper",
+                SpawnerName = "Alice",
+                WorkingDir = _repo,
+                Branch = "task/w5-s",
+                WorktreePath = Path.Combine(Path.GetTempPath(), "elsewhere", "w5-s"),
+            });
+
+            var problem = Assert.IsType<ObjectResult>(result);
+            Assert.Equal(400, problem.StatusCode);
+            Assert.Contains("is not allowed", ((ProblemDetails)problem.Value).Detail, StringComparison.Ordinal);
+            Assert.False(seen.Reached);
+            Assert.False(Directory.Exists(Path.Combine(_repo, ".claude")));
+        }
+
+        [Fact]
+        public async Task A_worktreePath_exactly_under_claude_worktrees_is_accepted()
+        {
+            var (controller, seen) = Harness();
+            string exact = Path.Combine(_repo, ".claude", "worktrees", "named-by-path");
+
+            var result = await controller.SpawnTerminal(new SpawnTerminalRequest
+            {
+                AgentName = "Helper",
+                SpawnerName = "Alice",
+                WorkingDir = _repo,
+                Branch = "task/w5-s",
+                WorktreePath = exact,
+            });
+
+            Assert.IsType<OkObjectResult>(result);
+            Assert.Equal(Path.GetFullPath(exact), Path.GetFullPath(seen.WorktreePath));
         }
 
         [Fact]
@@ -155,6 +198,8 @@ namespace MultiTerminal.Tests
             public string WorkingDir { get; set; }
 
             public string WorktreePath { get; set; }
+
+            public SpawnService Service { get; set; }
         }
 
         private static (SpawnController Controller, Seen Seen) Harness()
@@ -170,6 +215,7 @@ namespace MultiTerminal.Tests
                     return Task.FromResult((true, "doc-1", (string)null, agentName));
                 },
             };
+            seen.Service = service;
             return (new SpawnController(service, projectDatabase: null, broker: null), seen);
         }
 

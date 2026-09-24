@@ -49,6 +49,13 @@ namespace MultiTerminal.MCPServer.Services
         public SpawnedPaneRegistry Panes { get; } = new SpawnedPaneRegistry();
 
         /// <summary>
+        /// Which helper pane was spawned into which worktree (task dbb3165a): SpawnController records into it,
+        /// WorktreesController answers get_active_worktree from it for a helper with no active task, and
+        /// MainForm forgets a pane when it leaves the dock.
+        /// </summary>
+        public HelperWorktreeRegistry HelperWorktrees { get; } = new HelperWorktreeRegistry();
+
+        /// <summary>
         /// Callback that closes a terminal pane by DocId, set by MainForm (task 7f389704). It closes the
         /// pane exactly as clicking its tab's ✕ does, which kills the pane's process tree. Returns
         /// whether a pane with that DocId was open. Authorization is the caller's job, not this one's.
