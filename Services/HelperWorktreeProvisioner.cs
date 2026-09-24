@@ -15,7 +15,8 @@ namespace MultiTerminal.Services
         string? Branch,
         string? HeadCommit,
         bool CreatedWorktree,
-        bool CreatedBranch)
+        bool CreatedBranch,
+        string? Warning = null)
     {
         internal static HelperWorktreeResult Refused(string error) => new(false, error, null, null, null, false, false);
     }
@@ -46,11 +47,12 @@ namespace MultiTerminal.Services
     public static class HelperWorktreeProvisioner
     {
         /// <summary>
-        /// One path segment: letters, digits, dot, underscore, dash; at most 64 characters. The same shape
-        /// Claude Code's EnterWorktree accepts for a name. No separators, so the name cannot leave
-        /// <c>.claude/worktrees</c>.
+        /// One path segment: letters, digits, dot, underscore, dash; at most 64 characters, and it neither
+        /// starts nor ends with a dot. No separators, so the name cannot leave <c>.claude/worktrees</c>. The
+        /// dot rule is for Windows, which drops trailing dots from a path segment: "a." would be checked as
+        /// "a" but handed to git as "a.", and "..." would resolve to the worktrees folder itself.
         /// </summary>
-        private static readonly Regex WorktreeNamePattern = new(@"^[A-Za-z0-9._-]{1,64}$", RegexOptions.CultureInvariant);
+        private static readonly Regex WorktreeNamePattern = new(@"^[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9_-])?$", RegexOptions.CultureInvariant);
 
         /// <summary>
         /// Creates or reuses the helper's worktree. <paramref name="branch"/> is required;
@@ -65,24 +67,32 @@ namespace MultiTerminal.Services
             baseRef = baseRef?.Trim();
 
             if (string.IsNullOrEmpty(branch))
-                return HelperWorktreeResult.Refused("branch is required when a worktree is requested.");
+                return HelperWorktreeResult.Refused("branch is required when worktree or baseRef is given.");
 
-            // A leading dash would be read by git as an option in every command below.
+            // A leading dash would be read by git as an option in every command below. git's own checks refuse
+            // these too; this guard does not depend on every later command getting that right.
             if (branch.StartsWith('-'))
-                return HelperWorktreeResult.Refused($"'{branch}' is not a valid branch name.");
+                return HelperWorktreeResult.Refused($"branch '{branch}' must not start with '-'.");
             if (!string.IsNullOrEmpty(baseRef) && baseRef.StartsWith('-'))
-                return HelperWorktreeResult.Refused($"'{baseRef}' is not a valid baseRef.");
+                return HelperWorktreeResult.Refused($"baseRef '{baseRef}' must not start with '-'.");
 
             if (string.IsNullOrEmpty(worktreeName))
                 worktreeName = branch.Substring(branch.LastIndexOf('/') + 1);
-            if (!WorktreeNamePattern.IsMatch(worktreeName) || worktreeName == "." || worktreeName == "..")
+            if (!WorktreeNamePattern.IsMatch(worktreeName))
             {
                 return HelperWorktreeResult.Refused(
-                    $"worktree '{worktreeName}' must be a single name (letters, digits, '.', '_', '-'; at most 64), not a path. It is created under .claude/worktrees/.");
+                    $"worktree '{worktreeName}' must be a single name (letters, digits, '.', '_', '-'; at most 64; not starting or ending with '.'), not a path. It is created under .claude/worktrees/.");
             }
 
-            if (string.IsNullOrEmpty(workingDir) || !Directory.Exists(workingDir))
-                return HelperWorktreeResult.Refused($"workingDir '{workingDir}' does not exist, so there is no repository to make a worktree in.");
+            // The rule LaunchCommandBuilder.IsUsableProjectPath applies to the spawn's cwd, applied BEFORE git
+            // runs: a relative path would otherwise resolve against MultiTerminal's own directory, and a UNC
+            // path would reach a share. Stated here rather than called, so the CA3003 reasoning above covers it.
+            if (string.IsNullOrWhiteSpace(workingDir)
+                || !Path.IsPathFullyQualified(workingDir)
+                || workingDir.StartsWith(@"\\", StringComparison.Ordinal)
+                || workingDir.StartsWith("//", StringComparison.Ordinal)
+                || !Directory.Exists(workingDir))
+                return HelperWorktreeResult.Refused($"workingDir must be an absolute, local (non-UNC), existing directory: '{workingDir}'");
 
             var (formatExit, _, _) = await GitExec.RunAsync(workingDir, "check-ref-format", "--branch", branch).ConfigureAwait(false);
             if (formatExit != 0)
@@ -127,13 +137,15 @@ namespace MultiTerminal.Services
             if (isRegistered)
                 return await ReuseAsync(mainRoot, worktreePath, branch, registeredBranch, baseRef, baseCommit).ConfigureAwait(false);
 
-            if (Directory.Exists(worktreePath) && Directory.EnumerateFileSystemEntries(worktreePath).GetEnumerator().MoveNext())
+            // Anything already at the path is refused, even an empty folder: an empty junction or symlink there
+            // would have git populate a directory outside .claude/worktrees while the path still looks inside.
+            if (Directory.Exists(worktreePath) || File.Exists(worktreePath))
                 return HelperWorktreeResult.Refused($"{worktreePath} already exists and is not a git worktree. Nothing was created.");
 
             bool branchExists = await ResolveCommitAsync(mainRoot, $"refs/heads/{branch}").ConfigureAwait(false) != null;
             if (branchExists)
             {
-                if (baseCommit != null && !await IsAncestorAsync(mainRoot, baseCommit, branch).ConfigureAwait(false))
+                if (baseCommit != null && !await IsAncestorAsync(mainRoot, baseCommit, $"refs/heads/{branch}").ConfigureAwait(false))
                 {
                     return HelperWorktreeResult.Refused(
                         $"Branch '{branch}' already exists and does not contain baseRef '{baseRef}', so it was made from a different base. Nothing was created. Pick another branch name, or omit baseRef to use the branch as it is.");
@@ -160,25 +172,33 @@ namespace MultiTerminal.Services
 
                 var add = await GitExec.RunAsync(mainRoot, GitExec.SlowOpTimeoutMs, "worktree", "add", "-b", branch, worktreePath, startPoint).ConfigureAwait(false);
                 if (add.ExitCode != 0)
-                    return HelperWorktreeResult.Refused($"git worktree add failed: {OneLine(add.Stderr)}");
+                {
+                    // `worktree add -b` can create the branch and then fail on the path. Say so rather than
+                    // delete it: the branch may instead belong to a spawn that raced this one for the same
+                    // name, and deleting it would destroy that spawn's work. A retry takes the existing-branch
+                    // path above.
+                    string leftover = await ResolveCommitAsync(mainRoot, $"refs/heads/{branch}").ConfigureAwait(false) != null
+                        ? $" Branch '{branch}' now exists; spawning again with it checks it out."
+                        : string.Empty;
+                    return HelperWorktreeResult.Refused($"git worktree add failed: {OneLine(add.Stderr)}{leftover}");
+                }
             }
 
+            string? warning = null;
             try
             {
                 WorktreeManager.SeedVendoredArtifacts(mainRoot, worktreePath);
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             {
                 // Seeding only copies gitignored build tools (tools/rg.exe). A helper without them can still
-                // work; a build that needs them says so. Not worth failing a spawn over.
-            }
-            catch (UnauthorizedAccessException)
-            {
-                // Same reasoning as above.
+                // work, so the spawn goes ahead, but the caller is told rather than left to find out from a
+                // failed build.
+                warning = $"Copying the gitignored tools/ folder into the worktree failed ({ex.Message}); a build that needs tools/rg.exe will fail there.";
             }
 
             string? head = await ResolveCommitAsync(worktreePath, "HEAD").ConfigureAwait(false);
-            return new HelperWorktreeResult(true, null, worktreePath, branch, head, CreatedWorktree: true, CreatedBranch: !branchExists);
+            return new HelperWorktreeResult(true, null, worktreePath, branch, head, CreatedWorktree: true, CreatedBranch: !branchExists, warning);
         }
 
         private static async Task<HelperWorktreeResult> ReuseAsync(
@@ -197,7 +217,7 @@ namespace MultiTerminal.Services
                     $"{worktreePath} is registered as a worktree but its directory is missing. Run 'git worktree prune' in {mainRoot}, then spawn again.");
             }
 
-            if (baseCommit != null && !await IsAncestorAsync(mainRoot, baseCommit, branch).ConfigureAwait(false))
+            if (baseCommit != null && !await IsAncestorAsync(mainRoot, baseCommit, $"refs/heads/{branch}").ConfigureAwait(false))
             {
                 return HelperWorktreeResult.Refused(
                     $"{worktreePath} is on '{branch}', but that branch does not contain baseRef '{baseRef}'. Nothing was changed.");
@@ -221,6 +241,11 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>Every registered worktree and the full ref it has checked out (null when detached); null if git failed.</summary>
+        /// <remarks>
+        /// Not <c>WorktreeListService.ParsePorcelain</c>: that one shortens the ref and marks a detached HEAD
+        /// with the text "(detached)", which a branch could also be named. Reuse compares the FULL ref, so it
+        /// keeps its own parser.
+        /// </remarks>
         private static async Task<List<(string Path, string? BranchRef)>?> ListWorktreesAsync(string mainRoot)
         {
             var result = await GitExec.RunAsync(mainRoot, "worktree", "list", "--porcelain").ConfigureAwait(false);
@@ -253,10 +278,7 @@ namespace MultiTerminal.Services
 
         // Windows paths: git prints forward slashes, and the file system ignores case.
         private static bool SamePath(string a, string b)
-        {
-            string Norm(string p) => Path.GetFullPath(p).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            return string.Equals(Norm(a), Norm(b), StringComparison.OrdinalIgnoreCase);
-        }
+            => string.Equals(WorktreeManager.NormalizePath(a), WorktreeManager.NormalizePath(b), StringComparison.OrdinalIgnoreCase);
 
         // git worktree add prints progress ("Preparing worktree ...") to stderr before the fatal line, so
         // keep all of it, on one line, rather than guessing which line is the reason.

@@ -4081,6 +4081,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             ? "reused (it was already on this branch)"
             : wt.createdBranch ? "created, with a new branch" : "created from the existing branch";
           text += `🌳 Worktree ${how}: ${wt.path} on ${wt.branch} at ${wt.headCommit ? String(wt.headCommit).slice(0, 7) : "(unknown commit)"}. The helper starts inside it. Remove it yourself after merging (git worktree remove).\n`;
+          if (wt.warning) text += `⚠️ ${wt.warning}\n`;
         }
         text += args.initialPrompt
           ? `Its job (${String(args.initialPrompt).length} chars) is held until the helper collects it as its first action — expect that within seconds of it booting, NOT minutes. If it has not collected the job within 120s, a spawn_failed message lands in your inbox (get_inbox), and in the Owner's inbox if your spawnerName is not a live terminal.\n`

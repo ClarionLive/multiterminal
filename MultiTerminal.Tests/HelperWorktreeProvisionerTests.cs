@@ -138,20 +138,85 @@ namespace MultiTerminal.Tests
             Assert.Equal(_masterTip, r.HeadCommit);
         }
 
+        // Each case asserts the refusal's OWN text, not just "refused": git rejects the dash values by itself,
+        // so a bare Assert.False would stay green with this class's guards deleted (pipeline Run 1, debugger).
         [Theory]
-        [InlineData("task/x", "../escape", null)]
-        [InlineData("task/x", "a/b", null)]
-        [InlineData("task/x", "..", null)]
-        [InlineData("-x", null, null)]
-        [InlineData("task/x", null, "--output=pwned")]
-        [InlineData("bad..name", null, null)]
-        public async Task Bad_names_are_refused_before_anything_is_created(string branch, string worktree, string baseRef)
+        [InlineData("task/x", "../escape", null, "must be a single name")]
+        [InlineData("task/x", "a/b", null, "must be a single name")]
+        [InlineData("task/x", "..", null, "must be a single name")]
+        [InlineData("task/x", "...", null, "must be a single name")]
+        [InlineData("task/x", "trailing.", null, "must be a single name")]
+        [InlineData("-x", null, null, "must not start with '-'")]
+        [InlineData("task/x", null, "--output=pwned", "must not start with '-'")]
+        [InlineData("bad..name", null, null, "is not a valid branch name")]
+        public async Task Bad_names_are_refused_before_anything_is_created(string branch, string worktree, string baseRef, string expected)
         {
             var r = await HelperWorktreeProvisioner.ProvisionAsync(_repo, branch, worktree, baseRef);
 
             Assert.False(r.Success);
+            Assert.Contains(expected, r.Error, StringComparison.Ordinal);
             Assert.False(Directory.Exists(Path.Combine(_repo, ".claude")), "nothing may be created for a refused request");
             Assert.False(Directory.Exists(Path.Combine(Path.GetDirectoryName(_repo), "escape")));
+        }
+
+        [Fact]
+        public async Task A_relative_workingDir_is_refused_before_git_runs()
+        {
+            var r = await HelperWorktreeProvisioner.ProvisionAsync("relative\\dir", "task/x", null, null);
+
+            Assert.False(r.Success);
+            Assert.Contains("absolute, local", r.Error, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task An_empty_folder_already_at_the_path_is_refused()
+        {
+            // Empty is refused too: it could be a junction that git would populate outside .claude/worktrees.
+            Directory.CreateDirectory(WorktreeDir("empty"));
+
+            var r = await HelperWorktreeProvisioner.ProvisionAsync(_repo, "task/empty", null, null);
+
+            Assert.False(r.Success);
+            Assert.Contains("is not a git worktree", r.Error, StringComparison.Ordinal);
+            Assert.NotEqual(0, GitExit(_repo, "show-ref", "--verify", "--quiet", "refs/heads/task/empty"));
+        }
+
+        [Fact]
+        public async Task A_registered_worktree_whose_folder_is_gone_is_refused_with_the_prune_hint()
+        {
+            var first = await HelperWorktreeProvisioner.ProvisionAsync(_repo, "task/gone", null, null);
+            Assert.True(first.Success, first.Error);
+            Directory.Delete(first.WorktreePath, recursive: true);
+
+            var r = await HelperWorktreeProvisioner.ProvisionAsync(_repo, "task/gone", null, null);
+
+            Assert.False(r.Success);
+            Assert.Contains("git worktree prune", r.Error, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task Without_baseRef_a_detached_main_checkout_is_refused()
+        {
+            Git(_repo, "checkout", "--detach", "HEAD");
+
+            var r = await HelperWorktreeProvisioner.ProvisionAsync(_repo, "task/detached", null, null);
+
+            Assert.False(r.Success);
+            Assert.Contains("Pass baseRef", r.Error, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task The_baseRef_check_reads_the_branch_not_a_tag_of_the_same_name()
+        {
+            // Branch "task/twin" lacks master's tip; a TAG "task/twin" points at it. git resolves a bare name
+            // to the tag first, so checking the bare name would wrongly accept this (pipeline Run 1, debugger).
+            Git(_repo, "branch", "task/twin", _firstCommit);
+            Git(_repo, "tag", "task/twin", _masterTip);
+
+            var r = await HelperWorktreeProvisioner.ProvisionAsync(_repo, "task/twin", null, _masterTip);
+
+            Assert.False(r.Success);
+            Assert.Contains("different base", r.Error, StringComparison.Ordinal);
         }
 
         [Fact]

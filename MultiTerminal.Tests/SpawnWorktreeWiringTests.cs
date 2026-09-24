@@ -91,7 +91,27 @@ namespace MultiTerminal.Tests
 
             var problem = Assert.IsType<ObjectResult>(result);
             Assert.Equal(400, problem.StatusCode);
+            Assert.Contains("already exists on branch 'other'", ((ProblemDetails)problem.Value).Detail, StringComparison.Ordinal);
             Assert.False(seen.Reached, "a worktree refusal must be answered before any pane is created");
+        }
+
+        [Fact]
+        public async Task A_reserved_helper_name_is_refused_before_a_worktree_is_made()
+        {
+            var (controller, seen) = Harness();
+
+            var result = await controller.SpawnTerminal(new SpawnTerminalRequest
+            {
+                AgentName = "Unassigned",
+                SpawnerName = "Alice",
+                WorkingDir = _repo,
+                Branch = "task/w5-s",
+            });
+
+            var problem = Assert.IsType<ObjectResult>(result);
+            Assert.Equal(400, problem.StatusCode);
+            Assert.False(seen.Reached);
+            Assert.False(Directory.Exists(Path.Combine(_repo, ".claude")), "a spawn that cannot succeed must not create a worktree");
         }
 
         [Fact]

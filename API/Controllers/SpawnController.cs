@@ -159,6 +159,11 @@ namespace MultiTerminal.API.Controllers
                 if (string.IsNullOrWhiteSpace(workingDir))
                     return Problem(detail: "A worktree needs a repository: pass workingDir or projectId.", statusCode: 400);
 
+                // MainForm refuses these names too, but only after this block has made a branch and a worktree
+                // (pipeline Run 1, debugger). Refuse here first so a spawn that cannot succeed creates nothing.
+                if (agentName.Equals("Unassigned", StringComparison.OrdinalIgnoreCase) || agentName.StartsWith("Agent ", StringComparison.OrdinalIgnoreCase))
+                    return Problem(detail: $"'{agentName}' cannot be a helper's name: it is a shared/temporary identity. Choose a distinct name.", statusCode: 400);
+
                 worktree = await HelperWorktreeProvisioner.ProvisionAsync(workingDir, request.Branch, request.Worktree, request.BaseRef);
                 if (!worktree.Success)
                     return Problem(detail: worktree.Error, statusCode: 400);
@@ -231,6 +236,7 @@ namespace MultiTerminal.API.Controllers
                     headCommit = worktree.HeadCommit,
                     createdWorktree = worktree.CreatedWorktree,
                     createdBranch = worktree.CreatedBranch,
+                    warning = worktree.Warning,
                 },
                 ready = false,
                 readiness = "pane created; the helper boots and the plugin's SessionStart hook registers it in ~10-30s — it is messageable once list_terminals shows it with a channel port",

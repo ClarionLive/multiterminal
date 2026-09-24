@@ -548,7 +548,7 @@ namespace MultiTerminal.Services
             return true;
         }
 
-        private static string NormalizePath(string path)
+        internal static string NormalizePath(string path)
         {
             if (string.IsNullOrEmpty(path)) return path;
             try
