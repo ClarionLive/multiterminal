@@ -219,6 +219,45 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
+        public async Task A_registered_worktree_under_a_linked_parent_is_not_reused()
+        {
+            // Pipeline Run 3 (Codex): the linked-parent refusal used to run only on the create path, so a worktree
+            // already registered behind the junction went straight to reuse.
+            string outside = Path.Combine(Path.GetTempPath(), $"mt_hwp_outside_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(outside);
+            try
+            {
+                MakeJunction(Path.Combine(_repo, ".claude"), outside);
+                Git(_repo, "worktree", "add", "-b", "task/behind", WorktreeDir("behind"));
+
+                var r = await HelperWorktreeProvisioner.ProvisionAsync(_repo, "task/behind", null, null);
+
+                Assert.False(r.Success);
+                Assert.Contains("junction or symbolic link", r.Error, StringComparison.Ordinal);
+            }
+            finally
+            {
+                if (Directory.Exists(Path.Combine(_repo, ".claude")))
+                    Directory.Delete(Path.Combine(_repo, ".claude"));
+                Directory.Delete(outside, recursive: true);
+            }
+        }
+
+        private static void MakeJunction(string link, string target)
+        {
+            var psi = new ProcessStartInfo("cmd.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+            psi.ArgumentList.Add("/c");
+            psi.ArgumentList.Add("mklink");
+            psi.ArgumentList.Add("/J");
+            psi.ArgumentList.Add(link);
+            psi.ArgumentList.Add(target);
+            using var p = Process.Start(psi);
+            p.StandardOutput.ReadToEnd();
+            p.WaitForExit();
+            Assert.True(p.ExitCode == 0, "could not create the junction this test needs");
+        }
+
+        [Fact]
         public async Task A_registered_worktree_whose_folder_is_gone_is_refused_with_the_prune_hint()
         {
             var first = await HelperWorktreeProvisioner.ProvisionAsync(_repo, "task/gone", null, null);

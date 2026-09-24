@@ -151,6 +151,16 @@ namespace MultiTerminal.Services
                 }
             }
 
+            // If .claude or .claude/worktrees is itself a junction or symlink, the worktree lands (or already
+            // sits) wherever it points while every path check here still reads "inside" (pipeline Run 2,
+            // debugger). The path text is compared, not where links lead, so refuse links. Checked BEFORE the
+            // reuse branch too, so an existing worktree under a linked parent is not reused (Run 3, Codex).
+            foreach (string parent in new[] { Path.Combine(mainRoot, ".claude"), Path.Combine(mainRoot, ".claude", "worktrees") })
+            {
+                if (Directory.Exists(parent) && (File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0)
+                    return HelperWorktreeResult.Refused($"{parent} is a junction or symbolic link, so a worktree under it could lie outside the repository. Nothing was created or reused.");
+            }
+
             if (isRegistered)
                 return await ReuseAsync(mainRoot, worktreePath, branch, registeredBranch, baseRef, baseCommit).ConfigureAwait(false);
 
@@ -158,15 +168,6 @@ namespace MultiTerminal.Services
             // would have git populate a directory outside .claude/worktrees while the path still looks inside.
             if (Directory.Exists(worktreePath) || File.Exists(worktreePath))
                 return HelperWorktreeResult.Refused($"{worktreePath} already exists and is not a git worktree. Nothing was created.");
-
-            // The same redirect one or two levels up: if .claude or .claude/worktrees is itself a junction or
-            // symlink, the worktree lands wherever it points while every path check here still reads "inside"
-            // (pipeline Run 2, debugger). The path text is compared, not where links lead, so refuse links.
-            foreach (string parent in new[] { Path.Combine(mainRoot, ".claude"), Path.Combine(mainRoot, ".claude", "worktrees") })
-            {
-                if (Directory.Exists(parent) && (File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0)
-                    return HelperWorktreeResult.Refused($"{parent} is a junction or symbolic link, so a worktree under it could land outside the repository. Nothing was created.");
-            }
 
             bool branchExists = await ResolveCommitAsync(mainRoot, $"refs/heads/{branch}").ConfigureAwait(false) != null;
             if (branchExists)
