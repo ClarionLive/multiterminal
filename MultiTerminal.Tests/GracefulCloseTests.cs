@@ -125,7 +125,7 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
-        public async Task A_helper_pane_that_goes_away_mid_wait_ends_the_wait()
+        public async Task A_helper_session_that_disconnects_mid_wait_ends_the_wait()
         {
             using var h = new Harness();
 
@@ -133,13 +133,39 @@ namespace MultiTerminal.Tests
             await Task.Delay(200);
             h.Broker.UnregisterTerminal(HelperDocId);
 
-            // The wait ends promptly with "gone" instead of running out the clock. (Live, the pane is gone, so the
-            // close that follows finds nothing and answers 404; this harness's close stub always succeeds.)
+            // The wait ends promptly with "disconnected" instead of running out the clock. What the close does next
+            // depends on why the session went: a pane the Owner closed answers 404, a pane that is still open
+            // (after /clear or /exit) is closed. This harness's close stub always succeeds, so only the prompt end
+            // of the wait is checked here.
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var result = await closing;
             Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), "a vanished pane must not run out the clock");
             Assert.Equal(new[] { HelperDocId }, h.Closed);
-            Assert.Equal("gone", Prop(Assert.IsType<OkObjectResult>(result).Value, "outcome"));
+            Assert.Equal("disconnected", Prop(Assert.IsType<OkObjectResult>(result).Value, "outcome"));
+        }
+
+        [Fact]
+        public async Task A_helper_still_asking_the_owner_when_the_wait_runs_out_is_not_closed()
+        {
+            // Answering the notice with a question blocks without a TURN_END; closing at the timeout would lose
+            // the question (pipeline Run 1, cross-model adversary).
+            using var h = new Harness();
+
+            var closing = h.Close(graceful: true, timeoutSec: 5);
+            await Task.Delay(200);
+            h.Broker.AgentAttention.ApplyNotification(new Dictionary<string, object>
+            {
+                ["session_id"] = "sess-bob",
+                ["agent_name"] = "Bob",
+                ["raw_type"] = "elicitation_dialog",
+                ["message"] = "Should I commit the half-done migration?",
+            });
+
+            var refused = Assert.IsType<ObjectResult>(await closing);
+            Assert.Equal(409, refused.StatusCode);
+            Assert.Equal("waiting_on_owner", Prop(refused.Value, "outcome"));
+            Assert.Empty(h.Closed);
+            Assert.False(h.Service.GracefulClose.IsPending(HelperDocId), "the wait must be released even when nothing is closed");
         }
 
         [Fact]

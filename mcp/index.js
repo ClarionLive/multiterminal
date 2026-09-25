@@ -1222,7 +1222,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             graceful: {
               type: "boolean",
-              description: "Give the helper a chance to finish first. MultiTerminal messages it that it is being closed (finish the step, save what it needs, then call ready_to_close), then closes when it calls ready_to_close, when its turn ends, or at timeoutSec, whichever comes first. The result says which (acknowledged / turn_ended / timed_out). This call waits that long. Default false: close at once.",
+              description: "Give the helper a chance to finish first. MultiTerminal messages it that it is being closed (finish the step, save what it needs, then call ready_to_close), then closes when it calls ready_to_close, when its turn ends, or at timeoutSec, whichever comes first. The result says which (acknowledged / turn_ended / timed_out; or disconnected if its session ends meanwhile). A helper that was busy when told gets its current turn AND the next one. If the wait runs out while the helper is waiting on the Owner (a question or permission prompt), it is NOT closed and the call fails saying so, since closing would lose the question. This call waits that long. Default false: close at once.",
             },
             timeoutSec: {
               type: "number",
@@ -4322,6 +4322,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           timed_out: `it neither called ready_to_close nor ended its turn within ${waitSec}s`,
           not_connected: "it had never connected (no session to tell), so it was closed at once",
           notice_failed: "the closing notice could not be delivered, so it was closed at once",
+          disconnected: `its session disconnected after ${r.waitedSeconds}s (it exited or was cleared), so it was closed without waiting further`,
         }[r.outcome];
         return {
           content: [{

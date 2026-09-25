@@ -481,6 +481,19 @@ namespace MultiTerminal.API.Controllers
                 {
                     _spawnService.GracefulClose.End(target.HelperDocId);
                 }
+
+                if (outcome == "waiting_on_owner")
+                {
+                    return StatusCode(409, new
+                    {
+                        closed = false,
+                        terminalName = target.HelperName,
+                        outcome,
+                        waitedSeconds,
+                        error = $"'{target.HelperName}' is waiting on the Owner (a question or a permission prompt), so it was NOT closed: "
+                              + "closing now would lose the question. Ask the Owner to answer it, then close again, or close without graceful to end it anyway.",
+                    });
+                }
             }
 
             var (closed, error) = await _spawnService.CloseSpawnedPaneAsync(target.HelperDocId);
@@ -508,9 +521,9 @@ namespace MultiTerminal.API.Controllers
         /// <summary>
         /// Tells the helper it is being closed, then waits for the first of: it calls ready_to_close, its
         /// turn ends, or the timeout (task 7d977b9f). Returns the outcome word the response reports:
-        /// <c>acknowledged</c>, <c>turn_ended</c>, <c>timed_out</c>, or, when there was nobody to tell,
-        /// <c>not_connected</c> / <c>notice_failed</c> (the close then goes ahead at once: a notice nobody can
-        /// read buys nothing).
+        /// <c>acknowledged</c>, <c>turn_ended</c>, <c>timed_out</c>, <c>disconnected</c> (its session went away
+        /// during the wait), or, when there was nobody to tell, <c>not_connected</c> / <c>notice_failed</c> (the
+        /// close then goes ahead at once: a notice nobody can read buys nothing).
         /// </summary>
         private async Task<(string Outcome, double WaitedSeconds)> WaitForGracefulCloseAsync(MultiTerminal.MCPServer.Models.TerminalInfo caller, SpawnedPaneRegistry.Entry target, int? timeoutSec)
         {
@@ -560,15 +573,18 @@ namespace MultiTerminal.API.Controllers
             // would push the helper's TURN_END past it, so the close would silently degrade to a timeout.
             int turnEnds = 0;
             long readFrom = watermark;
-            bool helperGone = false;
+            bool helperDisconnected = false;
             bool TurnEnded()
             {
-                // A pane that went away mid-wait (the Owner closed it) can neither end a turn nor acknowledge;
-                // stop waiting for it instead of running out the clock (pipeline Run 1, debugger).
+                // A helper whose session disconnected mid-wait can neither end a turn nor acknowledge, so stop
+                // waiting instead of running out the clock (pipeline Run 1, debugger). This is the SESSION, not
+                // necessarily the pane: the Owner closing the pane disconnects it, and so does /clear or /exit in
+                // a pane that stays open (pipeline Run 2, debugger). Hence "disconnected", not "gone"; the close
+                // that follows then either closes the still-open pane or answers 404 for one already closed.
                 var still = _broker.GetTerminal(target.HelperDocId);
                 if (still == null || !string.Equals(still.DocId, target.HelperDocId, StringComparison.Ordinal))
                 {
-                    helperGone = true;
+                    helperDisconnected = true;
                     return true;
                 }
 
@@ -600,10 +616,26 @@ namespace MultiTerminal.API.Controllers
             string word = result switch
             {
                 GracefulCloseOutcome.Acknowledged => "acknowledged",
-                GracefulCloseOutcome.TurnEnded => helperGone ? "gone" : "turn_ended",
+                GracefulCloseOutcome.TurnEnded => helperDisconnected ? "disconnected" : "turn_ended",
                 _ => "timed_out",
             };
+
+            // A helper that answered the notice by asking the Owner something is blocked, not idle: it writes no
+            // TURN_END while it waits, so the wait times out with the question still open (pipeline Run 1,
+            // cross-model adversary). Closing then would destroy the very thing graceful close exists to protect,
+            // so the caller is told instead, and nothing is closed.
+            if (result == GracefulCloseOutcome.TimedOut && IsBlockedOnOwner(helperName))
+                word = "waiting_on_owner";
             return (word, Math.Round(clock.Elapsed.TotalSeconds, 1));
+        }
+
+        /// <summary>Whether the attention service has the helper blocked on the Owner (a question or a permission prompt).</summary>
+        private bool IsBlockedOnOwner(string helperName)
+        {
+            var state = _broker?.AgentAttention.GetByAgent(helperName)?.State;
+            return state == AttentionState.BlockedQuestion
+                || state == AttentionState.BlockedPermission
+                || state == AttentionState.BlockedUnknown;
         }
 
         /// <summary>

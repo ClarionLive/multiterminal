@@ -72,7 +72,7 @@ test("a graceful close_helper forwards graceful/timeoutSec and waits longer than
   const body = code(handlerBlock("close_helper"));
   assert.match(body, /graceful,\s*timeoutSec: graceful \? waitSec : null/);
   assert.match(body, /graceful \? \(waitSec \+ 15\) \* 1000 : API_TIMEOUT_MS/);
-  for (const outcome of ["acknowledged", "turn_ended", "timed_out", "not_connected", "notice_failed"]) {
+  for (const outcome of ["acknowledged", "turn_ended", "timed_out", "not_connected", "notice_failed", "disconnected"]) {
     assert.ok(body.includes(`${outcome}:`), `result must word the ${outcome} outcome`);
   }
 });
