@@ -60,7 +60,9 @@ test("spawn_helper sends briefProjectId and documents the block syntax and the e
   assert.ok(/briefProjectId: args\.briefProjectId/.test(h), "handler must forward briefProjectId");
   // The caller's own project is filled in only when projectId is absent: the server lets briefProjectId win,
   // so filling it unconditionally would override an explicit projectId.
-  assert.ok(/\|\| \(!args\.projectId && args\.initialPrompt && [^?]+\? await resolveProjectId\(\) : null\)/.test(h), "fallback must be skipped when projectId is given");
+  assert.ok(/if \(!args\.briefProjectId && !args\.projectId && args\.initialPrompt/.test(h), "fallback must be skipped when projectId is given");
+  assert.ok(/await briefBlockProject\(\{\}\)/.test(h), "fallback must use the resolver that keeps the failure reason");
+  assert.ok(/briefProjectId: args\.briefProjectId \|\| autoBriefProjectId/.test(h), "the resolved fallback must be what is sent");
   const d = defBlock("spawn_helper");
   assert.ok(d.includes("{{block:name}}"), "initialPrompt must document the reference syntax");
   assert.ok(/64,000/.test(d), "must state the expanded cap");

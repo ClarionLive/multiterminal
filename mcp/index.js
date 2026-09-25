@@ -1226,7 +1226,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "save_brief_block",
-        description: "Save a named BRIEF BLOCK for spawn_helper jobs: text you would otherwise paste into every helper's brief (standing rules, build/test commands, reporting protocol). Reference it from a spawn_helper initialPrompt as {{block:name}} (latest version) or {{block:name@3}} (a pinned version); MultiTerminal replaces the reference with the block's text when the helper is spawned.\n\nEvery save is a NEW VERSION; old versions are kept unchanged, so a helper spawned earlier still has the text it was given. Blocks belong to a project (default: yours). Names: lowercase letters, digits, '.', '_', '-'. Content: at most 16,000 chars.\n\nnotifyHelpers:true also sends the new text, as a message from you, to every helper YOU spawned that was given an older version through {{block:name}} (a pinned {{block:name@N}} is left alone), is still open, and has collected its job. The result lists who was told and who was not, and why. Without it, the result still lists the helpers on an older version, so you can decide. Your pane's launch nonce proves who you are: the version is recorded under your terminal name. Do not put secrets in blocks: any local agent can read them.",
+        description: "Save a named BRIEF BLOCK for spawn_helper jobs: text you would otherwise paste into every helper's brief (standing rules, build/test commands, reporting protocol). Reference it from a spawn_helper initialPrompt as {{block:name}} (latest version) or {{block:name@3}} (a pinned version); MultiTerminal replaces the reference with the block's text when the helper is spawned.\n\nEvery save is a NEW VERSION; old versions are kept unchanged, so a helper spawned earlier still has the text it was given. Blocks belong to a project (default: yours). Names: lowercase letters, digits, '.', '_', '-'. Content: at most 16,000 chars.\n\nnotifyHelpers:true also sends the new text, as a message from you, to every helper YOU spawned that was given an older version through {{block:name}} (a pinned {{block:name@N}} is left alone), is still open, and has collected its job. The result lists who was told and who was not, and why. Without it, the result still lists the helpers on an older version, so you can decide. Your pane's launch nonce proves who you are: the version is always recorded under your terminal name (updatedBy is informational), and a save from outside a MultiTerminal pane is refused. Do not put secrets in blocks: any local agent can read them.",
         inputSchema: {
           type: "object",
           properties: {
@@ -4111,6 +4111,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         // helper's spawner, and only that pane can later close it with close_helper. spawnerName above
         // is only what the helper is told; it is never used to authorize anything.
         const spawnerNonce = process.env.MULTITERMINAL_LAUNCH_NONCE;
+
+        // Task 744d5641: when the job names brief blocks and no project was given, the caller's own project is
+        // where they live. Resolved here, with its reason on failure, rather than letting the server refuse
+        // with no explanation of why no project was known.
+        let autoBriefProjectId = null;
+        if (!args.briefProjectId && !args.projectId && args.initialPrompt && /\{\{block:/.test(String(args.initialPrompt))) {
+          const { projectId, errorText } = await briefBlockProject({});
+          if (errorText) return { content: [{ type: "text", text: `${errorText} (needed for the {{block:...}} references in initialPrompt; or pass briefProjectId)` }], isError: true };
+          autoBriefProjectId = projectId;
+        }
+
         const spawned = await apiCall("/api/spawn/terminal", "POST", {
           // Trimmed for the same reason spawnerName is, one line down: the broker never trims a name,
           // so " Alice" and "Alice" would be two terminals with one apparent identity. Normalising at
@@ -4131,8 +4142,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           // so a spawn without blocks never waits on project resolution.
           // An explicit briefProjectId wins on the server; the caller's own project is filled in only when
           // neither it nor projectId was given, so an explicit projectId still decides otherwise.
-          briefProjectId: args.briefProjectId
-            || (!args.projectId && args.initialPrompt && /\{\{block:/.test(String(args.initialPrompt)) ? await resolveProjectId() : null),
+          briefProjectId: args.briefProjectId || autoBriefProjectId,
         }, API_TIMEOUT_MS, spawnerNonce ? { "X-MultiTerminal-Launch-Nonce": spawnerNonce } : null);
 
         // What the API's success means: the PANE exists and its identity is registered. The helper
@@ -4156,8 +4166,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (Array.isArray(spawned.briefBlocks) && spawned.briefBlocks.length) {
           text += `📎 Brief blocks expanded into the job: ${spawned.briefBlocks.map((b) => `${b.name}@${b.version}${b.pinned ? " (pinned)" : ""} by ${b.createdBy || "?"}`).join(", ")} (${spawned.jobChars} chars in all).\n`;
           // Any local agent can save a version; say so when the text handed over was not written by the spawner.
-          const others = spawned.briefBlocks.filter((b) => b.createdBy && b.createdBy.toLowerCase() !== spawner.toLowerCase());
-          if (others.length) text += `⚠️ Not written by you: ${others.map((b) => `${b.name}@${b.version} (by ${b.createdBy})`).join(", ")}. Check it is the text you meant (get_brief_block).\n`;
+          // The server decides this against your nonce-proven pane, so a typed name cannot pass for yours.
+          const others = spawned.briefBlocks.filter((b) => b.writtenBySpawner !== true);
+          if (others.length) text += `⚠️ Not written by you: ${others.map((b) => `${b.name}@${b.version} (by ${b.createdBy || "unknown"})`).join(", ")}. Check it is the text you meant (get_brief_block).\n`;
         }
         if (Array.isArray(spawned.blocksUpdatedDuringSpawn) && spawned.blocksUpdatedDuringSpawn.length) {
           text += `⚠️ Saved again while this helper was being spawned, so it has the OLDER text: ${spawned.blocksUpdatedDuringSpawn.map((b) => `${b.name} (given v${b.versionGiven}, latest v${b.latestVersion})`).join(", ")}. Once it has collected its job, save_brief_block(notifyHelpers:true) or message it.\n`;
@@ -4295,14 +4306,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         // The launch nonce proves which pane is saving: the server records that pane's name as the author and
         // sends notices only to helpers that pane spawned (pipeline Run 1).
         const saverNonce = process.env.MULTITERMINAL_LAUNCH_NONCE;
+        if (!saverNonce) {
+          return {
+            content: [{ type: "text", text: "❌ MULTITERMINAL_LAUNCH_NONCE is not set in this session, so MultiTerminal cannot tell which pane is saving. Brief blocks become other agents' instructions, so only a terminal MultiTerminal launched can save one." }],
+            isError: true,
+          };
+        }
         const r = await apiCall("/api/brief-blocks", "POST", {
           projectId,
           name: args.name,
           content: args.content,
           updatedBy: args.updatedBy,
           notifyHelpers: args.notifyHelpers === true,
-        }, API_TIMEOUT_MS, saverNonce ? { "X-MultiTerminal-Launch-Nonce": saverNonce } : null);
+        }, API_TIMEOUT_MS, { "X-MultiTerminal-Launch-Nonce": saverNonce });
         let text = `📎 Saved brief block "${r.name}" version ${r.version} (${r.chars} chars) in project ${r.projectId}. Reference it as {{block:${r.name}}}.\n`;
+        if (r.otherHelpersOnOlderVersion) text += `(${r.otherHelpersOnOlderVersion} helper(s) spawned by other panes also hold an older version; only their spawners can notify them.)\n`;
         const older = r.helpersOnOlderVersion || [];
         if (args.notifyHelpers === true) {
           if (r.notified.length) text += `Told: ${r.notified.map((n) => `${n.helper} (had v${n.versionHeld})`).join(", ")}.\n`;

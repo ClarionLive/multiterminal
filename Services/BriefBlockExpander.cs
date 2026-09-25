@@ -41,8 +41,9 @@ namespace MultiTerminal.Services
     /// refuse the job rather than send a helper a brief with a hole in it.</para>
     ///
     /// <para>Anything that is not a well-formed reference, such as <c>{{block:Bad Name}}</c> or
-    /// <c>{{ block:x }}</c>, is left untouched and is not reported: the syntax is exact so that ordinary
-    /// braces in a brief never change meaning.</para>
+    /// <c>{{ block:x }}</c>, is left untouched, so ordinary braces in a brief never change meaning; a
+    /// reference-LIKE string is still reported in <see cref="BriefBlockExpansion.NearMisses"/>, so a typo is
+    /// not mistaken for "no blocks used".</para>
     /// </summary>
     public static class BriefBlockExpander
     {

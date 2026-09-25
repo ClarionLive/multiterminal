@@ -192,22 +192,63 @@ namespace MultiTerminal.Tests
                 .Save(new SaveBriefBlockRequest { ProjectId = "p1", Name = "rules", Content = "v2", NotifyHelpers = true }, DianaNonce)).Value;
 
             Assert.Equal(new[] { "Mine" }, Helpers(body, "notified"));
-            Assert.Equal("not a helper you spawned", Reason(body, "Theirs"));
+
+            // Another PM's helper is neither messaged nor named; it is only counted (pipeline Run 2, security).
+            Assert.Empty((List<object>)Read(body, "notNotified"));
+            Assert.DoesNotContain("Theirs", ((Array)Read(body, "helpersOnOlderVersion")).Cast<object>().Select(o => (string)Read(o, "helper")));
+            Assert.Equal(1, Read(body, "otherHelpersOnOlderVersion"));
         }
 
         [Fact]
-        public async Task Without_a_proven_pane_nobody_is_notified_and_the_typed_author_is_kept()
+        public async Task A_save_without_a_proven_pane_is_refused_and_nothing_is_saved()
         {
+            // A typed author could claim to be anyone, and the spawn result's "written by you" check reads the
+            // author, so an unproven save is refused outright (pipeline Run 2, security).
             var (broker, spawn) = NotifyWorld("Live");
             using var brokerScope = broker;
-            _store.Save("p1", "rules", "v1", "Diana");
 
-            var body = Assert.IsType<OkObjectResult>(await new BriefBlocksController(_store, spawn, broker)
-                .Save(new SaveBriefBlockRequest { ProjectId = "p1", Name = "rules", Content = "v2", UpdatedBy = "Diana", NotifyHelpers = true }, null)).Value;
+            var result = await new BriefBlocksController(_store, spawn, broker)
+                .Save(new SaveBriefBlockRequest { ProjectId = "p1", Name = "rules", Content = "v1", UpdatedBy = "Diana", NotifyHelpers = true }, null);
 
-            Assert.Empty(Helpers(body, "notified"));
-            Assert.Contains("launch nonce", Reason(body, "Live"), StringComparison.Ordinal);
-            Assert.Equal("Diana", _store.Get("p1", "rules").CreatedBy);
+            Assert.Equal(401, Assert.IsType<ObjectResult>(result).StatusCode);
+            Assert.Null(_store.Get("p1", "rules"));
+        }
+
+        [Theory]
+        [InlineData("Diana", true)]
+        [InlineData("Mallory", false)]
+        public async Task The_spawn_result_says_whether_each_block_was_written_by_the_proven_spawner(string author, bool expected)
+        {
+            using var broker = new MessageBroker();
+            broker.RegisterTerminal("Diana", docId: "DD", nonce: DianaNonce);
+            _store.Save("p1", "rules", "text", author);
+            var (controller, _) = Harness(broker);
+
+            // spawnerName is typed as the author in both cases; only the nonce-proven pane (Diana) counts.
+            var ok = Assert.IsType<OkObjectResult>(await controller.SpawnTerminal(
+                new SpawnTerminalRequest { AgentName = "Helper", SpawnerName = author, BriefProjectId = "p1", InitialPrompt = "{{block:rules}}" },
+                DianaNonce));
+
+            var block = Assert.Single((object[])Read(ok.Value, "briefBlocks"));
+            Assert.Equal(expected, Read(block, "writtenBySpawner"));
+        }
+
+        [Fact]
+        public async Task A_save_to_an_unregistered_project_is_refused_when_projects_are_known()
+        {
+            var (broker, spawn) = NotifyWorld();
+            using var brokerScope = broker;
+            using var projects = new ProjectDatabase();
+            var real = MultiTerminal.Models.Project.Create("Real", Path.GetTempPath());
+            projects.SaveRichProject(real);
+            var controller = new BriefBlocksController(_store, spawn, broker, projects);
+
+            var refused = await controller.Save(new SaveBriefBlockRequest { ProjectId = "no-such-project", Name = "rules", Content = "x" }, DianaNonce);
+            var accepted = await controller.Save(new SaveBriefBlockRequest { ProjectId = real.Id, Name = "rules", Content = "x" }, DianaNonce);
+
+            Assert.Equal(404, Assert.IsType<ObjectResult>(refused).StatusCode);
+            Assert.Null(_store.Get("no-such-project", "rules"));
+            Assert.IsType<OkObjectResult>(accepted);
         }
 
         [Fact]
@@ -384,7 +425,9 @@ namespace MultiTerminal.Tests
             public SpawnService Service { get; set; }
         }
 
-        private (SpawnController Controller, Seen Seen) Harness()
+        private (SpawnController Controller, Seen Seen) Harness() => Harness(null);
+
+        private (SpawnController Controller, Seen Seen) Harness(MessageBroker broker)
         {
             var seen = new Seen();
             var service = new SpawnService
@@ -397,7 +440,7 @@ namespace MultiTerminal.Tests
                 },
             };
             seen.Service = service;
-            return (new SpawnController(service, projectDatabase: null, broker: null, briefBlocks: _store), seen);
+            return (new SpawnController(service, projectDatabase: null, broker: broker, briefBlocks: _store), seen);
         }
     }
 }

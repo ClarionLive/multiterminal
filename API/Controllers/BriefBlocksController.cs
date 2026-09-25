@@ -34,11 +34,12 @@ namespace MultiTerminal.API.Controllers
         /// Saves the next version of a block. With <c>notifyHelpers</c>, the new text is sent to every helper
         /// THE CALLER SPAWNED that was given an older "latest" version of this block, is still connected in the
         /// same pane, and has collected its job. The result lists who was told and why anyone was not.
-        /// <para><b>Identity comes from the launch nonce</b> (pipeline Run 1, security + adversary). When the
-        /// caller's nonce resolves to a connected pane, that pane's name is recorded as the author and is the
-        /// notice's sender, whatever <c>updatedBy</c> says; and only helpers recorded as spawned by that pane
-        /// are notified. Without a proven pane the block is still saved, under the typed <c>updatedBy</c>, but
-        /// nobody is notified: MT does not send "follow this text" to a helper on an unproven name's behalf.</para>
+        /// <para><b>Identity comes from the launch nonce</b> (pipeline Runs 1-2, security + adversary). A save
+        /// must come from a connected MultiTerminal pane proven by its nonce (401 otherwise). That pane's name is
+        /// the version's author and the notice's sender, whatever <c>updatedBy</c> says, so every recorded author
+        /// is a proven one and the spawn result's "written by you" check cannot be spoofed by typing a name. Only
+        /// helpers that pane spawned are notified, and only they are named in the result; other PMs' helpers on
+        /// an older version are only counted.</para>
         /// </summary>
         [HttpPost]
         public async Task<IActionResult> Save(
@@ -51,37 +52,43 @@ namespace MultiTerminal.API.Controllers
             string projectId = request.ProjectId?.Trim();
             string name = request.Name?.Trim();
 
+            var caller = _broker?.GetConnectedPaneByLaunchNonce(launchNonce);
+            if (caller == null || string.IsNullOrEmpty(caller.DocId))
+            {
+                return StatusCode(401, new
+                {
+                    error = "This request did not present the launch nonce of a connected MultiTerminal pane. "
+                          + "Brief blocks become other agents' instructions, so only a proven pane can save one.",
+                });
+            }
+
             // A block in a project nobody registered can never be referenced by a spawn that resolves its
             // project, and only grows the table (pipeline Run 1, security).
             if (_projects != null && !string.IsNullOrEmpty(projectId) && _projects.GetRichProject(projectId) == null)
                 return Problem(detail: $"Project '{projectId}' is not registered; nothing was saved.", statusCode: 404);
 
-            var caller = _broker?.GetConnectedPaneByLaunchNonce(launchNonce);
-            string author = caller?.Name ?? request.UpdatedBy?.Trim();
-
             BriefBlock saved;
             try
             {
-                saved = _store.Save(projectId, name, request.Content, author);
+                saved = _store.Save(projectId, name, request.Content, caller.Name);
             }
             catch (ArgumentException ex)
             {
                 return Problem(detail: ex.Message, statusCode: 400);
             }
 
+            // Only the caller's own helpers are named; others' are counted, so a save does not reveal who
+            // another PM is running (pipeline Run 2, security).
             var notified = new List<object>();
             var notNotified = new List<object>();
-            var stale = _spawnService.BlockUsage.FindStale(projectId, name, saved.Version);
-            if (request.NotifyHelpers && caller == null)
-            {
-                foreach (var user in stale)
-                    notNotified.Add(new { helper = user.HelperName, versionHeld = user.VersionHeld, reason = "the request did not prove its pane with a launch nonce, so no notice was sent" });
-            }
-            else if (request.NotifyHelpers)
+            var allStale = _spawnService.BlockUsage.FindStale(projectId, name, saved.Version);
+            var stale = allStale.Where(u => SpawnedBy(caller, launchNonce, u)).ToList();
+            int othersStale = allStale.Count - stale.Count;
+            if (request.NotifyHelpers)
             {
                 foreach (var user in stale)
                 {
-                    string reason = WhyNotNotify(caller, launchNonce, user, projectId, name, saved.Version);
+                    string reason = WhyNotNotify(user, projectId, name, saved.Version);
                     if (reason != null)
                     {
                         notNotified.Add(new { helper = user.HelperName, versionHeld = user.VersionHeld, reason });
@@ -91,7 +98,10 @@ namespace MultiTerminal.API.Controllers
                     string message =
                         $"📋 Brief block '{name}' changed: version {saved.Version} replaces version {user.VersionHeld}, which your job was built from"
                         + $" (saved by {caller.Name}). "
-                        + "From now on follow this text in place of the old one; the rest of your job is unchanged.\n\n"
+                        + "From now on follow this text in place of the old one; the rest of your job is unchanged. "
+                        // Two saves close together can deliver their notices out of order; the version number
+                        // lets the helper keep the newest (pipeline Run 2, debugger).
+                        + $"If you have already been sent a version of '{name}' newer than {saved.Version}, ignore this one.\n\n"
                         + saved.Content;
 
                     var sent = await _broker.SendMessage(caller.Name, user.HelperDocId, message, "high");
@@ -114,23 +124,26 @@ namespace MultiTerminal.API.Controllers
                 version = saved.Version,
                 chars = saved.Content.Length,
 
-                // Helpers on an older version. When notifyHelpers was false this is who WOULD have been told.
+                // YOUR helpers on an older version. When notifyHelpers was false this is who WOULD have been told.
                 helpersOnOlderVersion = stale.Select(s => new { helper = s.HelperName, versionHeld = s.VersionHeld }).ToArray(),
+                otherHelpersOnOlderVersion = othersStale,
                 notified,
                 notNotified,
             });
         }
 
-        /// <summary>Why a stale helper is NOT sent the new version, or null when it should be.</summary>
-        private string WhyNotNotify(MultiTerminal.MCPServer.Models.TerminalInfo caller, string launchNonce, BriefBlockUsageRegistry.StaleUser user, string projectId, string name, int version)
-        {
-            // Only the caller's own helpers: send_message can already reach anyone, but this notice is worded by
-            // MT as "follow this text", so it goes only where the caller is the recorded spawner.
-            bool mine = _spawnService.Panes.FindForSpawner(caller.DocId, launchNonce, user.HelperName)
+        /// <summary>
+        /// Whether the proven caller is the recorded spawner of this helper pane. send_message can already reach
+        /// anyone, but a block notice is worded by MT as "follow this text", so it only goes where the caller
+        /// spawned the helper.
+        /// </summary>
+        private bool SpawnedBy(MultiTerminal.MCPServer.Models.TerminalInfo caller, string launchNonce, BriefBlockUsageRegistry.StaleUser user)
+            => _spawnService.Panes.FindForSpawner(caller.DocId, launchNonce, user.HelperName)
                 .Any(e => string.Equals(e.HelperDocId, user.HelperDocId, StringComparison.Ordinal));
-            if (!mine)
-                return "not a helper you spawned";
 
+        /// <summary>Why one of the caller's stale helpers is NOT sent the new version, or null when it should be.</summary>
+        private string WhyNotNotify(BriefBlockUsageRegistry.StaleUser user, string projectId, string name, int version)
+        {
             // Addressed by DocId, and only if that exact pane is connected: a later pane can hold the same name.
             var live = _broker?.GetTerminal(user.HelperDocId);
             if (live == null || !string.Equals(live.DocId, user.HelperDocId, StringComparison.Ordinal))
@@ -205,8 +218,8 @@ namespace MultiTerminal.API.Controllers
         public string Content { get; set; }
 
         /// <summary>
-        /// Who is saving. Recorded as the version's createdBy, since every save creates a version. Used only when
-        /// the request carries no launch nonce; a proven pane's own name replaces it.
+        /// Informational only. The version's createdBy is always the name of the pane proven by the launch nonce;
+        /// this typed value is never recorded (pipeline Run 2, security: a typed author could be spoofed).
         /// </summary>
         public string UpdatedBy { get; set; }
 

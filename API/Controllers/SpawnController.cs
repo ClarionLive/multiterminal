@@ -307,7 +307,18 @@ namespace MultiTerminal.API.Controllers
                 // version, so the spawner is shown whose text it handed over (pipeline Run 1, security).
                 briefBlocks = expansion == null
                     ? Array.Empty<object>()
-                    : expansion.Used.Select(u => (object)new { name = u.Name, version = u.Version, pinned = u.Pinned, createdBy = u.CreatedBy }).ToArray(),
+                    : expansion.Used.Select(u => (object)new
+                    {
+                        name = u.Name,
+                        version = u.Version,
+                        pinned = u.Pinned,
+                        createdBy = u.CreatedBy,
+
+                        // Against the spawner PROVEN by its nonce, not the typed spawnerName (pipeline Run 2,
+                        // security). False when the spawner is unproven, so the caller is warned, not reassured.
+                        writtenBySpawner = provenSpawner != null
+                            && string.Equals(u.CreatedBy, provenSpawner.Name, StringComparison.OrdinalIgnoreCase),
+                    }).ToArray(),
                 blocksUpdatedDuringSpawn = updatedDuringSpawn,
 
                 // Reference-like text that is not a valid reference ({{block:Rules}}, {{ block:x }}) and was left
