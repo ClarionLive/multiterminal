@@ -35,7 +35,9 @@ test("save_brief_block POSTs the block with notifyHelpers and defaults the proje
   for (const field of ["projectId", "name:", "content:", "updatedBy:", "notifyHelpers:"]) {
     assert.ok(h.includes(field), `must send ${field}`);
   }
-  assert.ok(/args\.projectId \|\| await resolveProjectId\(\)/.test(h), "project must default to the caller's own");
+  assert.ok(/await briefBlockProject\(args\)/.test(h), "project must come from the shared resolver (caller's own by default)");
+  // The nonce is what lets the server record the real author and limit notices to the caller's own helpers.
+  assert.ok(/"X-MultiTerminal-Launch-Nonce": saverNonce/.test(h), "must send the pane's launch nonce");
   // The result must name who was NOT told, or a failed notice looks like a sent one.
   assert.ok(/NOT told/.test(h), "must report helpers that were not told");
 });
@@ -56,7 +58,9 @@ test("save_brief_block requires name, content and updatedBy", () => {
 test("spawn_helper sends briefProjectId and documents the block syntax and the expanded cap", () => {
   const h = handlerBlock("spawn_helper");
   assert.ok(/briefProjectId: args\.briefProjectId/.test(h), "handler must forward briefProjectId");
-  assert.ok(/resolveProjectId\(\)/.test(h), "handler must fall back to the caller's project");
+  // The caller's own project is filled in only when projectId is absent: the server lets briefProjectId win,
+  // so filling it unconditionally would override an explicit projectId.
+  assert.ok(/\|\| \(!args\.projectId && args\.initialPrompt && [^?]+\? await resolveProjectId\(\) : null\)/.test(h), "fallback must be skipped when projectId is given");
   const d = defBlock("spawn_helper");
   assert.ok(d.includes("{{block:name}}"), "initialPrompt must document the reference syntax");
   assert.ok(/64,000/.test(d), "must state the expanded cap");

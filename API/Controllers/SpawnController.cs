@@ -153,20 +153,26 @@ namespace MultiTerminal.API.Controllers
             // HERE, at spawn, not when the helper collects. So an unknown block or an oversized result is
             // refused before any pane or worktree exists, and the helper gets exactly the text the spawner
             // was told about. The typed brief keeps its 16,000 cap above; the expanded one has its own.
-            string briefProjectId = !string.IsNullOrWhiteSpace(request.ProjectId) ? request.ProjectId.Trim() : request.BriefProjectId?.Trim();
+            //
+            // An explicit briefProjectId wins over projectId (pipeline Run 1, debugger): projectId's job is the
+            // helper's working directory, and a PM spawning into project B with its rules saved in project A says
+            // so with briefProjectId. Letting projectId win silently pulled B's same-named block instead.
+            string briefProjectId = !string.IsNullOrWhiteSpace(request.BriefProjectId) ? request.BriefProjectId.Trim() : request.ProjectId?.Trim();
             BriefBlockExpansion expansion = null;
-            if (initialPrompt != null && BriefBlockExpander.HasReferences(initialPrompt))
+            if (initialPrompt != null && initialPrompt.Contains("{{", StringComparison.Ordinal))
             {
-                if (string.IsNullOrEmpty(briefProjectId))
+                bool hasReferences = BriefBlockExpander.HasReferences(initialPrompt);
+                if (hasReferences && string.IsNullOrEmpty(briefProjectId))
                     return Problem(detail: "initialPrompt references brief blocks ({{block:...}}) but no project was given to look them up in: pass projectId or briefProjectId.", statusCode: 400);
-                if (_briefBlocks == null)
+                if (hasReferences && _briefBlocks == null)
                     return Problem(detail: "Brief blocks are not available on this MultiTerminal, so {{block:...}} references cannot be expanded.", statusCode: 503);
 
-                expansion = BriefBlockExpander.Expand(initialPrompt, (name, version) => _briefBlocks.Get(briefProjectId, name, version));
-                if (!expansion.Success)
+                // With no well-formed reference the lookup is never called; the pass still reports near misses.
+                expansion = BriefBlockExpander.Expand(initialPrompt, (name, version) => _briefBlocks.Get(briefProjectId, name, version), MaxExpandedPromptChars);
+                if (expansion.Missing.Count > 0)
                     return Problem(detail: $"initialPrompt references brief blocks that do not exist in project '{briefProjectId}': {string.Join(", ", expansion.Missing)}. Nothing was spawned. list_brief_blocks shows what is saved.", statusCode: 400);
-                if (expansion.Text.Length > MaxExpandedPromptChars)
-                    return Problem(detail: $"initialPrompt is {expansion.Text.Length} chars once its brief blocks are expanded; the limit is {MaxExpandedPromptChars}. Nothing was spawned.", statusCode: 400);
+                if (expansion.OverLimit)
+                    return Problem(detail: $"initialPrompt would be {expansion.ExpandedLength} chars once its brief blocks are expanded; the limit is {MaxExpandedPromptChars}. Nothing was spawned.", statusCode: 400);
 
                 initialPrompt = expansion.Text;
             }
@@ -244,6 +250,20 @@ namespace MultiTerminal.API.Controllers
             // Which block versions this helper was given, so a later save can tell it (task 744d5641).
             _spawnService.BlockUsage.Record(docId, terminalName, briefProjectId, expansion?.Used);
 
+            // A save that landed between the expansion above and this Record (the worktree and the pane take
+            // seconds) could not have found this helper (pipeline Run 1, debugger). Look again now and REPORT
+            // it rather than let the helper work from rules that were already replaced.
+            var updatedDuringSpawn = new System.Collections.Generic.List<object>();
+            if (expansion != null && _briefBlocks != null)
+            {
+                foreach (var use in expansion.Used.Where(u => !u.Pinned))
+                {
+                    var latest = _briefBlocks.Get(briefProjectId, use.Name);
+                    if (latest != null && latest.Version > use.Version)
+                        updatedDuringSpawn.Add(new { name = use.Name, versionGiven = use.Version, latestVersion = latest.Version });
+                }
+            }
+
             // What "success" means here (pipeline Run 1, cross-model adversary): the PANE exists and
             // MT has pre-registered the identity. The helper itself has NOT booted — claude has not
             // started, the plugin's SessionStart hook has not run, and there is no channel port yet.
@@ -283,10 +303,16 @@ namespace MultiTerminal.API.Controllers
                     warning = worktree.Warning,
                 },
 
-                // The block versions expanded into the job; empty when it referenced none.
+                // The block versions expanded into the job, and who wrote each: any local agent can save a
+                // version, so the spawner is shown whose text it handed over (pipeline Run 1, security).
                 briefBlocks = expansion == null
                     ? Array.Empty<object>()
-                    : expansion.Used.Select(u => (object)new { name = u.Name, version = u.Version }).ToArray(),
+                    : expansion.Used.Select(u => (object)new { name = u.Name, version = u.Version, pinned = u.Pinned, createdBy = u.CreatedBy }).ToArray(),
+                blocksUpdatedDuringSpawn = updatedDuringSpawn,
+
+                // Reference-like text that is not a valid reference ({{block:Rules}}, {{ block:x }}) and was left
+                // in the job as typed, so a typo is not mistaken for "no blocks used".
+                unexpandedReferences = expansion?.NearMisses ?? (System.Collections.Generic.IReadOnlyList<string>)Array.Empty<string>(),
                 jobChars = initialPrompt?.Length ?? 0,
                 ready = false,
                 readiness = "pane created; the helper boots and the plugin's SessionStart hook registers it in ~10-30s — it is messageable once list_terminals shows it with a channel port",
@@ -500,8 +526,8 @@ namespace MultiTerminal.API.Controllers
 
         /// <summary>
         /// Optional (task 744d5641): the project whose brief blocks <c>{{block:name}}</c> in
-        /// <see cref="InitialPrompt"/> refer to. <see cref="ProjectId"/> wins when both are given. spawn_helper
-        /// fills it with the caller's own project.
+        /// <see cref="InitialPrompt"/> refer to. It wins over <see cref="ProjectId"/>, which is used only when
+        /// this is blank. spawn_helper fills it with the caller's own project.
         /// </summary>
         public string BriefProjectId { get; set; }
     }

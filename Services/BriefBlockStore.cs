@@ -30,8 +30,14 @@ namespace MultiTerminal.Services
         /// <summary>Largest block content accepted, in characters: the same size as a whole brief.</summary>
         public const int MaxContentChars = 16_000;
 
-        /// <summary>Lowercase letter or digit first, then lowercase letters, digits, '.', '_', '-'; at most 64.</summary>
-        public static readonly Regex NamePattern = new(@"^[a-z0-9][a-z0-9._-]{0,63}$", RegexOptions.CultureInvariant);
+        /// <summary>
+        /// The name rule without anchors, shared with <see cref="BriefBlockExpander"/> so the two cannot drift:
+        /// lowercase letter or digit first, then lowercase letters, digits, '.', '_', '-'; at most 64.
+        /// </summary>
+        public const string NameBody = "[a-z0-9][a-z0-9._-]{0,63}";
+
+        /// <summary><see cref="NameBody"/>, anchored.</summary>
+        public static readonly Regex NamePattern = new("^" + NameBody + "$", RegexOptions.CultureInvariant);
 
         private readonly SQLiteConnection _connection;
         private readonly DbGate _gate = new DbGate();

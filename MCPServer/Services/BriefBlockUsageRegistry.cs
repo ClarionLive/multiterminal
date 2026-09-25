@@ -42,8 +42,9 @@ namespace MultiTerminal.MCPServer.Services
 
         /// <summary>
         /// Helpers in <paramref name="projectId"/> whose job used block <paramref name="name"/> at a version
-        /// below <paramref name="newVersion"/>. A helper given two versions of the block (latest and a pinned
-        /// one) is listed once, with the highest version it holds, and only if that is still older.
+        /// below <paramref name="newVersion"/> through a LATEST reference (<c>{{block:name}}</c>). A pinned use
+        /// (<c>{{block:name@N}}</c>) was a deliberate choice of that version and is never stale (pipeline Run 1,
+        /// code-reviewer + debugger). A helper holding several latest uses is listed once, with the highest.
         /// </summary>
         public IReadOnlyList<StaleUser> FindStale(string? projectId, string? name, int newVersion)
         {
@@ -61,7 +62,7 @@ namespace MultiTerminal.MCPServer.Services
                     int held = 0;
                     foreach (var b in e.Blocks)
                     {
-                        if (string.Equals(b.Name, name, StringComparison.Ordinal) && b.Version > held)
+                        if (!b.Pinned && string.Equals(b.Name, name, StringComparison.Ordinal) && b.Version > held)
                             held = b.Version;
                     }
 

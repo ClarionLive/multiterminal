@@ -103,7 +103,8 @@ namespace MultiTerminal.Tests
 
             Assert.True(r.Success);
             Assert.Equal("a NEW b OLD c NEW", r.Text);
-            Assert.Equal(new[] { new BriefBlockUse("rules", 2), new BriefBlockUse("rules", 1) }, r.Used);
+            // v2 came in through {{block:rules}} (latest), v1 only through {{block:rules@1}} (pinned).
+            Assert.Equal(new[] { new BriefBlockUse("rules", 2, Pinned: false, CreatedBy: "A"), new BriefBlockUse("rules", 1, Pinned: true, CreatedBy: "A") }, r.Used);
         }
 
         [Fact]
