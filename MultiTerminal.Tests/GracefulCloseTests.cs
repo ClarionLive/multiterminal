@@ -87,6 +87,26 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
+        public async Task A_helper_busy_when_the_notice_arrives_gets_the_next_turn_too()
+        {
+            // Mid-turn at notice time: the end of THAT turn came before it could read the notice, so the close
+            // waits for the turn the notice starts (pipeline Run 1, verifier).
+            using var h = new Harness();
+            h.Feed.RecordGeneralActivity("TOOL_COMPLETE", "Bob", "still working", detailsJson: "{\"agent_id\":null}");
+
+            var closing = h.Close(graceful: true, timeoutSec: 30);
+            await Task.Delay(200);
+            h.Feed.RecordGeneralActivity("TURN_END", "Bob", "the turn it was in", detailsJson: "{\"agent_id\":null}");
+            await Task.Delay(400);
+            Assert.Empty(h.Closed); // one turn end is not enough for a helper that was busy
+            h.Feed.RecordGeneralActivity("TURN_END", "Bob", "the turn the notice started", detailsJson: "{\"agent_id\":null}");
+
+            var ok = Assert.IsType<OkObjectResult>(await closing);
+            Assert.Equal("turn_ended", Prop(ok.Value, "outcome"));
+            Assert.Single(h.Closed);
+        }
+
+        [Fact]
         public async Task A_turn_that_ended_before_the_notice_and_a_subagent_turn_end_do_not_count()
         {
             using var h = new Harness();

@@ -526,6 +526,17 @@ namespace MultiTerminal.API.Controllers
             long watermark = _activityFeed?.GetMaxActivityId() ?? long.MaxValue;
             string helperName = helper.Name;
 
+            // A helper that is MID-TURN when the notice arrives would end that turn without having read it, and
+            // closing then gives it no turn to act (pipeline Run 1, verifier). So a busy helper must end TWO
+            // turns: the one it was in, and the one the notice starts. "Busy" = its latest row is anything but
+            // a main-thread TURN_END; any doubt (a subagent row, a quiet tool row) counts as busy, which only
+            // ever means more time. No row at all (never active) counts as idle.
+            var last = _activityFeed?.GetLastActivityByActor(helperName);
+            bool busy = last != null
+                && !(string.Equals(last.ActivityType, "TURN_END", StringComparison.OrdinalIgnoreCase)
+                     && !AgentActivityWatcher.LooksLikeSubagent(last.DetailsJson));
+            int turnEndsNeeded = busy ? 2 : 1;
+
             string notice =
                 $"🛑 {caller.Name} is closing your pane (graceful close). Finish the step you are on and save anything you need: "
                 + "commit your work, write continuation notes, update the board. Then call ready_to_close. "
@@ -537,7 +548,7 @@ namespace MultiTerminal.API.Controllers
             var clock = System.Diagnostics.Stopwatch.StartNew();
             var result = await _spawnService.GracefulClose.WaitAsync(
                 target.HelperDocId,
-                () => _activityFeed != null && HelperTurnEndedSince(watermark, helperName),
+                () => _activityFeed != null && HelperTurnEndsSince(watermark, helperName) >= turnEndsNeeded,
                 TimeSpan.FromSeconds(seconds),
                 GracefulClosePoll);
 
@@ -551,23 +562,24 @@ namespace MultiTerminal.API.Controllers
         }
 
         /// <summary>
-        /// Whether the helper's MAIN thread wrote a TURN_END after <paramref name="watermark"/>. Subagent rows
+        /// How many TURN_ENDs the helper's MAIN thread wrote after <paramref name="watermark"/>. Subagent rows
         /// are excluded with the same rule the attention watcher uses: a subagent finishing says nothing about
         /// whether the helper itself stopped.
         /// </summary>
-        private bool HelperTurnEndedSince(long watermark, string helperName)
+        private int HelperTurnEndsSince(long watermark, string helperName)
         {
+            int count = 0;
             foreach (var row in _activityFeed.GetActivitiesAfterId(watermark))
             {
                 if (string.Equals(row.ActivityType, "TURN_END", StringComparison.OrdinalIgnoreCase)
                     && string.Equals(row.Actor, helperName, StringComparison.OrdinalIgnoreCase)
                     && !AgentActivityWatcher.LooksLikeSubagent(row.DetailsJson))
                 {
-                    return true;
+                    count++;
                 }
             }
 
-            return false;
+            return count;
         }
 
         /// <summary>
