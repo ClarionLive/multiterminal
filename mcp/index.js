@@ -1212,7 +1212,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "close_helper",
-        description: "Close the pane of a HELPER YOU SPAWNED with spawn_helper, when its work is done. The pane closes exactly as if the Owner clicked its tab's X: the helper's process is ended immediately, with no chance to finish or save, so first make sure it has reported back and committed anything it was asked to keep.\n\nOnly the pane that spawned a helper can close it. MultiTerminal checks this by your pane's MULTITERMINAL_LAUNCH_NONCE, not by any name you pass, so you cannot close another agent's helper, a terminal the Owner opened, or yourself. Helpers spawned before MultiTerminal last restarted, or spawned from the phone app, cannot be closed this way; ask the Owner. The answer for a helper you did not spawn is the same as for one that does not exist.",
+        description: "Close the pane of a HELPER YOU SPAWNED with spawn_helper, when its work is done. The pane closes exactly as if the Owner clicked its tab's X: the helper's process is ended immediately, with no chance to finish or save, so first make sure it has reported back and committed anything it was asked to keep, OR pass graceful:true to let it finish its turn first.\n\nOnly the pane that spawned a helper can close it. MultiTerminal checks this by your pane's MULTITERMINAL_LAUNCH_NONCE, not by any name you pass, so you cannot close another agent's helper, a terminal the Owner opened, or yourself. Helpers spawned before MultiTerminal last restarted, or spawned from the phone app, cannot be closed this way; ask the Owner. The answer for a helper you did not spawn is the same as for one that does not exist.",
         inputSchema: {
           type: "object",
           properties: {
@@ -1220,8 +1220,24 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               description: "The helper's name as spawn_helper returned it (terminalName), e.g. \"Bob\" or \"Bob-2\".",
             },
+            graceful: {
+              type: "boolean",
+              description: "Give the helper a chance to finish first. MultiTerminal messages it that it is being closed (finish the step, save what it needs, then call ready_to_close), then closes when it calls ready_to_close, when its turn ends, or at timeoutSec, whichever comes first. The result says which (acknowledged / turn_ended / timed_out). This call waits that long. Default false: close at once.",
+            },
+            timeoutSec: {
+              type: "number",
+              description: "Longest graceful wait in seconds. Default 60, clamped to 5..600. Ignored unless graceful is true.",
+            },
           },
           required: ["terminalName"],
+        },
+      },
+      {
+        name: "ready_to_close",
+        description: "FOR A SPAWNED HELPER: tell your spawner you are ready for your pane to be closed. Call it ONLY after a message told you your pane is being closed (a graceful close_helper), and only once you have saved what you need (commits, continuation notes, board updates). Your pane closes shortly after. It proves your own pane with your MULTITERMINAL_LAUNCH_NONCE and takes no arguments. If no close is waiting, it says so and nothing happens.",
+        inputSchema: {
+          type: "object",
+          properties: {},
         },
       },
       {
@@ -4287,15 +4303,51 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
         // Errors propagate with the controller's own detail: 401 (pane not proven), 404 (no open helper
         // by that name that this pane spawned), 409 (ambiguous name).
+        // Task 7d977b9f: a graceful close waits server-side for up to timeoutSec, so this call's own HTTP
+        // timeout must outlast it, or the tool would report a failure for a close that then goes ahead.
+        const graceful = args.graceful === true;
+        const waitSec = Math.min(600, Math.max(5, Number(args.timeoutSec) || 60));
         const r = await apiCall(
           "/api/spawn/terminal/close",
           "POST",
-          { terminalName: String(args.terminalName).trim() },
-          API_TIMEOUT_MS,
+          { terminalName: String(args.terminalName).trim(), graceful, timeoutSec: graceful ? waitSec : null },
+          graceful ? (waitSec + 15) * 1000 : API_TIMEOUT_MS,
           { "X-MultiTerminal-Launch-Nonce": closerNonce },
         );
+        const how = {
+          acknowledged: `it called ready_to_close after ${r.waitedSeconds}s`,
+          turn_ended: `its turn ended after ${r.waitedSeconds}s without calling ready_to_close`,
+          timed_out: `it neither called ready_to_close nor ended its turn within ${waitSec}s`,
+          not_connected: "it had never connected (no session to tell), so it was closed at once",
+          notice_failed: "the closing notice could not be delivered, so it was closed at once",
+        }[r.outcome];
         return {
-          content: [{ type: "text", text: `🗙 Closed helper "${r.terminalName}" (docId ${r.docId}). Its pane is gone and its process has ended.` }],
+          content: [{
+            type: "text",
+            text: `🗙 Closed helper "${r.terminalName}" (docId ${r.docId}). Its pane is gone and its process has ended.`
+              + (how ? `\nGraceful close: ${how}.` : ""),
+          }],
+        };
+      }
+
+      case "ready_to_close": {
+        // Task 7d977b9f. The helper's own nonce, from its environment, is the only proof accepted: an argument
+        // would let any agent acknowledge on another helper's behalf.
+        const nonce = process.env.MULTITERMINAL_LAUNCH_NONCE;
+        if (!nonce) {
+          return {
+            content: [{ type: "text", text: "❌ MULTITERMINAL_LAUNCH_NONCE is not set in this session, so MultiTerminal cannot tell which pane is ready. This tool only works inside a terminal MultiTerminal launched." }],
+            isError: true,
+          };
+        }
+        const r = await apiCall("/api/spawn/terminal/ready-to-close", "POST", null, API_TIMEOUT_MS, { "X-MultiTerminal-Launch-Nonce": nonce });
+        return {
+          content: [{
+            type: "text",
+            text: r.acknowledged
+              ? "✅ Your spawner has been told you are ready. Your pane closes in a moment; stop here."
+              : "Nobody is closing your pane right now, so nothing happened. Carry on with your work.",
+          }],
         };
       }
 

@@ -63,6 +63,12 @@ namespace MultiTerminal.MCPServer.Services
         public BriefBlockUsageRegistry BlockUsage { get; } = new BriefBlockUsageRegistry();
 
         /// <summary>
+        /// Graceful closes waiting on a helper (task 7d977b9f): SpawnController begins and ends them and serves
+        /// the helper's ready_to_close acknowledgement.
+        /// </summary>
+        public GracefulCloseCoordinator GracefulClose { get; } = new GracefulCloseCoordinator();
+
+        /// <summary>
         /// Callback that closes a terminal pane by DocId, set by MainForm (task 7f389704). It closes the
         /// pane exactly as clicking its tab's ✕ does, which kills the pane's process tree. Returns
         /// whether a pane with that DocId was open. Authorization is the caller's job, not this one's.

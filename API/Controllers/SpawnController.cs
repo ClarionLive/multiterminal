@@ -18,13 +18,15 @@ namespace MultiTerminal.API.Controllers
         private readonly ProjectDatabase _projectDatabase;
         private readonly MessageBroker _broker;
         private readonly BriefBlockStore _briefBlocks;
+        private readonly ActivityFeedService _activityFeed;
 
-        public SpawnController(SpawnService spawnService, ProjectDatabase projectDatabase, MessageBroker broker, BriefBlockStore briefBlocks = null)
+        public SpawnController(SpawnService spawnService, ProjectDatabase projectDatabase, MessageBroker broker, BriefBlockStore briefBlocks = null, ActivityFeedService activityFeed = null)
         {
             _spawnService = spawnService;
             _projectDatabase = projectDatabase;
             _broker = broker;
             _briefBlocks = briefBlocks;
+            _activityFeed = activityFeed;
         }
 
         /// <summary>
@@ -461,6 +463,26 @@ namespace MultiTerminal.API.Controllers
             }
 
             var target = matches[0];
+
+            // Graceful close (task 7d977b9f): only after the ownership check above, which is unchanged. The
+            // immediate close below is what runs when graceful is not asked for.
+            string outcome = "immediate";
+            double waitedSeconds = 0;
+            if (request.Graceful)
+            {
+                if (!_spawnService.GracefulClose.TryBegin(target.HelperDocId))
+                    return Problem(detail: $"A graceful close of '{target.HelperName}' is already waiting; nothing more was done.", statusCode: 409);
+
+                try
+                {
+                    (outcome, waitedSeconds) = await WaitForGracefulCloseAsync(caller, target, request.TimeoutSec);
+                }
+                finally
+                {
+                    _spawnService.GracefulClose.End(target.HelperDocId);
+                }
+            }
+
             var (closed, error) = await _spawnService.CloseSpawnedPaneAsync(target.HelperDocId);
             if (error != null)
                 return Problem(detail: error, statusCode: 500);
@@ -472,7 +494,101 @@ namespace MultiTerminal.API.Controllers
                 return Problem(detail: $"Helper '{target.HelperName}' is no longer open; nothing was closed.", statusCode: 404);
             }
 
-            return Ok(new { closed = true, terminalName = target.HelperName, docId = target.HelperDocId });
+            return Ok(new { closed = true, terminalName = target.HelperName, docId = target.HelperDocId, outcome, waitedSeconds });
+        }
+
+        /// <summary>Default wait for a graceful close, and its bounds, in seconds (task 7d977b9f).</summary>
+        internal const int GracefulCloseDefaultSeconds = 60;
+        internal const int GracefulCloseMinSeconds = 5;
+        internal const int GracefulCloseMaxSeconds = 600;
+
+        /// <summary>How often a graceful close checks for the helper's turn ending. Internal for tests.</summary>
+        internal static TimeSpan GracefulClosePoll { get; set; } = TimeSpan.FromSeconds(1);
+
+        /// <summary>
+        /// Tells the helper it is being closed, then waits for the first of: it calls ready_to_close, its
+        /// turn ends, or the timeout (task 7d977b9f). Returns the outcome word the response reports:
+        /// <c>acknowledged</c>, <c>turn_ended</c>, <c>timed_out</c>, or, when there was nobody to tell,
+        /// <c>not_connected</c> / <c>notice_failed</c> (the close then goes ahead at once: a notice nobody can
+        /// read buys nothing).
+        /// </summary>
+        private async Task<(string Outcome, double WaitedSeconds)> WaitForGracefulCloseAsync(MultiTerminal.MCPServer.Models.TerminalInfo caller, SpawnedPaneRegistry.Entry target, int? timeoutSec)
+        {
+            int seconds = Math.Clamp(timeoutSec ?? GracefulCloseDefaultSeconds, GracefulCloseMinSeconds, GracefulCloseMaxSeconds);
+
+            // Addressed by DocId, and only if that exact pane is connected: a helper that never booted has no
+            // session to read the notice.
+            var helper = _broker?.GetTerminal(target.HelperDocId);
+            if (helper == null || !string.Equals(helper.DocId, target.HelperDocId, StringComparison.Ordinal))
+                return ("not_connected", 0);
+
+            // Taken BEFORE the notice, so a turn that ended earlier cannot count as the reply to it.
+            long watermark = _activityFeed?.GetMaxActivityId() ?? long.MaxValue;
+            string helperName = helper.Name;
+
+            string notice =
+                $"🛑 {caller.Name} is closing your pane (graceful close). Finish the step you are on and save anything you need: "
+                + "commit your work, write continuation notes, update the board. Then call ready_to_close. "
+                + $"If you do not, your pane closes when this turn ends, or in {seconds}s at the latest.";
+            var sent = await _broker.SendMessage(caller.Name, target.HelperDocId, notice, "high");
+            if (!sent.Success)
+                return ("notice_failed", 0);
+
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var result = await _spawnService.GracefulClose.WaitAsync(
+                target.HelperDocId,
+                () => _activityFeed != null && HelperTurnEndedSince(watermark, helperName),
+                TimeSpan.FromSeconds(seconds),
+                GracefulClosePoll);
+
+            string word = result switch
+            {
+                GracefulCloseOutcome.Acknowledged => "acknowledged",
+                GracefulCloseOutcome.TurnEnded => "turn_ended",
+                _ => "timed_out",
+            };
+            return (word, Math.Round(clock.Elapsed.TotalSeconds, 1));
+        }
+
+        /// <summary>
+        /// Whether the helper's MAIN thread wrote a TURN_END after <paramref name="watermark"/>. Subagent rows
+        /// are excluded with the same rule the attention watcher uses: a subagent finishing says nothing about
+        /// whether the helper itself stopped.
+        /// </summary>
+        private bool HelperTurnEndedSince(long watermark, string helperName)
+        {
+            foreach (var row in _activityFeed.GetActivitiesAfterId(watermark))
+            {
+                if (string.Equals(row.ActivityType, "TURN_END", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(row.Actor, helperName, StringComparison.OrdinalIgnoreCase)
+                    && !AgentActivityWatcher.LooksLikeSubagent(row.DetailsJson))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// A helper says it is ready to be closed (task 7d977b9f). The helper proves its OWN pane with its
+        /// launch nonce, so no other pane can acknowledge on its behalf. <c>acknowledged</c> is false when no
+        /// graceful close of this pane is waiting; the helper should then carry on.
+        /// </summary>
+        [HttpPost("terminal/ready-to-close")]
+        public IActionResult ReadyToClose([FromHeader(Name = LaunchNonceHeader)] string launchNonce = null)
+        {
+            var caller = _broker?.GetConnectedPaneByLaunchNonce(launchNonce);
+            if (caller == null || string.IsNullOrEmpty(caller.DocId))
+            {
+                return StatusCode(401, new
+                {
+                    error = "This request did not present the launch nonce of a connected MultiTerminal pane.",
+                });
+            }
+
+            bool acknowledged = _spawnService.GracefulClose.Acknowledge(caller.DocId);
+            return Ok(new { acknowledged, terminalName = caller.Name });
         }
 
         /// <summary>Upper bound on <see cref="SpawnTerminalRequest.InitialPrompt"/>, in characters.</summary>
@@ -547,6 +663,15 @@ namespace MultiTerminal.API.Controllers
     {
         /// <summary>The helper's registered name, as spawn_helper returned it (terminalName).</summary>
         public string TerminalName { get; set; }
+
+        /// <summary>
+        /// Optional (task 7d977b9f): tell the helper first and wait for it to acknowledge, end its turn, or
+        /// time out, then close. False (the default) closes at once, as before.
+        /// </summary>
+        public bool Graceful { get; set; }
+
+        /// <summary>Longest graceful wait in seconds; default 60, clamped to [5, 600]. Ignored unless Graceful.</summary>
+        public int? TimeoutSec { get; set; }
     }
 
     public class SpawnAgentProcessRequest
