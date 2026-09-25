@@ -4306,7 +4306,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         // Task 7d977b9f: a graceful close waits server-side for up to timeoutSec, so this call's own HTTP
         // timeout must outlast it, or the tool would report a failure for a close that then goes ahead.
         const graceful = args.graceful === true;
-        const waitSec = Math.min(600, Math.max(5, Number(args.timeoutSec) || 60));
+        // Only a missing value means the default; the server field is an int, so round (12.5 would not bind).
+        const requestedSec = args.timeoutSec === undefined || args.timeoutSec === null ? 60 : Math.round(Number(args.timeoutSec));
+        const waitSec = Math.min(600, Math.max(5, Number.isFinite(requestedSec) ? requestedSec : 60));
         const r = await apiCall(
           "/api/spawn/terminal/close",
           "POST",

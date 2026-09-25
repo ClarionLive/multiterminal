@@ -522,8 +522,6 @@ namespace MultiTerminal.API.Controllers
             if (helper == null || !string.Equals(helper.DocId, target.HelperDocId, StringComparison.Ordinal))
                 return ("not_connected", 0);
 
-            // Taken BEFORE the notice, so a turn that ended earlier cannot count as the reply to it.
-            long watermark = _activityFeed?.GetMaxActivityId() ?? long.MaxValue;
             string helperName = helper.Name;
 
             // A helper that is MID-TURN when the notice arrives would end that turn without having read it, and
@@ -531,11 +529,23 @@ namespace MultiTerminal.API.Controllers
             // turns: the one it was in, and the one the notice starts. "Busy" = its latest row is anything but
             // a main-thread TURN_END; any doubt (a subagent row, a quiet tool row) counts as busy, which only
             // ever means more time. No row at all (never active) counts as idle.
+            //
+            // Read BEFORE the watermark (pipeline Run 1, code-reviewer): a turn ending between the two reads is
+            // then seen as busy AND counted after the watermark, costing at most one extra turn. The other order
+            // saw it as idle and let that same, pre-notice turn end satisfy the close.
             var last = _activityFeed?.GetLastActivityByActor(helperName);
-            bool busy = last != null
-                && !(string.Equals(last.ActivityType, "TURN_END", StringComparison.OrdinalIgnoreCase)
-                     && !AgentActivityWatcher.LooksLikeSubagent(last.DetailsJson));
+            bool busy = last != null && !IsMainThreadTurnEnd(last);
             int turnEndsNeeded = busy ? 2 : 1;
+
+            // Taken BEFORE the notice, so a turn that ended earlier cannot count as the reply to it. Without an
+            // activity feed (not expected: it is a DI singleton) no turn end can be seen, and only the
+            // acknowledgement or the timeout ends the wait.
+            long watermark = _activityFeed?.GetMaxActivityId() ?? long.MaxValue;
+
+            // The clock starts BEFORE the notice (pipeline Run 1, debugger): the MCP call's own timeout is
+            // timeoutSec + 15 s, so the send has to come out of the same budget or a slow delivery would outlast
+            // the caller, which would then report a failure for a close that still went ahead.
+            var clock = System.Diagnostics.Stopwatch.StartNew();
 
             string notice =
                 $"🛑 {caller.Name} is closing your pane (graceful close). Finish the step you are on and save anything you need: "
@@ -545,42 +555,66 @@ namespace MultiTerminal.API.Controllers
             if (!sent.Success)
                 return ("notice_failed", 0);
 
-            var clock = System.Diagnostics.Stopwatch.StartNew();
+            // The probe reads forward from a MOVING watermark and keeps a running count (pipeline Run 1,
+            // code-reviewer): re-reading from the fixed one would stop at the feed's 200-row page, and a busy feed
+            // would push the helper's TURN_END past it, so the close would silently degrade to a timeout.
+            int turnEnds = 0;
+            long readFrom = watermark;
+            bool helperGone = false;
+            bool TurnEnded()
+            {
+                // A pane that went away mid-wait (the Owner closed it) can neither end a turn nor acknowledge;
+                // stop waiting for it instead of running out the clock (pipeline Run 1, debugger).
+                var still = _broker.GetTerminal(target.HelperDocId);
+                if (still == null || !string.Equals(still.DocId, target.HelperDocId, StringComparison.Ordinal))
+                {
+                    helperGone = true;
+                    return true;
+                }
+
+                if (_activityFeed == null)
+                    return false;
+
+                while (true)
+                {
+                    var page = _activityFeed.GetActivitiesAfterId(readFrom);
+                    foreach (var row in page)
+                    {
+                        readFrom = Math.Max(readFrom, row.Id);
+                        if (string.Equals(row.Actor, helperName, StringComparison.Ordinal) && IsMainThreadTurnEnd(row))
+                            turnEnds++;
+                    }
+
+                    if (page.Count == 0 || turnEnds >= turnEndsNeeded)
+                        return turnEnds >= turnEndsNeeded;
+                }
+            }
+
+            TimeSpan left = TimeSpan.FromSeconds(seconds) - clock.Elapsed;
             var result = await _spawnService.GracefulClose.WaitAsync(
                 target.HelperDocId,
-                () => _activityFeed != null && HelperTurnEndsSince(watermark, helperName) >= turnEndsNeeded,
-                TimeSpan.FromSeconds(seconds),
+                TurnEnded,
+                left > TimeSpan.Zero ? left : TimeSpan.Zero,
                 GracefulClosePoll);
 
             string word = result switch
             {
                 GracefulCloseOutcome.Acknowledged => "acknowledged",
-                GracefulCloseOutcome.TurnEnded => "turn_ended",
+                GracefulCloseOutcome.TurnEnded => helperGone ? "gone" : "turn_ended",
                 _ => "timed_out",
             };
             return (word, Math.Round(clock.Elapsed.TotalSeconds, 1));
         }
 
         /// <summary>
-        /// How many TURN_ENDs the helper's MAIN thread wrote after <paramref name="watermark"/>. Subagent rows
-        /// are excluded with the same rule the attention watcher uses: a subagent finishing says nothing about
-        /// whether the helper itself stopped.
+        /// Whether a row is a TURN_END by the MAIN thread. Subagent rows are excluded with the same rule the
+        /// attention watcher uses: a subagent finishing says nothing about whether the helper itself stopped.
+        /// The actor is compared ordinally everywhere here, the same as GetLastActivityByActor's SQL "=", so the
+        /// busy check and the count cannot disagree about who the helper is (pipeline Run 1, code-reviewer).
         /// </summary>
-        private int HelperTurnEndsSince(long watermark, string helperName)
-        {
-            int count = 0;
-            foreach (var row in _activityFeed.GetActivitiesAfterId(watermark))
-            {
-                if (string.Equals(row.ActivityType, "TURN_END", StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(row.Actor, helperName, StringComparison.OrdinalIgnoreCase)
-                    && !AgentActivityWatcher.LooksLikeSubagent(row.DetailsJson))
-                {
-                    count++;
-                }
-            }
-
-            return count;
-        }
+        private static bool IsMainThreadTurnEnd(ActivityFeedEntry row)
+            => string.Equals(row.ActivityType, AgentActivityWatcher.TurnEndType, StringComparison.OrdinalIgnoreCase)
+               && !AgentActivityWatcher.LooksLikeSubagent(row.DetailsJson);
 
         /// <summary>
         /// A helper says it is ready to be closed (task 7d977b9f). The helper proves its OWN pane with its

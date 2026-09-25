@@ -107,6 +107,42 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
+        public async Task The_helpers_turn_end_is_seen_behind_more_than_a_page_of_other_agents_rows()
+        {
+            // The feed returns 200 rows per read. Re-reading from a fixed watermark never got past them, so a
+            // busy feed turned every graceful close into a timeout (pipeline Run 1, debugger + code-reviewer).
+            using var h = new Harness();
+
+            var closing = h.Close(graceful: true, timeoutSec: 30);
+            await Task.Delay(200);
+            for (int i = 0; i < 450; i++)
+                h.Feed.RecordGeneralActivity("TOOL_COMPLETE", "SomeoneElse", $"row {i}", detailsJson: "{\"agent_id\":null}");
+            h.Feed.RecordGeneralActivity("TURN_END", "Bob", "turn ended", detailsJson: "{\"agent_id\":null}");
+
+            var ok = Assert.IsType<OkObjectResult>(await closing);
+            Assert.Equal("turn_ended", Prop(ok.Value, "outcome"));
+            Assert.True((double)Prop(ok.Value, "waitedSeconds")! < 25, "the turn end must end the wait, not the timeout");
+        }
+
+        [Fact]
+        public async Task A_helper_pane_that_goes_away_mid_wait_ends_the_wait()
+        {
+            using var h = new Harness();
+
+            var closing = h.Close(graceful: true, timeoutSec: 30);
+            await Task.Delay(200);
+            h.Broker.UnregisterTerminal(HelperDocId);
+
+            // The wait ends promptly with "gone" instead of running out the clock. (Live, the pane is gone, so the
+            // close that follows finds nothing and answers 404; this harness's close stub always succeeds.)
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var result = await closing;
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), "a vanished pane must not run out the clock");
+            Assert.Equal(new[] { HelperDocId }, h.Closed);
+            Assert.Equal("gone", Prop(Assert.IsType<OkObjectResult>(result).Value, "outcome"));
+        }
+
+        [Fact]
         public async Task A_turn_that_ended_before_the_notice_and_a_subagent_turn_end_do_not_count()
         {
             using var h = new Harness();
