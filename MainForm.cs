@@ -1914,13 +1914,8 @@ namespace MultiTerminal
             // Through the broker's bounded registration-write path (task cd0c3383), not a direct
             // UpdateActivity: that waits up to the write gate's 10s default on the register_terminal
             // request thread, behind a code-graph chunk right after startup. Now it waits at most
-            // RegisteredSubscriberWriteBudgetMs, then lands in the background in registration order.
-            var broker = _mcpServer?.Broker;
-            var activity = broker?.ActivityService;
-            if (broker != null && activity != null)
-            {
-                broker.RunRegisteredSubscriberWrite(e.Name, () => activity.UpdateActivity(e.Name, "idle", "Just connected"));
-            }
+            // ConnectedActivitySeedBudgetMs, then lands in the background in registration order.
+            _mcpServer?.Broker?.SeedConnectedActivity(e.Name);
 
             _debugLogService?.Info("MainForm", $"Terminal registered: {e.Name}, seeded initial activity");
 

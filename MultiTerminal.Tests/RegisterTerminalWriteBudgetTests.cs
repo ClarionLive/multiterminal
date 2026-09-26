@@ -252,21 +252,20 @@ namespace MultiTerminal.Tests
 
         /// <summary>
         /// A <c>TerminalRegistered</c> subscriber that writes (MainForm's "Just connected" activity seed)
-        /// goes through <see cref="MessageBroker.RunRegisteredSubscriberWrite"/> (task cd0c3383). Under a
+        /// goes through <see cref="MessageBroker.SeedConnectedActivity"/> (task cd0c3383). Under a
         /// held gate the registration still returns in about the subscriber's 250ms budget, NOT that plus
         /// the profile write's 2s: once the seed is queued, the profile write queues behind it without a
         /// wait of its own. Both land after the gate frees, in the order they were requested.
         /// </summary>
         /// <remarks>
         /// The subscriber here stands in for MainForm.OnMcpTerminalRegistered, which is not constructible
-        /// in a test; that MainForm calls this method is by reading it, not pinned.
+        /// in a test; that MainForm calls SeedConnectedActivity is by reading it, not pinned.
         /// </remarks>
         [Fact]
         public async Task A_writing_TerminalRegistered_subscriber_does_not_add_a_second_budget()
         {
             using var broker = NewBroker();
-            broker.TerminalRegistered += (_, t) =>
-                broker.RunRegisteredSubscriberWrite(t.Name, () => broker.ActivityService.UpdateActivity(t.Name, "idle", "Just connected"));
+            broker.TerminalRegistered += (_, t) => broker.SeedConnectedActivity(t.Name);
 
             var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -301,6 +300,90 @@ namespace MultiTerminal.Tests
             Assert.NotNull(activity);
             Assert.Equal("Connected", activity.Activity);
             Assert.True(broker.GetProfile("Sol").Profile.IsOnline);
+        }
+
+        /// <summary>
+        /// A RETURNING agent (profile on file, offline since startup) that registers while its write is
+        /// deferred is listed as soon as the call returns (pipeline run 1, Debugger MEDIUM). GetTerminals
+        /// used to hide any connected row whose cached profile was offline, so during exactly the startup
+        /// contention this ticket is about, a routable terminal vanished from list_terminals, the roster
+        /// and every panel until its deferred write landed.
+        /// </summary>
+        [Fact]
+        public async Task A_returning_agent_is_listed_while_its_registration_write_is_deferred()
+        {
+            using var broker = NewBroker();
+
+            // What SetAllProfilesOffline leaves for an agent MT has seen before.
+            Assert.True(broker.SetProfileOnline("Rho").Success);
+            Assert.True(broker.SetProfileOffline("Rho").Success);
+
+            var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holder = HoldGate(held, release.Task);
+
+            try
+            {
+                Assert.True(await CompletesAsync(held.Task, Generous), "holder never took the gate");
+
+                var register = Task.Run(() => broker.RegisterTerminal("Rho", docId: "DRho"));
+                Assert.True(await CompletesAsync(register, TimeSpan.FromMilliseconds(HoldMs - 500)), "RegisterTerminal did not return");
+                Assert.True((await register).Success);
+
+                // The discriminator: the write really is still queued and the profile still offline.
+                Assert.False(broker.DeferredRegistrationWrites.IsCompleted, "nothing was deferred");
+                Assert.False(broker.GetProfile("Rho").Profile.IsOnline, "profile went online before the gate freed");
+
+                Assert.Contains(broker.GetTerminals(), t => t.Name == "Rho");
+                Assert.Contains("Rho", broker.GetOnlineAgentNames());
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                await CompletesAsync(holder, Generous);
+            }
+
+            Assert.True(await CompletesAsync(broker.DeferredRegistrationWrites, Generous), "deferred write never completed");
+            Assert.True(broker.GetProfile("Rho").Profile.IsOnline);
+        }
+
+        /// <summary>
+        /// A queued rename does not mark its OLD name offline when a live terminal holds that name by
+        /// the time it runs (pipeline run 1, Debugger LOW). Here a second placeholder still holds
+        /// "Unassigned".
+        /// </summary>
+        [Fact]
+        public async Task A_deferred_rename_leaves_the_old_name_online_when_another_live_terminal_holds_it()
+        {
+            using var broker = NewBroker();
+            Assert.True(broker.SetProfileOnline("Unassigned").Success);
+
+            Assert.True(broker.RegisterTerminal("Unassigned", docId: "DP1", nonce: "NP1").Success);
+            Assert.True(broker.RegisterTerminal("Unassigned", docId: "DP2", nonce: "NP2").Success);
+
+            var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holder = HoldGate(held, release.Task);
+
+            try
+            {
+                Assert.True(await CompletesAsync(held.Task, Generous), "holder never took the gate");
+
+                var register = Task.Run(() => broker.RegisterTerminal("Ivo", docId: "DP1", nonce: "NP1"));
+                Assert.True(await CompletesAsync(register, TimeSpan.FromMilliseconds(HoldMs - 500)), "RegisterTerminal did not return");
+                Assert.True((await register).Success);
+                Assert.False(broker.DeferredRegistrationWrites.IsCompleted, "nothing was deferred");
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                await CompletesAsync(holder, Generous);
+            }
+
+            Assert.True(await CompletesAsync(broker.DeferredRegistrationWrites, Generous), "deferred write never completed");
+            Assert.True(broker.IsAgentNameHeldByLiveTerminal("Unassigned"), "setup: DP2 should still hold the placeholder name");
+            Assert.True(broker.GetProfile("Unassigned").Profile.IsOnline, "the queued rename marked a live old name offline");
+            Assert.True(broker.GetProfile("Ivo").Profile.IsOnline);
         }
     }
 }

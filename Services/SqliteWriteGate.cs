@@ -261,8 +261,9 @@ namespace MultiTerminal.Services
         /// <summary>
         /// <para>Hands the gate to a waiting writer before a back-to-back writer takes it again (task
         /// cd0c3383). Call between two write scopes, AFTER the first is disposed. Returns at once when
-        /// nobody is waiting; otherwise returns as soon as another thread holds the permit, or nobody is
-        /// waiting any more, or <paramref name="maxMs"/> passes.</para>
+        /// nobody is waiting. Otherwise it returns as soon as another thread holds the permit, or nobody is
+        /// waiting any more, or <paramref name="maxMs"/> passes. So the handover happens within
+        /// <paramref name="maxMs"/>, if a waiter is still queued; it is not guaranteed beyond that.</para>
         ///
         /// <para>Why it is needed: the semaphore is not FIFO. A thread that releases and immediately
         /// re-acquires usually wins against a waiter that was just woken, because the waiter still has to

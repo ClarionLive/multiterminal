@@ -530,9 +530,7 @@ namespace MultiTerminal.API.Controllers
                 //
                 // Both scans run AT THE SAME TIME (task cd0c3383). They are independent (separate
                 // coalescers, no shared state) and were awaited one after the other, which put
-                // ~1.2-1.6s + ~1.7-2.2s end to end inside the 3s budget. Stranded dirs are scoped by
-                // path containment under the project root (segment-bounded so a sibling name-prefix
-                // doesn't match); see rootPrefix below.
+                // ~1.2-1.6s + ~1.7-2.2s end to end inside the 3s budget.
                 var (mergeScan, strandedScan) = await RunConcurrentlyAsync(
                     () => janitor.ScanPendingMergesAsync(
                         id => _broker.TryGetProjectPathForTask(id),
@@ -570,6 +568,8 @@ namespace MultiTerminal.API.Controllers
                     leftoverBranchCount++;
                 }
 
+                // Stranded dirs scoped by path containment under the project root
+                // (segment-bounded so a sibling name-prefix doesn't match).
                 // Normalize entry.Path's separators BEFORE building the prefix
                 // (e85eba13 adversary MEDIUM): a project registered with forward
                 // slashes ("H:/Repo") otherwise yields a prefix no backslash

@@ -16,7 +16,7 @@ namespace MultiTerminal.MCPServer.Services
     /// Routes messages between terminals and maintains message queues.
     /// Supports SQLite persistence for reliable delivery with retry.
     /// </summary>
-    public class MessageBroker : IDisposable, IRemoteModeSink, ITaskServiceHost, IProfileServiceHost, IGlossBackfillHost
+    public class MessageBroker : IDisposable, IRemoteModeSink, ITaskServiceHost, IProfileServiceHost, IGlossBackfillHost, IDeferredGatedWriteHost
     {
         private bool _isDisposed;
 
@@ -1609,6 +1609,10 @@ namespace MultiTerminal.MCPServer.Services
             // event raising + IsTemporaryAgent route back through the broker.
             _profileService = new ProfileService(_taskDb, this);
 
+            // Registration-write chain (task cd0c3383). `this` is the IDeferredGatedWriteHost: liveness,
+            // the offline write for a name that went away, and logging.
+            _registrationWrites = new DeferredGatedWriteChain(this, "MessageBroker.RegisterTerminal");
+
             try
             {
                 _projectDb = new ProjectDatabase();
@@ -1705,6 +1709,14 @@ namespace MultiTerminal.MCPServer.Services
         private void LogError(string message)
         {
             DebugLogService?.Error("MessageBroker", message);
+        }
+
+        /// <summary>
+        /// Logs a warning to DebugLogService (if available).
+        /// </summary>
+        private void LogWarning(string message)
+        {
+            DebugLogService?.Warning("MessageBroker", message);
         }
 
         /// <summary>
@@ -3102,10 +3114,7 @@ namespace MultiTerminal.MCPServer.Services
             switch (outcome.Kind)
             {
                 case RegistrationOutcomeKind.DocIdRename:
-                    RunRegistrationProfileWrite(
-                        outcome.Name,
-                        () => ApplyRenameProfileTransition(outcome.OldName, outcome.Name, outcome.IsTeamLead),
-                        whenNoLongerLive: () => MarkRenamedFromProfileOffline(outcome.OldName));
+                    RunRegistrationWrite(RenameRegistrationWrite(outcome.OldName, outcome.Name, outcome.IsTeamLead));
 
                     // Re-raise event so MainForm updates tab title
                     RaiseSafe(TerminalRegistered, outcome.Row);
@@ -3116,20 +3125,16 @@ namespace MultiTerminal.MCPServer.Services
                     RaiseSafe(TerminalRegistered, outcome.Row);
 
                     // Ensure message queue exists (may be missing after disconnect/reconnect). Moved
-                    // ahead of the profile write (task cd0c3383): that write may now be deferred, and
-                    // the terminal must be routable when the call returns either way.
+                    // ahead of the registration write (task cd0c3383): that write may now be deferred,
+                    // and the terminal must be routable when the call returns either way.
                     _messageQueues.TryAdd(outcome.Row.Id, new BlockingCollection<Message>());
-                    RunRegistrationProfileWrite(
-                        outcome.Name,
-                        () => ApplyRegistrationProfile(outcome.Name, outcome.IsTeamLead));
+                    RunRegistrationWrite(ProfileRegistrationWrite(outcome.Name, outcome.IsTeamLead));
                     break;
 
                 case RegistrationOutcomeKind.Minted:
                     _messageQueues.TryAdd(outcome.Row.Id, new BlockingCollection<Message>());
                     RaiseSafe(TerminalRegistered, outcome.Row);
-                    RunRegistrationProfileWrite(
-                        outcome.Name,
-                        () => ApplyRegistrationProfile(outcome.Name, outcome.IsTeamLead));
+                    RunRegistrationWrite(ProfileRegistrationWrite(outcome.Name, outcome.IsTeamLead));
                     break;
 
                 case RegistrationOutcomeKind.Refused:
@@ -3142,32 +3147,10 @@ namespace MultiTerminal.MCPServer.Services
         }
 
         /// <summary>
-        /// Registration profile writes that missed their gate budget, run one after another in call
-        /// order (task cd0c3383). Replaced under <see cref="_deferredRegistrationWriteLock"/>.
-        /// </summary>
-        private Task _deferredRegistrationWrites = Task.CompletedTask;
-
-        private readonly object _deferredRegistrationWriteLock = new object();
-
-        /// <summary>
-        /// The tail of the deferred registration-write chain. Test seam: a test awaits it instead of
-        /// polling for the profile to flip.
-        /// </summary>
-        internal Task DeferredRegistrationWrites
-        {
-            get
-            {
-                lock (_deferredRegistrationWriteLock)
-                {
-                    return _deferredRegistrationWrites;
-                }
-            }
-        }
-
-        /// <summary>
-        /// Runs a registration's profile/activity writes under ONE write-gate admission with the
-        /// register-path budget, or defers them to the background when the budget runs out (task
-        /// cd0c3383).
+        /// Registration writes (profile + activity) that run on the register_terminal request path under
+        /// one gate admission with a budget, or queue for the background when it runs out (task cd0c3383).
+        /// The chain is <see cref="DeferredGatedWriteChain"/>; the broker supplies the writes and the
+        /// liveness rule through <see cref="IDeferredGatedWriteHost"/>.
         /// </summary>
         /// <remarks>
         /// <para>Why: these writes had no budget of their own. <c>SaveTerminalActivity</c> waits up to
@@ -3181,106 +3164,76 @@ namespace MultiTerminal.MCPServer.Services
         /// <c>ProfilesUpdated</c>/<c>ActivityUpdated</c> is safe because every subscriber marshals with
         /// <c>BeginInvoke</c>; nothing here waits for the UI thread.</para>
         /// <para>On exhaustion the write is logged and queued, never dropped and never a registration
-        /// failure: the row and its message queue already exist, so the terminal is routable. The only
-        /// visible difference is that the profile shows online a few seconds later. While anything is
-        /// queued, later writes queue behind it too, so writes for one name still land in call order.</para>
+        /// failure: the row and its message queue already exist, so the terminal is routable, and it is
+        /// LISTED too, because <see cref="GetTerminals"/> no longer consults the profile's online flag
+        /// (pipeline run 1). What a queued write delays is the profile row and the activity line.</para>
         /// </remarks>
-        /// <param name="whenNoLongerLive">Deferred path only: what to write instead when no live terminal
-        /// holds <paramref name="name"/> by the time the write runs. A rename passes its old-name-offline
-        /// half, which the synchronous path always did and which stays true whether or not the new name
-        /// is still live.</param>
-        private void RunRegistrationProfileWrite(
-            string name, Action write, Action whenNoLongerLive = null, int budgetMs = SqliteWriteGate.RegisterPathAcquireBudgetMs)
+        private readonly DeferredGatedWriteChain _registrationWrites;
+
+        /// <summary>Completes when no registration write is queued or running. Test seam.</summary>
+        internal Task DeferredRegistrationWrites => _registrationWrites.WhenIdle;
+
+        private void RunRegistrationWrite(GatedWrite write, int budgetMs = SqliteWriteGate.RegisterPathAcquireBudgetMs)
+            => _registrationWrites.Run(write, budgetMs);
+
+        /// <summary>Reuse/mint: create the profile if absent and bring it online, plus the "Connected" activity.</summary>
+        private GatedWrite ProfileRegistrationWrite(string name, bool isTeamLead)
         {
-            if (!DeferredRegistrationWrites.IsCompleted)
-            {
-                // Something is already queued. Going first would reorder this write ahead of an older
-                // one for the same name (e.g. a rename's old-name-offline after that name re-registers).
-                DeferRegistrationProfileWrite(name, write, whenNoLongerLive, "an earlier registration write is still queued");
-                return;
-            }
-
-            using (SqliteWriteGate.EnterWrite("MessageBroker.RegisterTerminal", name, timeoutMs: budgetMs))
-            {
-                // Admitted, or already inside a scope that holds the permit. A fall-through holds none.
-                if (SqliteWriteGate.IsHeldByCurrentThread)
-                {
-                    write();
-                    return;
-                }
-            }
-
-            DeferRegistrationProfileWrite(
-                name, write, whenNoLongerLive, $"write gate not acquired within {budgetMs}ms");
+            Action write = () => ApplyRegistrationProfile(name, isTeamLead);
+            return new GatedWrite(name, $"profile|{name}|{isTeamLead}", write, write, WhenGone: null);
         }
 
         /// <summary>
-        /// Gate budget for a <c>TerminalRegistered</c> subscriber's own write (task cd0c3383). Far below
-        /// <see cref="SqliteWriteGate.RegisterPathAcquireBudgetMs"/> on purpose: the subscriber runs on the
-        /// registration's request thread BEFORE the broker's own profile write, which still gets its full
-        /// 2s. Giving the subscriber 2s as well would let one registration wait two budgets. 250ms still
-        /// admits the write past a short competing write; past that it is deferred, and because it then
-        /// sits on the chain, the profile write queues behind it without waiting a budget of its own.
+        /// DocId rename. Queued, it must not mark the OLD name offline if a live terminal holds that name
+        /// by then (another placeholder usually still holds "Unassigned"); and if the NEW name is gone by
+        /// then, it still does the old-name-offline half, which the synchronous path always did.
         /// </summary>
-        internal const int RegisteredSubscriberWriteBudgetMs = 250;
+        private GatedWrite RenameRegistrationWrite(string oldName, string newName, bool isTeamLead)
+        {
+            return new GatedWrite(
+                newName,
+                $"rename|{oldName}|{newName}|{isTeamLead}",
+                Inline: () => ApplyRenameProfileTransition(oldName, newName, isTeamLead, keepOldNameIfLive: false),
+                Deferred: () => ApplyRenameProfileTransition(oldName, newName, isTeamLead, keepOldNameIfLive: true),
+                WhenGone: () =>
+                {
+                    if (!IsAgentNameHeldByLiveTerminal(oldName))
+                        MarkRenamedFromProfileOffline(oldName);
+                });
+        }
 
         /// <summary>
-        /// For <c>TerminalRegistered</c> subscribers that write SQLite (task cd0c3383): runs
-        /// <paramref name="write"/> now if the write gate is free within
-        /// <see cref="RegisteredSubscriberWriteBudgetMs"/>, otherwise logs and queues it on the same serial
-        /// chain as the registration's profile write, so the two still land in the order they were
-        /// requested. Never throws for a busy gate and never holds the registration response past the
-        /// budget. A queued write is skipped if no live terminal holds <paramref name="name"/> when it runs.
+        /// Gate budget for the "Just connected" seed a <c>TerminalRegistered</c> subscriber writes (task
+        /// cd0c3383). Far below <see cref="SqliteWriteGate.RegisterPathAcquireBudgetMs"/> on purpose: the
+        /// subscriber runs on the registration's request thread BEFORE the broker's own registration write,
+        /// which still gets its full 2s. Giving the seed 2s as well would let one registration wait two
+        /// budgets. 250ms still admits it past a short competing write; past that it is queued, and the
+        /// registration write then queues behind it without waiting a budget of its own.
         /// </summary>
-        internal void RunRegisteredSubscriberWrite(string name, Action write)
-            => RunRegistrationProfileWrite(name, write, whenNoLongerLive: null, budgetMs: RegisteredSubscriberWriteBudgetMs);
+        internal const int ConnectedActivitySeedBudgetMs = 250;
 
-        private void DeferRegistrationProfileWrite(string name, Action write, Action whenNoLongerLive, string reason)
+        /// <summary>
+        /// Records the "Just connected" activity line for a terminal that has just registered, without
+        /// holding the registration (task cd0c3383). Called by MainForm's <c>TerminalRegistered</c> handler,
+        /// which runs on the register_terminal request thread. Written now if the gate is free within
+        /// <see cref="ConnectedActivitySeedBudgetMs"/>, otherwise queued in order with the registration write.
+        /// </summary>
+        public void SeedConnectedActivity(string name)
         {
-            DebugLogService?.Warning(
-                "MessageBroker",
-                $"RegisterTerminal '{name}': profile/activity write deferred to the background ({reason}). " +
-                "The terminal is registered and routable now; its profile goes online when the write lands.");
-
-            lock (_deferredRegistrationWriteLock)
-            {
-                _deferredRegistrationWrites = _deferredRegistrationWrites.ContinueWith(
-                    _ => RunDeferredRegistrationProfileWrite(name, write, whenNoLongerLive),
-                    System.Threading.CancellationToken.None,
-                    TaskContinuationOptions.None,
-                    TaskScheduler.Default);
-            }
+            Action write = () => ActivityService?.UpdateActivity(name, "idle", "Just connected");
+            RunRegistrationWrite(new GatedWrite(name, $"seed|{name}", write, write, WhenGone: null), ConnectedActivitySeedBudgetMs);
         }
 
-        private void RunDeferredRegistrationProfileWrite(string name, Action write, Action whenNoLongerLive)
-        {
-            try
-            {
-                // Default budget: nobody is waiting on this thread, so it can queue like any other writer.
-                using (SqliteWriteGate.EnterWrite("MessageBroker.RegisterTerminal.Deferred", name))
-                {
-                    // A terminal that disconnected while this waited has already been marked offline.
-                    // Writing "online" now would leave it online until MT restarts. Asked AFTER the gate
-                    // wait, not before it: the wait is where the time passes, so a check ahead of it
-                    // answers for a moment that is already over (the test for this went red that way).
-                    // Same comparison the late-row refusal uses, so the two agree on who is live.
-                    if (!IsAgentNameHeldByLiveTerminal(name))
-                    {
-                        LogInfo($"RegisterTerminal '{name}': deferred profile write skipped, no live terminal holds the name any more.");
-                        whenNoLongerLive?.Invoke();
-                        return;
-                    }
+        bool IDeferredGatedWriteHost.IsNameLive(string name) => IsAgentNameHeldByLiveTerminal(name);
 
-                    write();
-                }
+        /// <summary>A disconnect raced the deferred write; apply its offline half again.</summary>
+        void IDeferredGatedWriteHost.OnNameGoneAfterWrite(string name) => _profileService.SetProfileOffline(name);
 
-                LogInfo($"RegisterTerminal '{name}': deferred profile write completed.");
-            }
-            catch (Exception ex)
-            {
-                LogError($"RegisterTerminal '{name}': deferred profile write failed: {ex.Message}");
-            }
-        }
+        void IDeferredGatedWriteHost.LogInfo(string message) => LogInfo("RegisterTerminal " + message);
+
+        void IDeferredGatedWriteHost.LogWarning(string message) => LogWarning("RegisterTerminal " + message);
+
+        void IDeferredGatedWriteHost.LogError(string message) => LogError("RegisterTerminal " + message);
 
         /// <summary>
         /// Auto-create the profile if absent, then bring it online. Shared by the reuse and mint paths,
@@ -3333,11 +3286,21 @@ namespace MultiTerminal.MCPServer.Services
         /// <summary>
         /// Move the profile online-ness from the placeholder's old name to the adopted real name.
         /// </summary>
-        private void ApplyRenameProfileTransition(string oldName, string newName, bool isTeamLead)
+        /// <param name="keepOldNameIfLive">True on the deferred path: by then a live terminal may hold the
+        /// old name again, and marking it offline would be wrong (pipeline run 1). False keeps the
+        /// synchronous path exactly as it was.</param>
+        private void ApplyRenameProfileTransition(string oldName, string newName, bool isTeamLead, bool keepOldNameIfLive)
         {
             try
             {
-                MarkRenamedFromProfileOffline(oldName);
+                if (keepOldNameIfLive && IsAgentNameHeldByLiveTerminal(oldName))
+                {
+                    LogInfo($"Rename {oldName} -> {newName}: '{oldName}' is held by a live terminal again; left online.");
+                }
+                else
+                {
+                    MarkRenamedFromProfileOffline(oldName);
+                }
 
                 // Mark NEW profile online (or create if doesn't exist)
                 // Skip profile creation for temporary agents (e.g. "Agent Alice")
@@ -3728,9 +3691,17 @@ namespace MultiTerminal.MCPServer.Services
         }
 
         /// <summary>
-        /// Get all registered terminals that are reachable: connected, not a temporary subagent,
-        /// with an online profile, and whose owner process is not PROVABLY dead. The Dead-only rule
-        /// (and why Unknown must stay listed) is explained inline below.
+        /// Get all registered terminals that are reachable: connected, not a temporary subagent, and
+        /// whose owner process is not PROVABLY dead. The Dead-only rule (and why Unknown must stay
+        /// listed) is explained inline below.
+        /// <para>The profile's online flag is deliberately NOT consulted (task cd0c3383, pipeline run 1).
+        /// It used to be: a connected row whose cached profile read offline was hidden. That rule came in
+        /// with the initial commit and nothing documents it. Every path that marks a profile offline also
+        /// disconnects the row (unregister, disconnect-by-name, the reaper) or runs when there are no rows
+        /// (SetAllProfilesOffline at start and exit), so the flag only ever hid rows it had no business
+        /// hiding: a returning agent whose registration write was deferred behind a busy write gate, or
+        /// whose profile write failed. Both are connected and routable. <see cref="GetOnlineAgentNames()"/>
+        /// already treats row connection plus owner liveness as the truth.</para>
         /// <para>This is the UI-LISTING view. It is the wrong accessor for "is this name taken" —
         /// see <see cref="GetAllConnectedTerminals"/> and the note at MainForm.PreRegisterTerminal.</para>
         /// </summary>
@@ -3759,16 +3730,7 @@ namespace MultiTerminal.MCPServer.Services
                 // worse than the ghost this filter removes.
                 // Ordered LAST among the cheap predicates: this one enumerates the process table,
                 // so a row the free string check would reject anyway must not pay for a probe.
-                if (ResolveOwnerLiveness(t) == OwnerLiveness.Dead) return false;
-
-                // Check if profile exists and is online
-                if (_profileService.TryGetProfile(t.Name, out var profile))
-                {
-                    return profile.IsOnline;
-                }
-
-                // If no profile exists, allow (backwards compatibility)
-                return true;
+                return ResolveOwnerLiveness(t) != OwnerLiveness.Dead;
             }).ToList();
         }
 
