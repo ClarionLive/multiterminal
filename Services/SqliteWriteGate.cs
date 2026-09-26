@@ -119,6 +119,22 @@ namespace MultiTerminal.Services
         /// </summary>
         private static readonly ThreadLocal<bool> PermitHeld = new ThreadLocal<bool>();
 
+        /// <summary>
+        /// Threads currently blocked in the gate's acquire (not reentrant pass-throughs). Read by
+        /// <see cref="YieldToWaiters"/>, which is the only reason it exists.
+        /// </summary>
+        private static int _waiters;
+
+        /// <summary>
+        /// Upper bound on one <see cref="YieldToWaiters"/> call. Small on purpose: a waiter that has been
+        /// woken needs well under this to take the permit, and the code-graph pass pays it per chunk.
+        /// </summary>
+        public const int ChunkYieldMaxMs = 100;
+
+        /// <summary>Whether any thread is blocked in the acquire. Test seam: lets a test wait for its
+        /// competitor to be queued instead of sleeping and hoping.</summary>
+        internal static bool HasWaiters => Volatile.Read(ref _waiters) > 0;
+
         private static DebugLogService? _log;
 
         /// <summary>
@@ -183,6 +199,7 @@ namespace MultiTerminal.Services
 
             bool acquired;
             var waited = Stopwatch.StartNew();
+            Interlocked.Increment(ref _waiters);
             try
             {
                 acquired = Gate.Wait(timeoutMs);
@@ -191,6 +208,10 @@ namespace MultiTerminal.Services
             {
                 // Gate torn down during shutdown — never block a late write on a disposed primitive.
                 acquired = false;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _waiters);
             }
 
             waited.Stop();
@@ -235,6 +256,41 @@ namespace MultiTerminal.Services
             }
 
             return new GateScope(WriteContentionDiagnostics.BeginWrite(owner, detail), acquired);
+        }
+
+        /// <summary>
+        /// <para>Hands the gate to a waiting writer before a back-to-back writer takes it again (task
+        /// cd0c3383). Call between two write scopes, AFTER the first is disposed. Returns at once when
+        /// nobody is waiting; otherwise returns as soon as another thread holds the permit, or nobody is
+        /// waiting any more, or <paramref name="maxMs"/> passes.</para>
+        ///
+        /// <para>Why it is needed: the semaphore is not FIFO. A thread that releases and immediately
+        /// re-acquires usually wins against a waiter that was just woken, because the waiter still has to
+        /// be scheduled. So a loop of long write chunks (the code-graph pass, 1-2.6s each) can keep the
+        /// gate for many chunks while a writer with a 2s budget, such as register_terminal, falls through.
+        /// Waiting until the permit is actually TAKEN, rather than sleeping a fixed time, makes the
+        /// handover certain whenever a waiter exists, and costs nothing when none does.</para>
+        ///
+        /// <para>No-op inside a gate scope: a reentrant caller does not hold the permit it would hand over.</para>
+        /// </summary>
+        /// <returns>True if some other thread took the permit during the call.</returns>
+        public static bool YieldToWaiters(int maxMs = ChunkYieldMaxMs)
+        {
+            if (Depth.Value > 0 || Volatile.Read(ref _waiters) == 0)
+            {
+                return false;
+            }
+
+            try
+            {
+                return SpinWait.SpinUntil(
+                    () => Gate.CurrentCount == 0 || Volatile.Read(ref _waiters) == 0,
+                    maxMs) && Gate.CurrentCount == 0;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
         }
 
         private static void Log(DebugLogLevel level, string message)
