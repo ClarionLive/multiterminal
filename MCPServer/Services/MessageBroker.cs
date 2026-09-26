@@ -3104,7 +3104,8 @@ namespace MultiTerminal.MCPServer.Services
                 case RegistrationOutcomeKind.DocIdRename:
                     RunRegistrationProfileWrite(
                         outcome.Name,
-                        () => ApplyRenameProfileTransition(outcome.OldName, outcome.Name, outcome.IsTeamLead));
+                        () => ApplyRenameProfileTransition(outcome.OldName, outcome.Name, outcome.IsTeamLead),
+                        whenNoLongerLive: () => MarkRenamedFromProfileOffline(outcome.OldName));
 
                     // Re-raise event so MainForm updates tab title
                     RaiseSafe(TerminalRegistered, outcome.Row);
@@ -3184,13 +3185,17 @@ namespace MultiTerminal.MCPServer.Services
         /// visible difference is that the profile shows online a few seconds later. While anything is
         /// queued, later writes queue behind it too, so writes for one name still land in call order.</para>
         /// </remarks>
-        private void RunRegistrationProfileWrite(string name, Action write)
+        /// <param name="whenNoLongerLive">Deferred path only: what to write instead when no live terminal
+        /// holds <paramref name="name"/> by the time the write runs. A rename passes its old-name-offline
+        /// half, which the synchronous path always did and which stays true whether or not the new name
+        /// is still live.</param>
+        private void RunRegistrationProfileWrite(string name, Action write, Action whenNoLongerLive = null)
         {
             if (!DeferredRegistrationWrites.IsCompleted)
             {
                 // Something is already queued. Going first would reorder this write ahead of an older
                 // one for the same name (e.g. a rename's old-name-offline after that name re-registers).
-                DeferRegistrationProfileWrite(name, write, "an earlier registration write is still queued");
+                DeferRegistrationProfileWrite(name, write, whenNoLongerLive, "an earlier registration write is still queued");
                 return;
             }
 
@@ -3206,10 +3211,10 @@ namespace MultiTerminal.MCPServer.Services
             }
 
             DeferRegistrationProfileWrite(
-                name, write, $"write gate not acquired within {SqliteWriteGate.RegisterPathAcquireBudgetMs}ms");
+                name, write, whenNoLongerLive, $"write gate not acquired within {SqliteWriteGate.RegisterPathAcquireBudgetMs}ms");
         }
 
-        private void DeferRegistrationProfileWrite(string name, Action write, string reason)
+        private void DeferRegistrationProfileWrite(string name, Action write, Action whenNoLongerLive, string reason)
         {
             DebugLogService?.Warning(
                 "MessageBroker",
@@ -3219,14 +3224,14 @@ namespace MultiTerminal.MCPServer.Services
             lock (_deferredRegistrationWriteLock)
             {
                 _deferredRegistrationWrites = _deferredRegistrationWrites.ContinueWith(
-                    _ => RunDeferredRegistrationProfileWrite(name, write),
+                    _ => RunDeferredRegistrationProfileWrite(name, write, whenNoLongerLive),
                     System.Threading.CancellationToken.None,
                     TaskContinuationOptions.None,
                     TaskScheduler.Default);
             }
         }
 
-        private void RunDeferredRegistrationProfileWrite(string name, Action write)
+        private void RunDeferredRegistrationProfileWrite(string name, Action write, Action whenNoLongerLive)
         {
             try
             {
@@ -3241,6 +3246,7 @@ namespace MultiTerminal.MCPServer.Services
                     if (!IsAgentNameHeldByLiveTerminal(name))
                     {
                         LogInfo($"RegisterTerminal '{name}': deferred profile write skipped, no live terminal holds the name any more.");
+                        whenNoLongerLive?.Invoke();
                         return;
                     }
 
@@ -3310,15 +3316,7 @@ namespace MultiTerminal.MCPServer.Services
         {
             try
             {
-                // Mark OLD profile offline (write path: clone→persist→swap; no-op if not cached)
-                if (_profileService.MutateProfile(oldName, p =>
-                {
-                    p.IsOnline = false;
-                    p.UpdatedAt = DateTime.UtcNow;
-                }) != null)
-                {
-                    DebugLogService?.Info("MessageBroker", $"Marked old profile offline: {oldName}");
-                }
+                MarkRenamedFromProfileOffline(oldName);
 
                 // Mark NEW profile online (or create if doesn't exist)
                 // Skip profile creation for temporary agents (e.g. "Agent Alice")
@@ -3356,6 +3354,24 @@ namespace MultiTerminal.MCPServer.Services
             catch (Exception ex)
             {
                 DebugLogService?.Error("MessageBroker", $"Failed to handle profile transitions: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// The first half of a rename's profile transition: the name the terminal renamed FROM goes
+        /// offline. Split out (task cd0c3383) so a deferred rename whose new name is no longer live still
+        /// does this half.
+        /// </summary>
+        private void MarkRenamedFromProfileOffline(string oldName)
+        {
+            // Mark OLD profile offline (write path: clone→persist→swap; no-op if not cached)
+            if (_profileService.MutateProfile(oldName, p =>
+            {
+                p.IsOnline = false;
+                p.UpdatedAt = DateTime.UtcNow;
+            }) != null)
+            {
+                DebugLogService?.Info("MessageBroker", $"Marked old profile offline: {oldName}");
             }
         }
 

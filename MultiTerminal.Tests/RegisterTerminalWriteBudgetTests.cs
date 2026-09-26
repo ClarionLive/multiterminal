@@ -203,5 +203,51 @@ namespace MultiTerminal.Tests
             var profile = broker.GetProfile("Yan");
             Assert.True(!profile.Success || !profile.Profile.IsOnline, "a disconnected terminal was marked online by its late write");
         }
+
+        /// <summary>
+        /// A deferred RENAME whose new name is no longer live still marks the old name offline. The
+        /// synchronous path always did that half, and skipping the whole transition dropped it.
+        /// </summary>
+        [Fact]
+        public async Task A_deferred_rename_whose_new_name_has_gone_still_marks_the_old_name_offline()
+        {
+            using var broker = NewBroker();
+
+            // A cached, online profile under the placeholder name, so "marked offline" is observable.
+            Assert.True(broker.SetProfileOnline("Unassigned").Success);
+            Assert.True(broker.GetProfile("Unassigned").Profile.IsOnline);
+
+            // MT's placeholder row for doc DR, seeded with its launch nonce (uncontended).
+            Assert.True(broker.RegisterTerminal("Unassigned", docId: "DR", nonce: "NR").Success);
+
+            var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holder = HoldGate(held, release.Task);
+
+            try
+            {
+                Assert.True(await CompletesAsync(held.Task, Generous), "holder never took the gate");
+
+                // The session adopts the placeholder: a rename, deferred behind the held gate.
+                var register = Task.Run(() => broker.RegisterTerminal("Nia", docId: "DR", nonce: "NR"));
+                Assert.True(await CompletesAsync(register, TimeSpan.FromMilliseconds(HoldMs - 500)), "RegisterTerminal did not return");
+                var result = await register;
+                Assert.True(result.Success, result.Error);
+                Assert.Contains(broker.GetTerminals(), t => t.Name == "Nia" && t.DocId == "DR");
+                Assert.False(broker.DeferredRegistrationWrites.IsCompleted, "nothing was deferred");
+
+                broker.UnregisterTerminal(result.TerminalId);
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                await CompletesAsync(holder, Generous);
+            }
+
+            Assert.True(await CompletesAsync(broker.DeferredRegistrationWrites, Generous), "deferred write never completed");
+            Assert.False(broker.GetProfile("Unassigned").Profile.IsOnline, "the renamed-from name was left online");
+            var nia = broker.GetProfile("Nia");
+            Assert.True(!nia.Success || !nia.Profile.IsOnline, "the gone new name was marked online");
+        }
     }
 }
