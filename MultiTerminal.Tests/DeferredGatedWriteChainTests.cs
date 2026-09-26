@@ -25,6 +25,7 @@ namespace MultiTerminal.Tests
             public readonly ConcurrentDictionary<string, bool> Live = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
             public readonly ConcurrentQueue<string> Gone = new ConcurrentQueue<string>();
             public readonly ConcurrentQueue<string> Info = new ConcurrentQueue<string>();
+            public readonly ConcurrentQueue<string> Warnings = new ConcurrentQueue<string>();
 
             public bool IsNameLive(string name) => Live.TryGetValue(name, out var live) && live;
 
@@ -32,9 +33,7 @@ namespace MultiTerminal.Tests
 
             public void LogInfo(string message) => Info.Enqueue(message);
 
-            public void LogWarning(string message)
-            {
-            }
+            public void LogWarning(string message) => Warnings.Enqueue(message);
 
             public void LogError(string message)
             {
@@ -64,7 +63,7 @@ namespace MultiTerminal.Tests
                     log.Add(tag);
                 }
             };
-            return new GatedWrite(name, key, run, run, whenGone);
+            return new GatedWrite(name, key, run, () => { run(); return true; }, whenGone);
         }
 
         /// <summary>
@@ -185,7 +184,7 @@ namespace MultiTerminal.Tests
             var chain = new DeferredGatedWriteChain(host, "Test.Chain");
 
             // The write itself is where the disconnect lands.
-            Action write = () => host.Live["A"] = false;
+            Func<bool> write = () => { host.Live["A"] = false; return true; };
 
             var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -193,7 +192,7 @@ namespace MultiTerminal.Tests
             try
             {
                 Assert.True(await CompletesAsync(held.Task));
-                chain.Run(new GatedWrite("A", "k-a", write, write, WhenGone: null), budgetMs: 50);
+                chain.Run(new GatedWrite("A", "k-a", () => write(), write, WhenGone: null), budgetMs: 50);
             }
             finally
             {
@@ -203,6 +202,79 @@ namespace MultiTerminal.Tests
 
             Assert.True(await CompletesAsync(chain.WhenIdle), "chain never drained");
             Assert.Equal(new[] { "A" }, host.Gone.ToArray());
+        }
+
+        /// <summary>Queues one write behind a held gate, releases, and waits for the chain to drain.</summary>
+        private static async Task RunDeferredAsync(DeferredGatedWriteChain chain, params GatedWrite[] writes)
+        {
+            var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holder = HoldGate(held, release.Task);
+            try
+            {
+                Assert.True(await CompletesAsync(held.Task));
+                foreach (var w in writes)
+                {
+                    Assert.True(chain.Run(w, budgetMs: 50), "the write ran inline instead of being queued");
+                }
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                await CompletesAsync(holder);
+            }
+
+            Assert.True(await CompletesAsync(chain.WhenIdle), "chain never drained");
+        }
+
+        /// <summary>
+        /// A queued write that throws or reports failure is retried, with a Warning per failure, instead
+        /// of being lost (Adversary, pipeline run 1). Here: throw, then false, then success.
+        /// </summary>
+        [Fact]
+        public async Task A_failing_deferred_write_is_retried_until_it_lands()
+        {
+            var host = new StubHost();
+            host.Live["A"] = true;
+            var chain = new DeferredGatedWriteChain(host, "Test.Chain", retryBackoffMs: 0);
+            int attempts = 0;
+            Func<bool> flaky = () =>
+            {
+                attempts++;
+                if (attempts == 1) throw new InvalidOperationException("database is locked");
+                return attempts >= 3;
+            };
+
+            await RunDeferredAsync(chain, new GatedWrite("A", "k-a", () => { }, flaky, WhenGone: null));
+
+            Assert.Equal(3, attempts);
+            Assert.Equal(2, host.Warnings.Count(w => w.Contains("attempt", StringComparison.Ordinal)));
+            Assert.DoesNotContain(host.Warnings, w => w.Contains("GIVEN UP", StringComparison.Ordinal));
+            Assert.Contains(host.Info, m => m.Contains("deferred write completed", StringComparison.Ordinal));
+        }
+
+        /// <summary>
+        /// Retry is bounded: a write that never lands is tried <see cref="DeferredGatedWriteChain.MaxDeferredAttempts"/>
+        /// times, the give-up is logged at Warning, and the writes queued behind it still run.
+        /// </summary>
+        [Fact]
+        public async Task A_write_that_never_lands_is_given_up_after_the_bound_and_the_queue_moves_on()
+        {
+            var host = new StubHost();
+            host.Live["A"] = true;
+            host.Live["B"] = true;
+            var chain = new DeferredGatedWriteChain(host, "Test.Chain", retryBackoffMs: 0);
+            int attempts = 0;
+            var log = new List<string>();
+
+            await RunDeferredAsync(
+                chain,
+                new GatedWrite("A", "k-a", () => { }, () => { attempts++; return false; }, WhenGone: null),
+                Write("B", "k-b", log, "b"));
+
+            Assert.Equal(DeferredGatedWriteChain.MaxDeferredAttempts, attempts);
+            Assert.Contains(host.Warnings, w => w.Contains("GIVEN UP", StringComparison.Ordinal));
+            Assert.Equal(new[] { "b" }, log.ToArray());
         }
     }
 }

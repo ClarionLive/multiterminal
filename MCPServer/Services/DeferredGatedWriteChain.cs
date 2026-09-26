@@ -32,9 +32,10 @@ namespace MultiTerminal.MCPServer.Services
     /// <param name="Key">Coalescing key. Two queued writes with the same key must have the same effect;
     /// the later one replaces the earlier. Build it from every argument the write depends on.</param>
     /// <param name="Inline">Run when the gate is admitted within the caller's budget.</param>
-    /// <param name="Deferred">Run later, from the queue, when the name is still live.</param>
+    /// <param name="Deferred">Run later, from the queue, when the name is still live. Returns false (or
+    /// throws) when the write did not land; the chain then retries it a bounded number of times.</param>
     /// <param name="WhenGone">Run later instead of <paramref name="Deferred"/> when the name is no longer live. May be null.</param>
-    internal sealed record GatedWrite(string Name, string Key, Action Inline, Action Deferred, Action WhenGone);
+    internal sealed record GatedWrite(string Name, string Key, Action Inline, Func<bool> Deferred, Action WhenGone);
 
     /// <summary>
     /// <para>Runs writes on a request path under ONE write-gate admission with a caller-chosen budget,
@@ -55,11 +56,25 @@ namespace MultiTerminal.MCPServer.Services
     /// (the wait is where the time passes, so a check before it answers for a moment already over), and
     /// is re-checked after it lands: a disconnect whose offline write raced it is then honoured through
     /// <see cref="IDeferredGatedWriteHost.OnNameGoneAfterWrite"/>.</para>
+    ///
+    /// <para><b>Retried, not lost.</b> A queued write runs after register_terminal has already answered,
+    /// so nobody else would notice it failing (the 5s busy_timeout after its gate wait is the likely
+    /// case). A write that reports failure or throws is retried up to <see cref="MaxDeferredAttempts"/>
+    /// times with a growing pause, released from the gate between attempts, and every failure and the
+    /// final give-up is logged at Warning (Adversary, pipeline run 1). While it retries, the writes
+    /// behind it wait: the order guarantee above is worth more than their few seconds.</para>
     /// </summary>
     internal sealed class DeferredGatedWriteChain
     {
+        /// <summary>Attempts per queued write before it is given up (logged). Small: the chain is serial.</summary>
+        internal const int MaxDeferredAttempts = 3;
+
+        /// <summary>Pause after the first failed attempt; the n-th failure waits n times this.</summary>
+        internal const int DefaultRetryBackoffMs = 1000;
+
         private readonly IDeferredGatedWriteHost _host;
         private readonly string _gateOwner;
+        private readonly int _retryBackoffMs;
         private readonly object _lock = new object();
 
         // Queue order, plus an index by key for coalescing. Both guarded by _lock.
@@ -72,10 +87,12 @@ namespace MultiTerminal.MCPServer.Services
         // Completed whenever the chain is idle. Replaced with a fresh one when work is queued. Guarded by _lock.
         private TaskCompletionSource<bool> _idle = NewCompleted();
 
-        public DeferredGatedWriteChain(IDeferredGatedWriteHost host, string gateOwner)
+        /// <param name="retryBackoffMs">Test seam; production uses <see cref="DefaultRetryBackoffMs"/>.</param>
+        public DeferredGatedWriteChain(IDeferredGatedWriteHost host, string gateOwner, int retryBackoffMs = DefaultRetryBackoffMs)
         {
             _host = host ?? throw new ArgumentNullException(nameof(host));
             _gateOwner = gateOwner;
+            _retryBackoffMs = Math.Max(0, retryBackoffMs);
         }
 
         /// <summary>Completes when nothing is queued or running. Test seam.</summary>
@@ -106,14 +123,15 @@ namespace MultiTerminal.MCPServer.Services
         /// Runs <paramref name="write"/> inline if the chain is idle and the gate is admitted within
         /// <paramref name="budgetMs"/>; otherwise queues it. Never throws for a busy gate.
         /// </summary>
-        public void Run(GatedWrite write, int budgetMs)
+        /// <returns>False when the write ran inline, true when it was queued.</returns>
+        public bool Run(GatedWrite write, int budgetMs)
         {
             lock (_lock)
             {
                 if (_draining || _queue.Count > 0)
                 {
                     EnqueueLocked(write, "earlier writes are still queued");
-                    return;
+                    return true;
                 }
             }
 
@@ -123,7 +141,7 @@ namespace MultiTerminal.MCPServer.Services
                 if (SqliteWriteGate.IsHeldByCurrentThread)
                 {
                     write.Inline();
-                    return;
+                    return false;
                 }
             }
 
@@ -131,6 +149,8 @@ namespace MultiTerminal.MCPServer.Services
             {
                 EnqueueLocked(write, $"write gate not acquired within {budgetMs}ms");
             }
+
+            return true;
         }
 
         private void EnqueueLocked(GatedWrite write, string reason)
@@ -183,6 +203,34 @@ namespace MultiTerminal.MCPServer.Services
 
         private void RunDeferred(GatedWrite write)
         {
+            for (int attempt = 1; attempt <= MaxDeferredAttempts; attempt++)
+            {
+                string failure = TryDeferredOnce(write);
+                if (failure == null)
+                {
+                    return;
+                }
+
+                if (attempt == MaxDeferredAttempts)
+                {
+                    _host.LogWarning($"'{write.Name}': deferred write GIVEN UP after {attempt} attempts ({failure}). The write is lost until the terminal registers again.");
+                    return;
+                }
+
+                int pauseMs = _retryBackoffMs * attempt;
+                _host.LogWarning($"'{write.Name}': deferred write attempt {attempt}/{MaxDeferredAttempts} failed ({failure}); retrying in {pauseMs}ms.");
+
+                // Outside the gate scope, so the pause holds up no other writer.
+                if (pauseMs > 0)
+                {
+                    System.Threading.Thread.Sleep(pauseMs);
+                }
+            }
+        }
+
+        /// <summary>One attempt. Null when the write is done (landed or deliberately skipped); else why it failed.</summary>
+        private string TryDeferredOnce(GatedWrite write)
+        {
             try
             {
                 // Default budget: nobody is waiting on this thread, so it queues like any other writer.
@@ -192,10 +240,13 @@ namespace MultiTerminal.MCPServer.Services
                     {
                         _host.LogInfo($"'{write.Name}': deferred write skipped, no live terminal holds the name any more.");
                         write.WhenGone?.Invoke();
-                        return;
+                        return null;
                     }
 
-                    write.Deferred();
+                    if (!write.Deferred())
+                    {
+                        return "the write reported failure";
+                    }
 
                     // A disconnect between the check above and the write landing wrote "offline" first
                     // (its profile write does not take this gate), and this write just overwrote it.
@@ -207,10 +258,11 @@ namespace MultiTerminal.MCPServer.Services
                 }
 
                 _host.LogInfo($"'{write.Name}': deferred write completed.");
+                return null;
             }
             catch (Exception ex)
             {
-                _host.LogError($"'{write.Name}': deferred write failed: {ex.Message}");
+                return ex.Message;
             }
         }
 
