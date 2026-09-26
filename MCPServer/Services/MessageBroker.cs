@@ -3189,7 +3189,8 @@ namespace MultiTerminal.MCPServer.Services
         /// holds <paramref name="name"/> by the time the write runs. A rename passes its old-name-offline
         /// half, which the synchronous path always did and which stays true whether or not the new name
         /// is still live.</param>
-        private void RunRegistrationProfileWrite(string name, Action write, Action whenNoLongerLive = null)
+        private void RunRegistrationProfileWrite(
+            string name, Action write, Action whenNoLongerLive = null, int budgetMs = SqliteWriteGate.RegisterPathAcquireBudgetMs)
         {
             if (!DeferredRegistrationWrites.IsCompleted)
             {
@@ -3199,8 +3200,7 @@ namespace MultiTerminal.MCPServer.Services
                 return;
             }
 
-            using (SqliteWriteGate.EnterWrite(
-                "MessageBroker.RegisterTerminal", name, timeoutMs: SqliteWriteGate.RegisterPathAcquireBudgetMs))
+            using (SqliteWriteGate.EnterWrite("MessageBroker.RegisterTerminal", name, timeoutMs: budgetMs))
             {
                 // Admitted, or already inside a scope that holds the permit. A fall-through holds none.
                 if (SqliteWriteGate.IsHeldByCurrentThread)
@@ -3211,8 +3211,29 @@ namespace MultiTerminal.MCPServer.Services
             }
 
             DeferRegistrationProfileWrite(
-                name, write, whenNoLongerLive, $"write gate not acquired within {SqliteWriteGate.RegisterPathAcquireBudgetMs}ms");
+                name, write, whenNoLongerLive, $"write gate not acquired within {budgetMs}ms");
         }
+
+        /// <summary>
+        /// Gate budget for a <c>TerminalRegistered</c> subscriber's own write (task cd0c3383). Far below
+        /// <see cref="SqliteWriteGate.RegisterPathAcquireBudgetMs"/> on purpose: the subscriber runs on the
+        /// registration's request thread BEFORE the broker's own profile write, which still gets its full
+        /// 2s. Giving the subscriber 2s as well would let one registration wait two budgets. 250ms still
+        /// admits the write past a short competing write; past that it is deferred, and because it then
+        /// sits on the chain, the profile write queues behind it without waiting a budget of its own.
+        /// </summary>
+        internal const int RegisteredSubscriberWriteBudgetMs = 250;
+
+        /// <summary>
+        /// For <c>TerminalRegistered</c> subscribers that write SQLite (task cd0c3383): runs
+        /// <paramref name="write"/> now if the write gate is free within
+        /// <see cref="RegisteredSubscriberWriteBudgetMs"/>, otherwise logs and queues it on the same serial
+        /// chain as the registration's profile write, so the two still land in the order they were
+        /// requested. Never throws for a busy gate and never holds the registration response past the
+        /// budget. A queued write is skipped if no live terminal holds <paramref name="name"/> when it runs.
+        /// </summary>
+        internal void RunRegisteredSubscriberWrite(string name, Action write)
+            => RunRegistrationProfileWrite(name, write, whenNoLongerLive: null, budgetMs: RegisteredSubscriberWriteBudgetMs);
 
         private void DeferRegistrationProfileWrite(string name, Action write, Action whenNoLongerLive, string reason)
         {

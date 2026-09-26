@@ -1872,20 +1872,35 @@ namespace MultiTerminal
                 }
 
                 // CRITICAL: Must update UI controls on the UI thread!
-                // This event fires from MCP server background thread.
+                // This event fires from MCP server background thread — for register_terminal, the REST
+                // request thread. BeginInvoke, not Invoke (task cd0c3383): a synchronous Invoke made the
+                // registration wait for a UI thread that is busy right after startup, which is when most
+                // terminals register. Nothing below needs the title to be set before the call returns.
                 if (InvokeRequired)
                 {
-                    Invoke(new Action(() =>
+                    // Shutdown guard. No early return: the activity seed and the Oracle bootstrap below
+                    // still run; only the tab update is skipped when there is no UI left to update.
+                    if (!IsDisposed && !Disposing && IsHandleCreated)
                     {
-                        targetDoc.CustomTitle = e.Name;  // Display the Claude name in the tab
-                        // Broker-confirmed registration is an authoritative
-                        // identity source — promote into stable agent name
-                        // for OnBrokerTaskActiveChanged filtering. First-wins,
-                        // so StartTerminal's prior promotion (if any) keeps
-                        // priority (cycle-7 codex-adversary HIGH fix).
-                        targetDoc.PromoteOriginalAgentName(e.Name);
-                        targetDoc.UpdateStatusBar();     // Update the terminal banner with name, avatar, and task
-                    }));
+                        try
+                        {
+                            BeginInvoke(new Action(() =>
+                            {
+                                targetDoc.CustomTitle = e.Name;  // Display the Claude name in the tab
+                                // Broker-confirmed registration is an authoritative
+                                // identity source — promote into stable agent name
+                                // for OnBrokerTaskActiveChanged filtering. First-wins,
+                                // so StartTerminal's prior promotion (if any) keeps
+                                // priority (cycle-7 codex-adversary HIGH fix).
+                                targetDoc.PromoteOriginalAgentName(e.Name);
+                                targetDoc.UpdateStatusBar();     // Update the terminal banner with name, avatar, and task
+                            }));
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            // Handle destroyed between the check and the post (shutdown); no tab to update.
+                        }
+                    }
                 }
                 else
                 {
@@ -1895,12 +1910,18 @@ namespace MultiTerminal
                 }
             }
 
-            // Auto-seed activity data for new terminal so Activity Panel shows it immediately
-            _mcpServer?.Broker?.ActivityService?.UpdateActivity(
-                e.Name,
-                "idle",
-                "Just connected"
-            );
+            // Auto-seed activity data for new terminal so Activity Panel shows it immediately.
+            // Through the broker's bounded registration-write path (task cd0c3383), not a direct
+            // UpdateActivity: that waits up to the write gate's 10s default on the register_terminal
+            // request thread, behind a code-graph chunk right after startup. Now it waits at most
+            // RegisteredSubscriberWriteBudgetMs, then lands in the background in registration order.
+            var broker = _mcpServer?.Broker;
+            var activity = broker?.ActivityService;
+            if (broker != null && activity != null)
+            {
+                broker.RunRegisteredSubscriberWrite(e.Name, () => activity.UpdateActivity(e.Name, "idle", "Just connected"));
+            }
+
             _debugLogService?.Info("MainForm", $"Terminal registered: {e.Name}, seeded initial activity");
 
             // ORACLE BOOTSTRAP: When Oracle registers its channel, send it the digest processing message.

@@ -249,5 +249,58 @@ namespace MultiTerminal.Tests
             var nia = broker.GetProfile("Nia");
             Assert.True(!nia.Success || !nia.Profile.IsOnline, "the gone new name was marked online");
         }
+
+        /// <summary>
+        /// A <c>TerminalRegistered</c> subscriber that writes (MainForm's "Just connected" activity seed)
+        /// goes through <see cref="MessageBroker.RunRegisteredSubscriberWrite"/> (task cd0c3383). Under a
+        /// held gate the registration still returns in about the subscriber's 250ms budget, NOT that plus
+        /// the profile write's 2s: once the seed is queued, the profile write queues behind it without a
+        /// wait of its own. Both land after the gate frees, in the order they were requested.
+        /// </summary>
+        /// <remarks>
+        /// The subscriber here stands in for MainForm.OnMcpTerminalRegistered, which is not constructible
+        /// in a test; that MainForm calls this method is by reading it, not pinned.
+        /// </remarks>
+        [Fact]
+        public async Task A_writing_TerminalRegistered_subscriber_does_not_add_a_second_budget()
+        {
+            using var broker = NewBroker();
+            broker.TerminalRegistered += (_, t) =>
+                broker.RunRegisteredSubscriberWrite(t.Name, () => broker.ActivityService.UpdateActivity(t.Name, "idle", "Just connected"));
+
+            var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holder = HoldGate(held, release.Task);
+
+            try
+            {
+                Assert.True(await CompletesAsync(held.Task, Generous), "holder never took the gate");
+
+                var sw = Stopwatch.StartNew();
+                var register = Task.Run(() => broker.RegisterTerminal("Sol", docId: "DS"));
+                bool returned = await CompletesAsync(register, TimeSpan.FromMilliseconds(HoldMs - 500));
+                sw.Stop();
+
+                Assert.True(returned, $"RegisterTerminal did not return while the gate was held ({sw.ElapsedMilliseconds}ms)");
+
+                // Well under the subscriber budget (250ms) plus the profile budget (2000ms).
+                Assert.True(sw.ElapsedMilliseconds < 1500, $"RegisterTerminal took {sw.ElapsedMilliseconds}ms: the subscriber and the profile write each spent a budget");
+                Assert.True((await register).Success);
+                Assert.Null(broker.TaskDb.GetTerminalActivity("Sol"));
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                await CompletesAsync(holder, Generous);
+            }
+
+            Assert.True(await CompletesAsync(broker.DeferredRegistrationWrites, Generous), "deferred writes never completed");
+
+            // Seed first, then the profile write's "Connected": the order they were requested in.
+            var activity = broker.TaskDb.GetTerminalActivity("Sol");
+            Assert.NotNull(activity);
+            Assert.Equal("Connected", activity.Activity);
+            Assert.True(broker.GetProfile("Sol").Profile.IsOnline);
+        }
     }
 }
