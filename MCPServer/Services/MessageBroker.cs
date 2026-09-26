@@ -3102,7 +3102,9 @@ namespace MultiTerminal.MCPServer.Services
             switch (outcome.Kind)
             {
                 case RegistrationOutcomeKind.DocIdRename:
-                    ApplyRenameProfileTransition(outcome.OldName, outcome.Name, outcome.IsTeamLead);
+                    RunRegistrationProfileWrite(
+                        outcome.Name,
+                        () => ApplyRenameProfileTransition(outcome.OldName, outcome.Name, outcome.IsTeamLead));
 
                     // Re-raise event so MainForm updates tab title
                     RaiseSafe(TerminalRegistered, outcome.Row);
@@ -3111,16 +3113,22 @@ namespace MultiTerminal.MCPServer.Services
                 case RegistrationOutcomeKind.Reused:
                     // Always re-raise event so MainForm updates its mapping
                     RaiseSafe(TerminalRegistered, outcome.Row);
-                    ApplyRegistrationProfile(outcome.Name, outcome.IsTeamLead);
 
-                    // Ensure message queue exists (may be missing after disconnect/reconnect)
+                    // Ensure message queue exists (may be missing after disconnect/reconnect). Moved
+                    // ahead of the profile write (task cd0c3383): that write may now be deferred, and
+                    // the terminal must be routable when the call returns either way.
                     _messageQueues.TryAdd(outcome.Row.Id, new BlockingCollection<Message>());
+                    RunRegistrationProfileWrite(
+                        outcome.Name,
+                        () => ApplyRegistrationProfile(outcome.Name, outcome.IsTeamLead));
                     break;
 
                 case RegistrationOutcomeKind.Minted:
                     _messageQueues.TryAdd(outcome.Row.Id, new BlockingCollection<Message>());
                     RaiseSafe(TerminalRegistered, outcome.Row);
-                    ApplyRegistrationProfile(outcome.Name, outcome.IsTeamLead);
+                    RunRegistrationProfileWrite(
+                        outcome.Name,
+                        () => ApplyRegistrationProfile(outcome.Name, outcome.IsTeamLead));
                     break;
 
                 case RegistrationOutcomeKind.Refused:
@@ -3130,6 +3138,121 @@ namespace MultiTerminal.MCPServer.Services
             }
 
             return outcome.Result;
+        }
+
+        /// <summary>
+        /// Registration profile writes that missed their gate budget, run one after another in call
+        /// order (task cd0c3383). Replaced under <see cref="_deferredRegistrationWriteLock"/>.
+        /// </summary>
+        private Task _deferredRegistrationWrites = Task.CompletedTask;
+
+        private readonly object _deferredRegistrationWriteLock = new object();
+
+        /// <summary>
+        /// The tail of the deferred registration-write chain. Test seam: a test awaits it instead of
+        /// polling for the profile to flip.
+        /// </summary>
+        internal Task DeferredRegistrationWrites
+        {
+            get
+            {
+                lock (_deferredRegistrationWriteLock)
+                {
+                    return _deferredRegistrationWrites;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Runs a registration's profile/activity writes under ONE write-gate admission with the
+        /// register-path budget, or defers them to the background when the budget runs out (task
+        /// cd0c3383).
+        /// </summary>
+        /// <remarks>
+        /// <para>Why: these writes had no budget of their own. <c>SaveTerminalActivity</c> waits up to
+        /// <see cref="SqliteWriteGate.DefaultAcquireTimeoutMs"/> for the gate, and the profile writes are
+        /// ungated autocommits that can each burn the 5s <c>busy_timeout</c> behind a code-graph chunk.
+        /// Right after MT starts, that stacked to the MCP client's 15s timeout and register_terminal
+        /// failed outright.</para>
+        /// <para>One admission, as <c>SessionLineageService.RegisterSession</c> does: the inner gated write
+        /// passes through reentrantly, and the ungated profile writes cannot meet an in-process chunk
+        /// holding the SQLite lock, because the chunk needs the same gate. Holding the gate across
+        /// <c>ProfilesUpdated</c>/<c>ActivityUpdated</c> is safe because every subscriber marshals with
+        /// <c>BeginInvoke</c>; nothing here waits for the UI thread.</para>
+        /// <para>On exhaustion the write is logged and queued, never dropped and never a registration
+        /// failure: the row and its message queue already exist, so the terminal is routable. The only
+        /// visible difference is that the profile shows online a few seconds later. While anything is
+        /// queued, later writes queue behind it too, so writes for one name still land in call order.</para>
+        /// </remarks>
+        private void RunRegistrationProfileWrite(string name, Action write)
+        {
+            if (!DeferredRegistrationWrites.IsCompleted)
+            {
+                // Something is already queued. Going first would reorder this write ahead of an older
+                // one for the same name (e.g. a rename's old-name-offline after that name re-registers).
+                DeferRegistrationProfileWrite(name, write, "an earlier registration write is still queued");
+                return;
+            }
+
+            using (SqliteWriteGate.EnterWrite(
+                "MessageBroker.RegisterTerminal", name, timeoutMs: SqliteWriteGate.RegisterPathAcquireBudgetMs))
+            {
+                // Admitted, or already inside a scope that holds the permit. A fall-through holds none.
+                if (SqliteWriteGate.IsHeldByCurrentThread)
+                {
+                    write();
+                    return;
+                }
+            }
+
+            DeferRegistrationProfileWrite(
+                name, write, $"write gate not acquired within {SqliteWriteGate.RegisterPathAcquireBudgetMs}ms");
+        }
+
+        private void DeferRegistrationProfileWrite(string name, Action write, string reason)
+        {
+            DebugLogService?.Warning(
+                "MessageBroker",
+                $"RegisterTerminal '{name}': profile/activity write deferred to the background ({reason}). " +
+                "The terminal is registered and routable now; its profile goes online when the write lands.");
+
+            lock (_deferredRegistrationWriteLock)
+            {
+                _deferredRegistrationWrites = _deferredRegistrationWrites.ContinueWith(
+                    _ => RunDeferredRegistrationProfileWrite(name, write),
+                    System.Threading.CancellationToken.None,
+                    TaskContinuationOptions.None,
+                    TaskScheduler.Default);
+            }
+        }
+
+        private void RunDeferredRegistrationProfileWrite(string name, Action write)
+        {
+            try
+            {
+                // Default budget: nobody is waiting on this thread, so it can queue like any other writer.
+                using (SqliteWriteGate.EnterWrite("MessageBroker.RegisterTerminal.Deferred", name))
+                {
+                    // A terminal that disconnected while this waited has already been marked offline.
+                    // Writing "online" now would leave it online until MT restarts. Asked AFTER the gate
+                    // wait, not before it: the wait is where the time passes, so a check ahead of it
+                    // answers for a moment that is already over (the test for this went red that way).
+                    // Same comparison the late-row refusal uses, so the two agree on who is live.
+                    if (!IsAgentNameHeldByLiveTerminal(name))
+                    {
+                        LogInfo($"RegisterTerminal '{name}': deferred profile write skipped, no live terminal holds the name any more.");
+                        return;
+                    }
+
+                    write();
+                }
+
+                LogInfo($"RegisterTerminal '{name}': deferred profile write completed.");
+            }
+            catch (Exception ex)
+            {
+                LogError($"RegisterTerminal '{name}': deferred profile write failed: {ex.Message}");
+            }
         }
 
         /// <summary>

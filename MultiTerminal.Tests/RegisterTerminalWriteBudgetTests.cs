@@ -1,0 +1,207 @@
+using System;
+using System.Data.SQLite;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using MultiTerminal.MCPServer.Services;
+using MultiTerminal.Services;
+using Xunit;
+
+namespace MultiTerminal.Tests
+{
+    /// <summary>
+    /// Tests that hold the process-wide <see cref="SqliteWriteGate"/> on purpose. They run alone:
+    /// holding the static gate while another class writes would slow that class, and another class
+    /// writing would change what these tests measure.
+    /// </summary>
+    [CollectionDefinition(Name, DisableParallelization = true)]
+    public sealed class WriteGateSerialCollection
+    {
+        public const string Name = "WriteGateSerial";
+    }
+
+    /// <summary>
+    /// register_terminal returns within the register-path budget while the write gate is held
+    /// (task cd0c3383 item 0).
+    ///
+    /// <para>Before the fix, the profile/activity side-writes had no budget. <c>SaveTerminalActivity</c>
+    /// waited the gate's default 10s, so a registration made while a code-graph chunk held the gate
+    /// stalled with it. The first fact holds the gate for longer than that path can bear and requires
+    /// the call back well inside it. Falsified by calling <c>ApplyRegistrationProfile</c> directly
+    /// (the pre-fix shape): the call then waits on the held gate and the fact goes red.</para>
+    ///
+    /// Uses a REAL <see cref="MessageBroker"/> with its databases isolated to temp files, and a real
+    /// <see cref="ActivityService"/> so the gated activity write is on the path.
+    /// </summary>
+    [Collection(WriteGateSerialCollection.Name)]
+    public sealed class RegisterTerminalWriteBudgetTests : IDisposable
+    {
+        /// <summary>How long the holder keeps the gate. Longer than the 2s budget with room to spare,
+        /// shorter than the gate's 10s default so the pre-fix path would still be waiting.</summary>
+        private const int HoldMs = 8000;
+
+        /// <summary>The call must come back inside this. Budget (2s) plus generous slack for a loaded
+        /// CI runner; still well under <see cref="HoldMs"/>, which is what the pre-fix path waits.</summary>
+        private const int ReturnWithinMs = 5000;
+
+        private static readonly TimeSpan Generous = TimeSpan.FromSeconds(30);
+
+        private readonly string _dbPath;
+        private readonly string _msgDbPath;
+
+        public RegisterTerminalWriteBudgetTests()
+        {
+            var stamp = Guid.NewGuid().ToString("N");
+            _dbPath = Path.Combine(Path.GetTempPath(), $"mt_regbudget_{stamp}.db");
+            _msgDbPath = Path.Combine(Path.GetTempPath(), $"mt_regbudget_msg_{stamp}.db");
+            Environment.SetEnvironmentVariable("MULTITERMINAL_TEST_DB", _dbPath);
+            Environment.SetEnvironmentVariable("MULTITERMINAL_TEST_MSGDB", _msgDbPath);
+        }
+
+        public void Dispose()
+        {
+            SQLiteConnection.ClearAllPools();
+            foreach (var basePath in new[] { _dbPath, _msgDbPath })
+            {
+                foreach (var f in new[] { basePath, basePath + "-wal", basePath + "-shm" })
+                {
+                    try
+                    {
+                        if (File.Exists(f)) File.Delete(f);
+                    }
+                    catch (IOException)
+                    {
+                        // A deferred write may still hold the file for a moment; a leftover temp file is harmless.
+                    }
+                }
+            }
+
+            Environment.SetEnvironmentVariable("MULTITERMINAL_TEST_DB", null);
+            Environment.SetEnvironmentVariable("MULTITERMINAL_TEST_MSGDB", null);
+            GC.SuppressFinalize(this);
+        }
+
+        private static async Task<bool> CompletesAsync(Task task, TimeSpan within)
+            => await Task.WhenAny(task, Task.Delay(within)).ConfigureAwait(false) == task;
+
+        /// <summary>
+        /// Holds the gate on a pool thread until <paramref name="release"/> completes (or
+        /// <see cref="HoldMs"/> passes, so a failing test can never leave it held).
+        /// </summary>
+        private static Task HoldGate(TaskCompletionSource<bool> held, Task release)
+            => Task.Run(() =>
+            {
+                using (SqliteWriteGate.EnterWrite("Test.RegisterBudgetHolder"))
+                {
+                    held.TrySetResult(SqliteWriteGate.IsHeldByCurrentThread);
+                    Task.WhenAny(release, Task.Delay(HoldMs)).GetAwaiter().GetResult();
+                }
+            });
+
+        private static MessageBroker NewBroker()
+        {
+            var broker = new MessageBroker();
+            broker.ActivityService = new ActivityService(broker.TaskDb);
+            return broker;
+        }
+
+        [Fact]
+        public async Task Registration_under_a_held_write_gate_returns_within_budget_and_is_routable()
+        {
+            using var broker = NewBroker();
+            var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holder = HoldGate(held, release.Task);
+
+            try
+            {
+                Assert.True(await CompletesAsync(held.Task, Generous), "holder never took the gate");
+                Assert.True(await held.Task, "holder fell through instead of holding the gate");
+
+                var sw = Stopwatch.StartNew();
+                var register = Task.Run(() => broker.RegisterTerminal("Zed", docId: "DZ"));
+                bool returned = await CompletesAsync(register, TimeSpan.FromMilliseconds(HoldMs - 500));
+                sw.Stop();
+
+                Assert.True(returned, $"RegisterTerminal did not return while the gate was held ({sw.ElapsedMilliseconds}ms)");
+                Assert.True(sw.ElapsedMilliseconds < ReturnWithinMs, $"RegisterTerminal took {sw.ElapsedMilliseconds}ms under a held gate");
+                var result = await register;
+                Assert.True(result.Success, result.Error);
+
+                // Registered and routable now, not when the deferred write lands.
+                Assert.Contains(broker.GetTerminals(), t => t.Name == "Zed" && t.IsConnected);
+
+                // The profile write really was deferred, not run inline: the gate is still held, and
+                // the profile does not exist yet. (Without this, a fast inline write would satisfy
+                // every assertion above for the wrong reason.)
+                Assert.False(broker.DeferredRegistrationWrites.IsCompleted, "nothing was deferred");
+                Assert.False(broker.GetProfile("Zed").Success, "profile written while the gate was still held");
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                await CompletesAsync(holder, Generous);
+            }
+
+            // Once the gate frees, the deferred write lands: never dropped.
+            Assert.True(await CompletesAsync(broker.DeferredRegistrationWrites, Generous), "deferred write never completed");
+            var profile = broker.GetProfile("Zed");
+            Assert.True(profile.Success, profile.Error);
+            Assert.True(profile.Profile.IsOnline);
+            Assert.NotNull(broker.TaskDb.GetTerminalActivity("Zed"));
+        }
+
+        /// <summary>
+        /// The uncontended path is unchanged: the write runs inline, so the profile is online when the
+        /// call returns. Guards against an implementation that simply always defers.
+        /// </summary>
+        [Fact]
+        public void Uncontended_registration_writes_the_profile_before_returning()
+        {
+            using var broker = NewBroker();
+
+            var result = broker.RegisterTerminal("Quinn", docId: "DQ");
+
+            Assert.True(result.Success, result.Error);
+            Assert.True(broker.DeferredRegistrationWrites.IsCompleted, "an uncontended write was deferred");
+            var profile = broker.GetProfile("Quinn");
+            Assert.True(profile.Success, profile.Error);
+            Assert.True(profile.Profile.IsOnline);
+            Assert.NotNull(broker.TaskDb.GetTerminalActivity("Quinn"));
+        }
+
+        /// <summary>
+        /// A terminal that disconnects before its deferred write lands must not be brought back online
+        /// by it; the disconnect already marked it offline.
+        /// </summary>
+        [Fact]
+        public async Task A_deferred_write_for_a_terminal_that_has_since_disconnected_is_skipped()
+        {
+            using var broker = NewBroker();
+            var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holder = HoldGate(held, release.Task);
+
+            try
+            {
+                Assert.True(await CompletesAsync(held.Task, Generous), "holder never took the gate");
+
+                var register = Task.Run(() => broker.RegisterTerminal("Yan", docId: "DY"));
+                Assert.True(await CompletesAsync(register, TimeSpan.FromMilliseconds(HoldMs - 500)), "RegisterTerminal did not return");
+                Assert.False(broker.DeferredRegistrationWrites.IsCompleted, "nothing was deferred");
+
+                broker.UnregisterTerminal((await register).TerminalId);
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                await CompletesAsync(holder, Generous);
+            }
+
+            Assert.True(await CompletesAsync(broker.DeferredRegistrationWrites, Generous), "deferred write never completed");
+            var profile = broker.GetProfile("Yan");
+            Assert.True(!profile.Success || !profile.Profile.IsOnline, "a disconnected terminal was marked online by its late write");
+        }
+    }
+}
