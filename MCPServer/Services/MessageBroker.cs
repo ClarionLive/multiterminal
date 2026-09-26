@@ -3197,8 +3197,9 @@ namespace MultiTerminal.MCPServer.Services
         /// holding the SQLite lock, because the chunk needs the same gate. Holding the gate across
         /// <c>ProfilesUpdated</c>/<c>ActivityUpdated</c> is safe because every subscriber marshals with
         /// <c>BeginInvoke</c>; nothing here waits for the UI thread.</para>
-        /// <para>On exhaustion the write is logged and queued, never dropped and never a registration
-        /// failure: the row and its message queue already exist, so the terminal is routable, and it is
+        /// <para>On exhaustion the write is logged and queued, never a registration failure. A queued write
+        /// is dropped only if it still fails after the chain's bounded retries, and that is logged at
+        /// Warning. The row and its message queue already exist, so the terminal is routable, and it is
         /// LISTED too, because <see cref="GetTerminals"/> no longer consults the profile's online flag
         /// (pipeline run 1). What a queued write delays is the profile row and the activity line.</para>
         /// </remarks>
@@ -3752,12 +3753,17 @@ namespace MultiTerminal.MCPServer.Services
         /// listed) is explained inline below.
         /// <para>The profile's online flag is deliberately NOT consulted (task cd0c3383, pipeline run 1).
         /// It used to be: a connected row whose cached profile read offline was hidden. That rule came in
-        /// with the initial commit and nothing documents it. Every path that marks a profile offline also
-        /// disconnects the row (unregister, disconnect-by-name, the reaper) or runs when there are no rows
-        /// (SetAllProfilesOffline at start and exit), so the flag only ever hid rows it had no business
-        /// hiding: a returning agent whose registration write was deferred behind a busy write gate, or
-        /// whose profile write failed. Both are connected and routable. <see cref="GetOnlineAgentNames()"/>
-        /// already treats row connection plus owner liveness as the truth.</para>
+        /// with the initial commit and nothing documents it. The paths that mark a profile offline either
+        /// disconnect the row too (unregister, disconnect-by-name, the reaper), run when there are no rows
+        /// (SetAllProfilesOffline at start and exit), or are the rename path (MarkRenamedFromProfileOffline),
+        /// which marks the OLD name offline without disconnecting anything. The renamed row carries the new
+        /// name, so the old flag does not touch it; and if another live terminal still holds the old name
+        /// (a second "Unassigned" placeholder), that terminal is connected and should be listed, which the
+        /// flag would have prevented. So the flag only ever hid rows it had no business hiding: that one,
+        /// a returning agent whose registration write was deferred behind a busy write gate, and one whose
+        /// profile write failed. All are connected and routable. <see cref="GetOnlineAgentNames()"/> reads
+        /// through this method, so it carried the same filter until this change; it now answers from row
+        /// connection plus owner liveness as well.</para>
         /// <para>This is the UI-LISTING view. It is the wrong accessor for "is this name taken" —
         /// see <see cref="GetAllConnectedTerminals"/> and the note at MainForm.PreRegisterTerminal.</para>
         /// </summary>

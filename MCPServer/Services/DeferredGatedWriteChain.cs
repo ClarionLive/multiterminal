@@ -57,11 +57,12 @@ namespace MultiTerminal.MCPServer.Services
     /// is re-checked after it lands: a disconnect whose offline write raced it is then honoured through
     /// <see cref="IDeferredGatedWriteHost.OnNameGoneAfterWrite"/>.</para>
     ///
-    /// <para><b>Retried, not lost.</b> A queued write runs after register_terminal has already answered,
+    /// <para><b>Retried, and dropped only when the retries run out.</b> A queued write runs after register_terminal has already answered,
     /// so nobody else would notice it failing (the 5s busy_timeout after its gate wait is the likely
     /// case). A write that reports failure or throws is retried up to <see cref="MaxDeferredAttempts"/>
     /// times with a growing pause, released from the gate between attempts, and every failure and the
-    /// final give-up is logged at Warning (Adversary, pipeline run 1). While it retries, the writes
+    /// final give-up is logged at Warning (Adversary, pipeline run 1). After the last attempt the write
+    /// IS dropped; the next registration of that terminal writes it again. While it retries, the writes
     /// behind it wait: the order guarantee above is worth more than their few seconds.</para>
     /// </summary>
     internal sealed class DeferredGatedWriteChain
