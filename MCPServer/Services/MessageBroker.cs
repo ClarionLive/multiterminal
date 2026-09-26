@@ -1980,14 +1980,16 @@ namespace MultiTerminal.MCPServer.Services
             // would run while this outer lock is still held, which is the exact deadlock the split was
             // made to avoid. Reaching for DecideRegistration directly is what keeps the atomic
             // find-candidate-then-register pair honest AND the side effects outside.
-            RegistrationOutcome outcome;
-            lock (_registrationLock)
-            {
-                resolvedName = FindUniqueCandidate(requested);
-                outcome = DecideRegistration(resolvedName, docId, isTeamLead, channelPort, nonce, null);
-            }
-
-            return ApplyRegistrationSideEffects(outcome, new RegistrationTiming());
+            string resolved = null;
+            var result = DecideAndApplyRegistration(
+                () =>
+                {
+                    resolved = FindUniqueCandidate(requested);
+                    return DecideRegistration(resolved, docId, isTeamLead, channelPort, nonce, null);
+                },
+                () => resolved ?? requested);
+            resolvedName = resolved;
+            return result;
         }
 
         /// <summary>
@@ -2448,27 +2450,50 @@ namespace MultiTerminal.MCPServer.Services
         /// condition, so the exception set shrinks rather than accretes.</para>
         /// </summary>
         public RegisterResult RegisterTerminal(string name, string docId = null, bool isTeamLead = false, int? channelPort = null, string nonce = null, int? ownerPid = null)
+            => DecideAndApplyRegistration(
+                () => DecideRegistration(name, docId, isTeamLead, channelPort, nonce, ownerPid),
+                () => name);
+
+        /// <summary>
+        /// The one place a registration is decided under <see cref="_registrationLock"/> and its side
+        /// effects applied after it, shared by <see cref="RegisterTerminal"/> and
+        /// <see cref="RegisterTerminalUnique"/> so both log the EXIT line that pairs with
+        /// DecideRegistration's ENTRY line (task cd0c3383, pipeline run 2).
+        /// </summary>
+        /// <remarks>
+        /// The EXIT line is in a <c>finally</c>, so a registration that throws still logs one, with
+        /// <c>outcome=exception</c>. lockMs covers waiting for the lock plus the decision made under it;
+        /// dispatchMs is the <c>TerminalRegistered</c> subscribers; write is the registration write.
+        /// Side effects run deliberately OUTSIDE the lock — see _registrationLock's remarks. Event
+        /// dispatch reaches WinForms handlers and the profile calls write SQLite; either under a
+        /// process-wide lock is a deadlock waiting for the UI thread. (Monitor is reentrant: a caller
+        /// already holding the lock still holds it here, as before.)
+        /// </remarks>
+        private RegisterResult DecideAndApplyRegistration(Func<RegistrationOutcome> decide, Func<string> nameForLog)
         {
             var total = System.Diagnostics.Stopwatch.StartNew();
-            RegistrationOutcome outcome;
-            lock (_registrationLock)
-            {
-                outcome = DecideRegistration(name, docId, isTeamLead, channelPort, nonce, ownerPid);
-            }
-
-            long lockMs = total.ElapsedMilliseconds;
-
-            // Deliberately OUTSIDE the lock — see _registrationLock's remarks. Event dispatch reaches
-            // WinForms handlers and the profile calls write SQLite; either under a process-wide lock is
-            // a deadlock waiting for the UI thread.
             var timing = new RegistrationTiming();
-            var result = ApplyRegistrationSideEffects(outcome, timing);
+            RegistrationOutcome outcome = null;
+            RegisterResult result = null;
+            long lockMs = -1;
+            bool completed = false;
+            try
+            {
+                lock (_registrationLock)
+                {
+                    outcome = decide();
+                }
 
-            // One Info line per registration, the pair of the ENTRY line (task cd0c3383, Adversary run 1),
-            // so a deploy can show where register_terminal's time goes. lockMs covers waiting for the
-            // registration lock plus the decision made under it.
-            LogInfo($"RegisterTerminal EXIT: name='{name}', outcome={outcome.Kind}, success={result?.Success}, totalMs={total.ElapsedMilliseconds}, lockMs={lockMs}, dispatchMs={timing.DispatchMs}, write={timing.Write}");
-            return result;
+                lockMs = total.ElapsedMilliseconds;
+                result = ApplyRegistrationSideEffects(outcome, timing);
+                completed = true;
+                return result;
+            }
+            finally
+            {
+                string kind = completed ? outcome.Kind.ToString() : "exception";
+                LogInfo($"RegisterTerminal EXIT: name='{nameForLog()}', outcome={kind}, success={result?.Success}, totalMs={total.ElapsedMilliseconds}, lockMs={lockMs}, dispatchMs={timing.DispatchMs}, write={timing.Write}");
+            }
         }
 
         /// <summary>Where one registration's side-effect time went, for the EXIT log line.</summary>
@@ -2491,8 +2516,8 @@ namespace MultiTerminal.MCPServer.Services
         private void TimedRegistrationWrite(GatedWrite write, RegistrationTiming timing)
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            bool deferred = RunRegistrationWrite(write);
-            timing.Write = $"{(deferred ? "deferred after" : "inline")} {sw.ElapsedMilliseconds}ms";
+            var ran = RunRegistrationWrite(write);
+            timing.Write = $"{(ran == GatedWriteOutcome.Queued ? "deferred after" : "inline")} {sw.ElapsedMilliseconds}ms";
         }
 
         /// <summary>
@@ -3208,9 +3233,8 @@ namespace MultiTerminal.MCPServer.Services
         /// <summary>Completes when no registration write is queued or running. Test seam.</summary>
         internal Task DeferredRegistrationWrites => _registrationWrites.WhenIdle;
 
-        /// <returns>True when the write was queued rather than run.</returns>
-        private bool RunRegistrationWrite(GatedWrite write, int budgetMs = SqliteWriteGate.RegisterPathAcquireBudgetMs)
-            => _registrationWrites.Run(write, budgetMs);
+        private GatedWriteOutcome RunRegistrationWrite(GatedWrite write, int budgetMs = SqliteWriteGate.RegisterPathAcquireBudgetMs)
+            => _registrationWrites.RunOrQueue(write, budgetMs);
 
         /// <summary>Reuse/mint: create the profile if absent and bring it online, plus the "Connected" activity.</summary>
         private GatedWrite ProfileRegistrationWrite(string name, bool isTeamLead)
@@ -3262,7 +3286,7 @@ namespace MultiTerminal.MCPServer.Services
         {
             Action write = () => ActivityService?.UpdateActivity(name, "idle", "Just connected");
             RunRegistrationWrite(
-                new GatedWrite(name, $"seed|{name}", write, Deferred: () => { write(); return true; }, WhenGone: null),
+                new GatedWrite(name, $"seed|{name}", Inline: write, Deferred: () => { write(); return true; }, WhenGone: null),
                 ConnectedActivitySeedBudgetMs);
         }
 
@@ -3274,8 +3298,6 @@ namespace MultiTerminal.MCPServer.Services
         void IDeferredGatedWriteHost.LogInfo(string message) => LogInfo("RegisterTerminal " + message);
 
         void IDeferredGatedWriteHost.LogWarning(string message) => LogWarning("RegisterTerminal " + message);
-
-        void IDeferredGatedWriteHost.LogError(string message) => LogError("RegisterTerminal " + message);
 
         /// <summary>
         /// Auto-create the profile if absent, then bring it online. Shared by the reuse and mint paths,

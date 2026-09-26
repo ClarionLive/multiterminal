@@ -21,8 +21,16 @@ namespace MultiTerminal.MCPServer.Services
         void LogInfo(string message);
 
         void LogWarning(string message);
+    }
 
-        void LogError(string message);
+    /// <summary>What <see cref="DeferredGatedWriteChain.RunOrQueue"/> did with a write.</summary>
+    internal enum GatedWriteOutcome
+    {
+        /// <summary>Admitted within the budget and run on the caller's thread.</summary>
+        Inline,
+
+        /// <summary>Queued for the background worker.</summary>
+        Queued,
     }
 
     /// <summary>
@@ -44,8 +52,9 @@ namespace MultiTerminal.MCPServer.Services
     ///
     /// <para><b>Order.</b> While anything is queued or running, new writes queue too: going first would
     /// put a newer write ahead of an older one. The busy check and the enqueue are one step under
-    /// <see cref="_lock"/>. What is NOT ordered: two writes whose callers both find the chain idle and
-    /// both go inline; they meet at the gate, like any two concurrent registrations always did.</para>
+    /// <see cref="_lock"/>. What is NOT ordered: two writes whose callers both find the chain idle are
+    /// not ordered against each other, whether each then runs inline or queues; they meet at the gate,
+    /// like any two concurrent registrations always did.</para>
     ///
     /// <para><b>Bounded.</b> Queued writes coalesce by <see cref="GatedWrite.Key"/>: the later one
     /// replaces the earlier and takes its place at the back. So the queue holds at most one write per
@@ -124,15 +133,14 @@ namespace MultiTerminal.MCPServer.Services
         /// Runs <paramref name="write"/> inline if the chain is idle and the gate is admitted within
         /// <paramref name="budgetMs"/>; otherwise queues it. Never throws for a busy gate.
         /// </summary>
-        /// <returns>False when the write ran inline, true when it was queued.</returns>
-        public bool Run(GatedWrite write, int budgetMs)
+        public GatedWriteOutcome RunOrQueue(GatedWrite write, int budgetMs)
         {
             lock (_lock)
             {
                 if (_draining || _queue.Count > 0)
                 {
                     EnqueueLocked(write, "earlier writes are still queued");
-                    return true;
+                    return GatedWriteOutcome.Queued;
                 }
             }
 
@@ -142,7 +150,7 @@ namespace MultiTerminal.MCPServer.Services
                 if (SqliteWriteGate.IsHeldByCurrentThread)
                 {
                     write.Inline();
-                    return false;
+                    return GatedWriteOutcome.Inline;
                 }
             }
 
@@ -151,7 +159,7 @@ namespace MultiTerminal.MCPServer.Services
                 EnqueueLocked(write, $"write gate not acquired within {budgetMs}ms");
             }
 
-            return true;
+            return GatedWriteOutcome.Queued;
         }
 
         private void EnqueueLocked(GatedWrite write, string reason)
@@ -244,17 +252,34 @@ namespace MultiTerminal.MCPServer.Services
                         return null;
                     }
 
-                    if (!write.Deferred())
+                    string failure = null;
+                    try
                     {
-                        return "the write reported failure";
+                        if (!write.Deferred())
+                        {
+                            failure = "the write reported failure";
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = ex.Message;
                     }
 
-                    // A disconnect between the check above and the write landing wrote "offline" first
-                    // (its profile write does not take this gate), and this write just overwrote it.
+                    // Checked WHATEVER the write returned (pipeline run 2): a write that failed may still
+                    // have landed its "online" half before the part that threw. A disconnect between the
+                    // check above and here wrote "offline" first (its profile write does not take this
+                    // gate), and this write may have overwritten it. Once the name is gone a retry would
+                    // only skip, so re-applying the disconnect is also the end of this write.
                     if (!_host.IsNameLive(write.Name))
                     {
                         _host.LogInfo($"'{write.Name}': disconnected while its deferred write ran; applying the disconnect again.");
                         _host.OnNameGoneAfterWrite(write.Name);
+                        return null;
+                    }
+
+                    if (failure != null)
+                    {
+                        return failure;
                     }
                 }
 

@@ -34,10 +34,6 @@ namespace MultiTerminal.Tests
             public void LogInfo(string message) => Info.Enqueue(message);
 
             public void LogWarning(string message) => Warnings.Enqueue(message);
-
-            public void LogError(string message)
-            {
-            }
         }
 
         private static async Task<bool> CompletesAsync(Task task)
@@ -67,8 +63,10 @@ namespace MultiTerminal.Tests
         }
 
         /// <summary>
-        /// Coalescing bounds the queue by key: re-queuing the same key replaces the earlier write and
-        /// moves it to the back, so it runs once, after writes queued in between.
+        /// Coalescing bounds the queue by key: at most one QUEUED write per key. Re-queuing the same key
+        /// replaces the queued one and moves it to the back, after writes queued in between. One the
+        /// worker has already taken off the queue may also run (here "a1", if the worker got to it before
+        /// "a2" arrived), which is why the assertion ignores it.
         /// </summary>
         [Fact]
         public async Task Same_key_coalesces_to_one_run_at_the_back_of_the_queue()
@@ -85,10 +83,10 @@ namespace MultiTerminal.Tests
             try
             {
                 Assert.True(await CompletesAsync(held.Task));
-                chain.Run(Write("A", "k-a", log, "a1"), budgetMs: 50);
-                chain.Run(Write("B", "k-b", log, "b"), budgetMs: 50);
-                chain.Run(Write("A", "k-a", log, "a2"), budgetMs: 50);
-                chain.Run(Write("A", "k-a", log, "a3"), budgetMs: 50);
+                chain.RunOrQueue(Write("A", "k-a", log, "a1"), budgetMs: 50);
+                chain.RunOrQueue(Write("B", "k-b", log, "b"), budgetMs: 50);
+                chain.RunOrQueue(Write("A", "k-a", log, "a2"), budgetMs: 50);
+                chain.RunOrQueue(Write("A", "k-a", log, "a3"), budgetMs: 50);
 
                 // The worker takes the first entry at once and waits on the gate with it, so at most
                 // one entry is out of the queue; the rest must have collapsed to one per key.
@@ -122,10 +120,10 @@ namespace MultiTerminal.Tests
             try
             {
                 Assert.True(await CompletesAsync(held.Task));
-                chain.Run(Write("A", "k-1", log, "1"), budgetMs: 50);
+                chain.RunOrQueue(Write("A", "k-1", log, "1"), budgetMs: 50);
 
                 var sw = Stopwatch.StartNew();
-                chain.Run(Write("A", "k-2", log, "2"), budgetMs: 5000);
+                chain.RunOrQueue(Write("A", "k-2", log, "2"), budgetMs: 5000);
                 sw.Stop();
 
                 Assert.True(sw.ElapsedMilliseconds < 2000, $"the second write waited {sw.ElapsedMilliseconds}ms for the gate instead of queuing");
@@ -158,7 +156,7 @@ namespace MultiTerminal.Tests
             try
             {
                 Assert.True(await CompletesAsync(held.Task));
-                chain.Run(Write("A", "k-a", log, "a", whenGone: () => fallback = true), budgetMs: 50);
+                chain.RunOrQueue(Write("A", "k-a", log, "a", whenGone: () => fallback = true), budgetMs: 50);
                 host.Live["A"] = false;
             }
             finally
@@ -192,7 +190,7 @@ namespace MultiTerminal.Tests
             try
             {
                 Assert.True(await CompletesAsync(held.Task));
-                chain.Run(new GatedWrite("A", "k-a", () => write(), write, WhenGone: null), budgetMs: 50);
+                chain.RunOrQueue(new GatedWrite("A", "k-a", () => write(), write, WhenGone: null), budgetMs: 50);
             }
             finally
             {
@@ -215,7 +213,7 @@ namespace MultiTerminal.Tests
                 Assert.True(await CompletesAsync(held.Task));
                 foreach (var w in writes)
                 {
-                    Assert.True(chain.Run(w, budgetMs: 50), "the write ran inline instead of being queued");
+                    Assert.Equal(GatedWriteOutcome.Queued, chain.RunOrQueue(w, budgetMs: 50));
                 }
             }
             finally
@@ -275,6 +273,29 @@ namespace MultiTerminal.Tests
             Assert.Equal(DeferredGatedWriteChain.MaxDeferredAttempts, attempts);
             Assert.Contains(host.Warnings, w => w.Contains("GIVEN UP", StringComparison.Ordinal));
             Assert.Equal(new[] { "b" }, log.ToArray());
+        }
+
+        /// <summary>
+        /// A deferred write can land its "online" half and then fail (the activity write throws). If a
+        /// disconnect raced it, the name must still end offline: the post-write liveness re-check runs
+        /// whatever the write returned (pipeline run 2, Debugger LOW). Before, a failure returned first,
+        /// the retry saw the name gone and only skipped, and the profile stayed online for good.
+        /// </summary>
+        [Fact]
+        public async Task A_write_that_fails_after_its_online_half_still_honours_a_racing_disconnect()
+        {
+            var host = new StubHost();
+            host.Live["A"] = true;
+            var chain = new DeferredGatedWriteChain(host, "Test.Chain", retryBackoffMs: 0);
+            Func<bool> onlineThenThrow = () =>
+            {
+                host.Live["A"] = false; // the disconnect lands while the write runs
+                throw new InvalidOperationException("activity write: database is locked");
+            };
+
+            await RunDeferredAsync(chain, new GatedWrite("A", "k-a", () => { }, onlineThenThrow, WhenGone: null));
+
+            Assert.Contains("A", host.Gone);
         }
     }
 }
