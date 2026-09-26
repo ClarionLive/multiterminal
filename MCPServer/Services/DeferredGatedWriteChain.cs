@@ -29,8 +29,11 @@ namespace MultiTerminal.MCPServer.Services
         /// <summary>Admitted within the budget and run on the caller's thread.</summary>
         Inline,
 
-        /// <summary>Queued for the background worker.</summary>
-        Queued,
+        /// <summary>Queued without trying the gate, because earlier writes were already queued or running.</summary>
+        QueuedBehindEarlier,
+
+        /// <summary>Tried the gate, did not get it within the budget, then queued.</summary>
+        QueuedAfterBudget,
     }
 
     /// <summary>
@@ -140,11 +143,11 @@ namespace MultiTerminal.MCPServer.Services
                 if (_draining || _queue.Count > 0)
                 {
                     EnqueueLocked(write, "earlier writes are still queued");
-                    return GatedWriteOutcome.Queued;
+                    return GatedWriteOutcome.QueuedBehindEarlier;
                 }
             }
 
-            using (SqliteWriteGate.EnterWrite(_gateOwner, write.Name, timeoutMs: budgetMs))
+            using (SqliteWriteGate.EnterWrite(_gateOwner, write.Name, timeoutMs: budgetMs, deferOnTimeout: true))
             {
                 // Admitted, or already inside a scope that holds the permit. A fall-through holds none.
                 if (SqliteWriteGate.IsHeldByCurrentThread)
@@ -159,7 +162,7 @@ namespace MultiTerminal.MCPServer.Services
                 EnqueueLocked(write, $"write gate not acquired within {budgetMs}ms");
             }
 
-            return GatedWriteOutcome.Queued;
+            return GatedWriteOutcome.QueuedAfterBudget;
         }
 
         private void EnqueueLocked(GatedWrite write, string reason)

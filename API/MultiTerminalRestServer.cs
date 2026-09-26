@@ -253,6 +253,12 @@ namespace MultiTerminal.API
                 // logs the error to DebugLogService.
                 app.UseExceptionHandler();
 
+                // Stamp when each request is first seen (task cd0c3383), so register_terminal's EXIT
+                // line can report receivedToStartMs. Second only to the exception handler, so nothing
+                // this app does sits in front of it; queuing BEFORE any managed middleware (Kestrel to
+                // thread pool) is not visible here, and the EXIT line's pool counts are the signal for it.
+                app.Use(RequestReceivedStamp.Stamp);
+
                 // Enable WebSockets for terminal streaming
                 app.UseWebSockets();
 
@@ -269,6 +275,9 @@ namespace MultiTerminal.API
                 // Wire up ActivityService to MessageBroker for auto-update hooks
                 var activityService = app.Services.GetRequiredService<ActivityService>();
                 _broker.ActivityService = activityService;
+
+                // Online = connected terminal rows, not the profile flag (task cd0c3383).
+                activityService.OnlineAgentNames = () => _broker.GetOnlineAgentNames();
 
                 // Wire up SummaryService to MessageBroker for auto-summary generation
                 var summaryService = app.Services.GetRequiredService<SummaryService>();

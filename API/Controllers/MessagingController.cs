@@ -25,7 +25,9 @@ namespace MultiTerminal.API.Controllers
         [HttpPost("register")]
         public IActionResult RegisterTerminal([FromBody] RegisterTerminalRequest request)
         {
-            var result = _broker.RegisterTerminal(request.Name, request.DocId, channelPort: request.ChannelPort, nonce: request.Nonce, ownerPid: request.OwnerPid);
+            var result = _broker.RegisterTerminal(
+                request.Name, request.DocId, channelPort: request.ChannelPort, nonce: request.Nonce, ownerPid: request.OwnerPid,
+                receivedTimestamp: RequestReceivedStamp.Get(HttpContext));
             if (!result.Success)
                 return Problem(detail: result.Error, statusCode: 400);
 

@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 using MultiTerminal.MCPServer.Services;
+using MultiTerminal.Models;
 using MultiTerminal.Services;
 using Xunit;
 
@@ -213,7 +214,7 @@ namespace MultiTerminal.Tests
                 Assert.True(await CompletesAsync(held.Task));
                 foreach (var w in writes)
                 {
-                    Assert.Equal(GatedWriteOutcome.Queued, chain.RunOrQueue(w, budgetMs: 50));
+                    Assert.NotEqual(GatedWriteOutcome.Inline, chain.RunOrQueue(w, budgetMs: 50));
                 }
             }
             finally
@@ -296,6 +297,38 @@ namespace MultiTerminal.Tests
             await RunDeferredAsync(chain, new GatedWrite("A", "k-a", () => { }, onlineThenThrow, WhenGone: null));
 
             Assert.Contains("A", host.Gone);
+        }
+
+        /// <summary>
+        /// A budgeted caller that defers on timeout (the chain) is not logged as "proceeding UNGATED",
+        /// which would be false for it; a plain caller still is (Adversary, pipeline run 2).
+        /// </summary>
+        [Fact]
+        public async Task A_deferring_caller_is_not_logged_as_proceeding_ungated()
+        {
+            var lines = new ConcurrentQueue<(DebugLogLevel Level, string Message)>();
+            var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holder = HoldGate(held, release.Task);
+            try
+            {
+                Assert.True(await CompletesAsync(held.Task));
+                SqliteWriteGate.LogObserverForTests = (level, message) => lines.Enqueue((level, message));
+                SqliteWriteGate.EnterWrite("Test.Defers", null, 50, deferOnTimeout: true).Dispose();
+                SqliteWriteGate.EnterWrite("Test.Plain", null, 50).Dispose();
+            }
+            finally
+            {
+                SqliteWriteGate.LogObserverForTests = null;
+                release.TrySetResult(true);
+                await CompletesAsync(holder);
+            }
+
+            var defers = lines.Where(l => l.Message.Contains("Test.Defers", StringComparison.Ordinal)).ToList();
+            var plain = lines.Where(l => l.Message.Contains("Test.Plain", StringComparison.Ordinal)).ToList();
+            Assert.NotEmpty(defers);
+            Assert.DoesNotContain(defers, l => l.Level == DebugLogLevel.Warning || l.Message.Contains("UNGATED", StringComparison.Ordinal));
+            Assert.Contains(plain, l => l.Level == DebugLogLevel.Warning && l.Message.Contains("UNGATED", StringComparison.Ordinal));
         }
     }
 }

@@ -187,7 +187,10 @@ namespace MultiTerminal.Services
         /// <param name="owner">Code path holding the write, e.g. "SessionMemory.IndexSessionFile".</param>
         /// <param name="detail">Per-call specifics (file name, chunk range) for the busy dump.</param>
         /// <param name="timeoutMs">Acquire budget; defaults to <see cref="DefaultAcquireTimeoutMs"/>.</param>
-        public static IDisposable EnterWrite(string owner, string? detail = null, int timeoutMs = DefaultAcquireTimeoutMs)
+        /// <param name="deferOnTimeout">True when the caller will NOT write on a fall-through but defer the
+        /// write instead (DeferredGatedWriteChain, task cd0c3383). A timeout is then logged at Info as a
+        /// deferral: the Warning's "proceeding UNGATED" would be false for such a caller.</param>
+        public static IDisposable EnterWrite(string owner, string? detail = null, int timeoutMs = DefaultAcquireTimeoutMs, bool deferOnTimeout = false)
         {
             // Reentrant pass-through FIRST: a nested write must never queue behind the gate its own
             // thread is holding. Checked before any wait, so nesting costs nothing.
@@ -216,7 +219,14 @@ namespace MultiTerminal.Services
 
             waited.Stop();
 
-            if (!acquired)
+            if (!acquired && deferOnTimeout)
+            {
+                Log(
+                    DebugLogLevel.Info,
+                    $"Write gate not acquired within {timeoutMs}ms by {owner}{FormatDetail(detail)}; " +
+                    "the caller defers the write instead of proceeding ungated.");
+            }
+            else if (!acquired)
             {
                 // Fail-soft: proceed without the gate. Logged at Warning because a fall-through means
                 // this write is once again racing unfairly — the exact condition Phase 2 exists to
@@ -294,8 +304,12 @@ namespace MultiTerminal.Services
             }
         }
 
+        /// <summary>Test seam: sees every line this class logs. Null in production.</summary>
+        internal static Action<DebugLogLevel, string>? LogObserverForTests { get; set; }
+
         private static void Log(DebugLogLevel level, string message)
         {
+            LogObserverForTests?.Invoke(level, message);
             var log = _log;
             if (log != null)
             {

@@ -1987,7 +1987,8 @@ namespace MultiTerminal.MCPServer.Services
                     resolved = FindUniqueCandidate(requested);
                     return DecideRegistration(resolved, docId, isTeamLead, channelPort, nonce, null);
                 },
-                () => resolved ?? requested);
+                () => resolved ?? requested,
+                receivedTimestamp: null);
             resolvedName = resolved;
             return result;
         }
@@ -2449,10 +2450,13 @@ namespace MultiTerminal.MCPServer.Services
         /// (and UnregisterTerminal) to the write path and REMOVES it from the allowlist as its close
         /// condition, so the exception set shrinks rather than accretes.</para>
         /// </summary>
-        public RegisterResult RegisterTerminal(string name, string docId = null, bool isTeamLead = false, int? channelPort = null, string nonce = null, int? ownerPid = null)
+        /// <param name="receivedTimestamp">Optional <see cref="System.Diagnostics.Stopwatch.GetTimestamp"/> of
+        /// when the HTTP request was first seen (task cd0c3383), for the EXIT line's receivedToStartMs.</param>
+        public RegisterResult RegisterTerminal(string name, string docId = null, bool isTeamLead = false, int? channelPort = null, string nonce = null, int? ownerPid = null, long? receivedTimestamp = null)
             => DecideAndApplyRegistration(
                 () => DecideRegistration(name, docId, isTeamLead, channelPort, nonce, ownerPid),
-                () => name);
+                () => name,
+                receivedTimestamp);
 
         /// <summary>
         /// The one place a registration is decided under <see cref="_registrationLock"/> and its side
@@ -2462,20 +2466,33 @@ namespace MultiTerminal.MCPServer.Services
         /// </summary>
         /// <remarks>
         /// The EXIT line is in a <c>finally</c>, so a registration that throws still logs one, with
-        /// <c>outcome=exception</c>. lockMs covers waiting for the lock plus the decision made under it;
-        /// dispatchMs is the <c>TerminalRegistered</c> subscribers; write is the registration write.
+        /// <c>outcome=exception</c>. Fields: receivedToStartMs (request first seen to this method, when the
+        /// caller knows); lockMs (waiting for the lock plus the decision made under it); dispatchMs (the
+        /// <c>TerminalRegistered</c> subscribers, minus the seed); seed and write (each "inline Nms",
+        /// "deferred after Nms" or "queued behind ..."); and the thread pool's pending work items and
+        /// thread count at exit. Those last two separate write-gate contention (write deferred, pool calm)
+        /// from thread-pool starvation (large pending count), which delays a request BEFORE any of the
+        /// timed spans start and so never shows in totalMs (Adversary, pipeline run 2).
         /// Side effects run deliberately OUTSIDE the lock — see _registrationLock's remarks. Event
         /// dispatch reaches WinForms handlers and the profile calls write SQLite; either under a
         /// process-wide lock is a deadlock waiting for the UI thread. (Monitor is reentrant: a caller
         /// already holding the lock still holds it here, as before.)
         /// </remarks>
-        private RegisterResult DecideAndApplyRegistration(Func<RegistrationOutcome> decide, Func<string> nameForLog)
+        private RegisterResult DecideAndApplyRegistration(Func<RegistrationOutcome> decide, Func<string> nameForLog, long? receivedTimestamp)
         {
             var total = System.Diagnostics.Stopwatch.StartNew();
             var timing = new RegistrationTiming();
+            if (receivedTimestamp.HasValue)
+            {
+                timing.ReceivedToStartMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(receivedTimestamp.Value).TotalMilliseconds;
+            }
+
+            // The seed write is requested by a TerminalRegistered subscriber, on this thread, during
+            // dispatch; this is how SeedConnectedActivity finds the registration it belongs to.
+            var previousTiming = _currentRegistrationTiming;
+            _currentRegistrationTiming = timing;
             RegistrationOutcome outcome = null;
             RegisterResult result = null;
-            long lockMs = -1;
             bool completed = false;
             try
             {
@@ -2484,41 +2501,54 @@ namespace MultiTerminal.MCPServer.Services
                     outcome = decide();
                 }
 
-                lockMs = total.ElapsedMilliseconds;
+                timing.LockMs = total.ElapsedMilliseconds;
                 result = ApplyRegistrationSideEffects(outcome, timing);
                 completed = true;
                 return result;
             }
             finally
             {
-                string kind = completed ? outcome.Kind.ToString() : "exception";
-                LogInfo($"RegisterTerminal EXIT: name='{nameForLog()}', outcome={kind}, success={result?.Success}, totalMs={total.ElapsedMilliseconds}, lockMs={lockMs}, dispatchMs={timing.DispatchMs}, write={timing.Write}");
+                _currentRegistrationTiming = previousTiming;
+                timing.Name = nameForLog();
+                timing.Outcome = completed ? outcome.Kind.ToString() : "exception";
+                timing.Success = result?.Success;
+                timing.TotalMs = total.ElapsedMilliseconds;
+                timing.PoolPendingWorkItems = System.Threading.ThreadPool.PendingWorkItemCount;
+                timing.PoolThreadCount = System.Threading.ThreadPool.ThreadCount;
+                LogInfo(timing.ToExitLine());
+                RegistrationTimingObserved?.Invoke(timing);
             }
         }
 
-        /// <summary>Where one registration's side-effect time went, for the EXIT log line.</summary>
-        private sealed class RegistrationTiming
-        {
-            /// <summary>Time in <c>RaiseSafe(TerminalRegistered, ...)</c>, i.e. every subscriber.</summary>
-            public long DispatchMs { get; set; }
+        /// <summary>Test seam: receives every registration's timing record as its EXIT line is logged.</summary>
+        internal Action<RegistrationTiming> RegistrationTimingObserved { get; set; }
 
-            /// <summary>"none", "inline 12ms" or "deferred after 2003ms".</summary>
-            public string Write { get; set; } = "none";
-        }
+        [ThreadStatic]
+        private static RegistrationTiming _currentRegistrationTiming;
 
         private void DispatchRegistered(TerminalInfo row, RegistrationTiming timing)
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             RaiseSafe(TerminalRegistered, row);
-            timing.DispatchMs = sw.ElapsedMilliseconds;
+
+            // The seed is timed on its own; dispatchMs is everything else the subscribers did.
+            timing.DispatchMs = Math.Max(0, sw.ElapsedMilliseconds - timing.SeedMs);
         }
 
         private void TimedRegistrationWrite(GatedWrite write, RegistrationTiming timing)
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var ran = RunRegistrationWrite(write);
-            timing.Write = $"{(ran == GatedWriteOutcome.Queued ? "deferred after" : "inline")} {sw.ElapsedMilliseconds}ms";
+            timing.Write = DescribeRegistrationWrite(ran, sw.ElapsedMilliseconds, seedQueued: timing.SeedQueued);
         }
+
+        /// <summary>"inline Nms", "deferred after Nms", "queued behind seed" or "queued behind earlier writes".</summary>
+        internal static string DescribeRegistrationWrite(GatedWriteOutcome ran, long elapsedMs, bool seedQueued) => ran switch
+        {
+            GatedWriteOutcome.Inline => $"inline {elapsedMs}ms",
+            GatedWriteOutcome.QueuedAfterBudget => $"deferred after {elapsedMs}ms",
+            _ => seedQueued ? "queued behind seed" : "queued behind earlier writes",
+        };
 
         /// <summary>
         /// The registration DECISION and row mutation, with every side effect deferred to the returned
@@ -3285,9 +3315,19 @@ namespace MultiTerminal.MCPServer.Services
         public void SeedConnectedActivity(string name)
         {
             Action write = () => ActivityService?.UpdateActivity(name, "idle", "Just connected");
-            RunRegistrationWrite(
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var ran = RunRegistrationWrite(
                 new GatedWrite(name, $"seed|{name}", Inline: write, Deferred: () => { write(); return true; }, WhenGone: null),
                 ConnectedActivitySeedBudgetMs);
+
+            // Recorded on the registration this seed belongs to, when called from its dispatch.
+            var timing = _currentRegistrationTiming;
+            if (timing != null)
+            {
+                timing.SeedMs = sw.ElapsedMilliseconds;
+                timing.SeedQueued = ran != GatedWriteOutcome.Inline;
+                timing.Seed = DescribeRegistrationWrite(ran, timing.SeedMs, seedQueued: false);
+            }
         }
 
         bool IDeferredGatedWriteHost.IsNameLive(string name) => IsAgentNameHeldByLiveTerminal(name);
@@ -3786,6 +3826,10 @@ namespace MultiTerminal.MCPServer.Services
         /// profile write failed. All are connected and routable. <see cref="GetOnlineAgentNames()"/> reads
         /// through this method, so it carried the same filter until this change; it now answers from row
         /// connection plus owner liveness as well.</para>
+        /// <para>One side effect, rare and deliberate: a stale duplicate row still connected under a
+        /// renamed-from name is now listed. The rename marked that name's profile offline, and the flag
+        /// used to hide the row by accident rather than by any rule about duplicates. If such rows need
+        /// hiding, that needs its own rule keyed on the row, not on a profile flag it happens to share.</para>
         /// <para>This is the UI-LISTING view. It is the wrong accessor for "is this name taken" —
         /// see <see cref="GetAllConnectedTerminals"/> and the note at MainForm.PreRegisterTerminal.</para>
         /// </summary>

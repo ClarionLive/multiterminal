@@ -385,5 +385,95 @@ namespace MultiTerminal.Tests
             Assert.True(broker.GetProfile("Unassigned").Profile.IsOnline, "the queued rename marked a live old name offline");
             Assert.True(broker.GetProfile("Ivo").Profile.IsOnline);
         }
+
+        /// <summary>
+        /// The EXIT timing record carries what tells write-gate contention from thread-pool starvation
+        /// (Adversary, pipeline run 2): how long since the request was first seen, and the pool's pending
+        /// work and thread count. Asserted on the record the EXIT line is built from, not on the log
+        /// text, which has no test seam. Also pins that RegisterTerminalUnique (MainForm's pre-register
+        /// path) produces an EXIT record too (Debugger, run 2).
+        /// </summary>
+        [Fact]
+        public void The_exit_record_shows_request_age_and_thread_pool_state_on_both_entry_points()
+        {
+            using var broker = NewBroker();
+            var seen = new System.Collections.Generic.List<RegistrationTiming>();
+            broker.RegistrationTimingObserved = t => seen.Add(t);
+
+            long receivedHalfASecondAgo = Stopwatch.GetTimestamp() - (Stopwatch.Frequency / 2);
+            Assert.True(broker.RegisterTerminal("Tam", docId: "DT", receivedTimestamp: receivedHalfASecondAgo).Success);
+
+            var tam = Assert.Single(seen);
+            Assert.Equal("Tam", tam.Name);
+            Assert.NotNull(tam.ReceivedToStartMs);
+            Assert.InRange(tam.ReceivedToStartMs.Value, 500, 60000);
+            Assert.True(tam.PoolThreadCount > 0, "thread count not recorded");
+            Assert.True(tam.PoolPendingWorkItems >= 0);
+            Assert.Contains("pool.pending=", tam.ToExitLine(), StringComparison.Ordinal);
+
+            Assert.True(broker.RegisterTerminalUnique("Uma", out var resolved, docId: "DU").Success);
+            Assert.Equal(2, seen.Count);
+            Assert.Equal(resolved, seen[1].Name);
+            Assert.Null(seen[1].ReceivedToStartMs);
+        }
+
+        /// <summary>
+        /// The seed is timed apart from dispatch, and a registration write that queues behind a queued
+        /// seed says so instead of "deferred after 0ms" (Adversary, pipeline run 2). Record, not log text.
+        /// </summary>
+        [Fact]
+        public async Task A_registration_write_queued_behind_the_seed_is_reported_as_such()
+        {
+            using var broker = NewBroker();
+            broker.TerminalRegistered += (_, t) => broker.SeedConnectedActivity(t.Name);
+            RegistrationTiming seen = null;
+            broker.RegistrationTimingObserved = t => seen = t;
+
+            var held = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var holder = HoldGate(held, release.Task);
+            try
+            {
+                Assert.True(await CompletesAsync(held.Task, Generous), "holder never took the gate");
+                var register = Task.Run(() => broker.RegisterTerminal("Vic", docId: "DV"));
+                Assert.True(await CompletesAsync(register, TimeSpan.FromMilliseconds(HoldMs - 500)), "RegisterTerminal did not return");
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                await CompletesAsync(holder, Generous);
+            }
+
+            Assert.True(await CompletesAsync(broker.DeferredRegistrationWrites, Generous));
+            Assert.NotNull(seen);
+            Assert.StartsWith("deferred after", seen.Seed, StringComparison.Ordinal);
+            Assert.True(seen.SeedMs >= RegistrationSeedFloorMs, $"seed time {seen.SeedMs}ms was not recorded apart from dispatch");
+            Assert.Equal("queued behind seed", seen.Write);
+        }
+
+        /// <summary>The seed waits its 250ms budget before deferring; allow for timer granularity.</summary>
+        private const int RegistrationSeedFloorMs = 200;
+
+        /// <summary>
+        /// The activity view answers "online" from connected terminals, not the profile flag, so it agrees
+        /// with the terminal list while a registration write is deferred (Adversary, pipeline run 2).
+        /// </summary>
+        [Fact]
+        public void Team_activity_follows_the_online_source_not_the_profile_flag()
+        {
+            using var broker = NewBroker();
+            var activity = broker.ActivityService;
+            Assert.True(broker.SetProfileOnline("Rho").Success);
+            Assert.True(broker.SetProfileOffline("Rho").Success);   // returning agent, write still deferred
+            Assert.True(broker.SetProfileOnline("Gone").Success);   // flag says online, no live terminal
+            activity.UpdateActivity("Rho", "idle", "Just connected");
+            activity.UpdateActivity("Gone", "idle", "Connected");
+
+            activity.OnlineAgentNames = () => new[] { "Rho" };
+            var names = activity.GetTeamActivity().Select(a => a.Terminal).ToList();
+
+            Assert.Contains("Rho", names);
+            Assert.DoesNotContain("Gone", names);
+        }
     }
 }
