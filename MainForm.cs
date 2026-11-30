@@ -5167,7 +5167,7 @@ namespace MultiTerminal
             // Read live on the UI thread each time, so the check the move runs after the confirmation sees a
             // terminal opened while the dialog was up (pipeline Run 1). The worker Invokes; the UI thread is
             // pumping the progress dialog.
-            IReadOnlyList<RelocationPane> ReadPanes() => _dockPanel.Documents.OfType<TerminalDocument>()
+            IReadOnlyList<RelocationPane> ReadPanes() => _gridManager.GetAllTerminalDocuments()
                 .Select(d => new RelocationPane(d.Text, d.LaunchProjectId, SafeWorkingDirectory(d)))
                 .ToList();
 
