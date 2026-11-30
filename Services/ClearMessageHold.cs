@@ -16,9 +16,12 @@ namespace MultiTerminal.Services
     /// </para>
     /// <para>
     /// Holds from <see cref="Begin"/> (the request) until the clear has run and the post-clear prompt is typed
-    /// (<see cref="ClearRan"/>, then <see cref="Typed"/>), or <see cref="Release"/> (the <c>/clear</c> was not
-    /// typed), and never longer than <see cref="MaxHold"/> after the request, so a clear that never runs cannot
-    /// hold messages for good. Messages one Claude session sends straight to another's pipe do not pass
+    /// (<see cref="ClearTyped"/>, <see cref="ClearRan"/>, <see cref="Typed"/>), or <see cref="Release"/> (the
+    /// <c>/clear</c> was not typed), and never longer than <see cref="MaxHold"/> after the request, so a clear
+    /// that never runs cannot hold messages for good. A clear that ran before this request's <c>/clear</c> was
+    /// typed (the Owner's own, or a late hook) does not shorten the hold. Each <see cref="Begin"/> returns a
+    /// generation, and <see cref="Release"/> of an older one is ignored, so a second request's hold cannot be
+    /// ended by the first's give-up. Messages one Claude session sends straight to another's pipe do not pass
     /// through MT and are not held.
     /// </para>
     /// <para>One per pane, held by its <c>TerminalControl</c>. Locked: callers are the UI thread and delivery tasks.</para>
@@ -40,43 +43,51 @@ namespace MultiTerminal.Services
         private readonly object _lock = new object();
         private DateTime? _capUtc;
         private DateTime? _untilUtc;
+        private bool _typed;
         private bool _ran;
+        private int _generation;
 
-        /// <summary>An agent asked for a <c>/clear</c>: hold until it has run, at most <see cref="MaxHold"/>.</summary>
-        public void Begin(DateTime nowUtc)
+        /// <summary>
+        /// An agent asked for a <c>/clear</c>: hold until it has run, at most <see cref="MaxHold"/>. Returns this
+        /// request's generation, for <see cref="Release"/>.
+        /// </summary>
+        public int Begin(DateTime nowUtc)
         {
             lock (_lock)
             {
                 _capUtc = nowUtc + MaxHold;
                 _untilUtc = _capUtc;
+                _typed = false;
                 _ran = false;
+                return ++_generation;
             }
         }
 
         /// <summary>
-        /// The <c>/clear</c> was typed into the idle pane: hold for its SessionStart hook, at most
-        /// <see cref="ClearWait"/>, so a clear whose hook never reports (an older plugin) does not hold messages for
-        /// <see cref="MaxHold"/>. Ignored with no hold.
+        /// This request's <c>/clear</c> is being typed into the idle pane (called just before, because the clear
+        /// then runs at once): hold for its SessionStart hook, at most <see cref="ClearWait"/>, so a clear whose
+        /// hook never reports (an older plugin) does not hold messages for <see cref="MaxHold"/>. Ignored with no hold.
         /// </summary>
         public void ClearTyped(DateTime nowUtc)
         {
             lock (_lock)
             {
-                // The clear is instant, so its hook may already have reported: then this must not lengthen the hold.
-                if (_untilUtc == null || _ran) return;
+                if (_untilUtc == null || _typed) return;
+                _typed = true;
                 _untilUtc = Earliest(nowUtc + ClearWait, _capUtc);
             }
         }
 
         /// <summary>
-        /// The clear ran (its SessionStart hook arrived): hold only for the post-clear prompt, at most
-        /// <see cref="PromptWait"/> unless <see cref="Typed"/> says how long it takes. Ignored with no hold.
+        /// A clear ran (its SessionStart hook arrived): if it is this request's (typed), hold only for the
+        /// post-clear prompt, at most <see cref="PromptWait"/> unless <see cref="Typed"/> says how long it takes.
+        /// Ignored with no hold, and before this request's <c>/clear</c> was typed.
         /// </summary>
         public void ClearRan(DateTime nowUtc)
         {
             lock (_lock)
             {
-                if (_untilUtc == null) return;
+                if (_untilUtc == null || !_typed) return;
                 _ran = true;
                 _untilUtc = Earliest(nowUtc + PromptWait, _capUtc);
             }
@@ -84,26 +95,37 @@ namespace MultiTerminal.Services
 
         /// <summary>
         /// The post-clear prompt is being typed and takes <paramref name="typingTime"/>: hold until it is typed
-        /// and <see cref="Settle"/> more. Ignored with no hold.
+        /// and <see cref="Settle"/> more. Ignored unless this request's clear has run.
         /// </summary>
         public void Typed(DateTime nowUtc, TimeSpan typingTime)
         {
             lock (_lock)
             {
-                if (_untilUtc == null) return;
+                if (_untilUtc == null || !_ran) return;
                 if (typingTime < TimeSpan.Zero) typingTime = TimeSpan.Zero;
                 _untilUtc = Earliest(nowUtc + typingTime + Settle, _capUtc);
             }
         }
 
-        /// <summary>The <c>/clear</c> will not be typed: stop holding.</summary>
-        public void Release()
+        /// <summary>Request <paramref name="generation"/>'s <c>/clear</c> will not be typed: stop holding, unless a newer request holds.</summary>
+        public void Release(int generation)
         {
             lock (_lock)
             {
+                if (generation != _generation) return;
                 _untilUtc = null;
                 _capUtc = null;
+                _typed = false;
                 _ran = false;
+            }
+        }
+
+        /// <summary>Whether <paramref name="generation"/> is still the newest request (no later <see cref="Begin"/>).</summary>
+        public bool IsCurrent(int generation)
+        {
+            lock (_lock)
+            {
+                return generation == _generation;
             }
         }
 

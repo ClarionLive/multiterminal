@@ -6,8 +6,8 @@ namespace MultiTerminal.Tests
 {
     /// <summary>
     /// Ticket f7b472c9: when MT holds its own messages to a pane whose agent /clear is on the way. Pins the
-    /// hold's timing only; MainForm's wiring (Begin at the request, ClearTyped after typing, the flush loop)
-    /// and TerminalControl's (ClearRan, Typed) are checked live.
+    /// hold's timing only; MainForm's wiring (Begin at the request, ClearTyped just before typing, the replaying
+    /// flush loop) and TerminalControl's (ClearRan, Typed) are checked live.
     /// </summary>
     public class ClearMessageHoldTests
     {
@@ -19,9 +19,9 @@ namespace MultiTerminal.Tests
             var hold = new ClearMessageHold();
             Assert.False(hold.IsHolding(T0));
 
+            hold.ClearTyped(T0);
             hold.ClearRan(T0); // an Owner-typed /clear: no hold to shorten or start
             hold.Typed(T0, TimeSpan.FromSeconds(5));
-            hold.ClearTyped(T0);
             Assert.False(hold.IsHolding(T0.AddSeconds(1)));
         }
 
@@ -45,19 +45,19 @@ namespace MultiTerminal.Tests
         }
 
         /// <summary>
-        /// The clear is instant, so its hook can report before MainForm notes that it typed the /clear; that late
-        /// note must not stretch the hold back to 30 s. Falsified: removing the _ran check in ClearTyped turns the
-        /// last assertion red.
+        /// Debugger review: a clear that runs while this request still waits for the agent's turn (the Owner's own
+        /// /clear, a late hook) is not this request's and must not cut the hold to PromptWait. Falsified: removing
+        /// the !_typed check in ClearRan turns the assertion red.
         /// </summary>
         [Fact]
-        public void A_late_typed_note_does_not_lengthen_a_hold_the_clear_already_shortened()
+        public void A_clear_that_ran_before_this_request_was_typed_does_not_shorten_the_hold()
         {
             var hold = new ClearMessageHold();
             hold.Begin(T0);
-            hold.ClearRan(T0.AddSeconds(10));
-            hold.ClearTyped(T0.AddSeconds(10.2));
+            hold.ClearRan(T0.AddSeconds(5));
+            hold.Typed(T0.AddSeconds(6), TimeSpan.Zero);
 
-            Assert.False(hold.IsHolding(T0.AddSeconds(10 + ClearMessageHold.PromptWait.TotalSeconds)));
+            Assert.True(hold.IsHolding(T0.AddSeconds(5 + ClearMessageHold.PromptWait.TotalSeconds + 1)));
         }
 
         [Fact]
@@ -71,17 +71,34 @@ namespace MultiTerminal.Tests
             Assert.False(hold.IsHolding(T0.AddSeconds(5 + ClearMessageHold.ClearWait.TotalSeconds)));
         }
 
+        /// <summary>
+        /// Debugger review: two clear_my_context calls in a row; the first gives up (superseded or not typed) and must
+        /// not end the second's hold. Falsified: dropping the generation check in Release turns the assertion red.
+        /// </summary>
         [Fact]
-        public void A_clear_that_is_never_typed_holds_at_most_MaxHold_and_Release_ends_it_at_once()
+        public void An_older_request_cannot_release_a_newer_ones_hold()
+        {
+            var hold = new ClearMessageHold();
+            int first = hold.Begin(T0);
+            int second = hold.Begin(T0.AddSeconds(2));
+
+            Assert.False(hold.IsCurrent(first));
+            Assert.True(hold.IsCurrent(second));
+
+            hold.Release(first);
+            Assert.True(hold.IsHolding(T0.AddSeconds(10)));
+
+            hold.Release(second);
+            Assert.False(hold.IsHolding(T0.AddSeconds(10)));
+        }
+
+        [Fact]
+        public void A_clear_that_is_never_typed_holds_at_most_MaxHold()
         {
             var hold = new ClearMessageHold();
             hold.Begin(T0);
             Assert.True(hold.IsHolding(T0 + ClearMessageHold.MaxHold - TimeSpan.FromSeconds(1)));
             Assert.False(hold.IsHolding(T0 + ClearMessageHold.MaxHold));
-
-            hold.Begin(T0);
-            hold.Release();
-            Assert.False(hold.IsHolding(T0.AddSeconds(1)));
         }
     }
 }

@@ -441,6 +441,7 @@ namespace MultiTerminal.Services
         private readonly string _text;
         private readonly string _label;
         private readonly bool _verifyAfterTyping;
+        private readonly long? _initialWatermark;
 
         /// <param name="text">What to type once the pane is idle; <see cref="ContinuePrompt"/> when null.</param>
         /// <param name="label">Prefix of every log line ("compact-continue" when null).</param>
@@ -448,6 +449,11 @@ namespace MultiTerminal.Services
         /// False: finish as soon as the text is typed, returning <see cref="CompactContinueStep.Type"/>, with no
         /// check that a turn started and never a second Enter. An agent's <c>/clear</c> (ticket f7b472c9) starts
         /// no turn, and MT types the post-clear prompt right after it, which a spare Enter could submit early.
+        /// </param>
+        /// <param name="initialWatermark">
+        /// The feed position to read from, taken by the caller when the request arrived; null takes it at the
+        /// first read. An agent's <c>/clear</c> (ticket f7b472c9, debugger review) passes it so the requesting
+        /// turn's own rows, written while the runner was starting, are seen and the turn is not taken for quiet.
         /// </param>
         public CompactContinueRunner(
             IActivityFeedReader feed,
@@ -463,8 +469,10 @@ namespace MultiTerminal.Services
             DateTime? ownerInputSinceUtc = null,
             string text = null,
             string label = null,
-            bool verifyAfterTyping = true)
+            bool verifyAfterTyping = true,
+            long? initialWatermark = null)
         {
+            _initialWatermark = initialWatermark;
             _feed = feed;
             _text = text ?? ContinuePrompt;
             _label = label ?? "compact-continue";
@@ -495,7 +503,7 @@ namespace MultiTerminal.Services
             }
 
             var sequencer = new CompactContinueSequencer(_utcNow(), _timing, _ownerInputSinceUtc);
-            long? watermark = null;
+            long? watermark = _initialWatermark;
 
             while (true)
             {

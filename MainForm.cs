@@ -1969,7 +1969,8 @@ namespace MultiTerminal
                 var clearTerminal = targetDoc.Terminal;
                 if (agentClear)
                 {
-                    clearTerminal.ArmClearContinue(e.ContinueAfterClear);
+                    // Any older note is dropped now; this clear's note is armed when its /clear is typed.
+                    clearTerminal.ArmClearContinue(null);
                     // Typed only once the agent's turn is over (ticket f7b472c9): clear_my_context runs inside that
                     // turn, and a /clear typed then waits in Claude Code's input queue, where a message delivered
                     // before the turn ends is submitted together with it and nothing is cleared.
@@ -2168,26 +2169,71 @@ namespace MultiTerminal
         /// <summary>
         /// Types an agent-requested <c>/clear</c> once its pane is idle (ticket f7b472c9), the way the compact
         /// continue waits (<see cref="CompactContinueRunner"/>: a TURN_END with no later work, or 10 s with no
-        /// activity over healthy feed reads). MT's own messages to the pane are held meanwhile
-        /// (<see cref="ClearMessageHold"/>). Not typed when someone types in the pane first or the agent is still
-        /// working after 5 min (a permission prompt would take the Enter): the note is dropped, the hold
-        /// released, and a warning logged. With no activity feed it is typed at once, as before.
+        /// activity over healthy feed reads, read from the feed position taken here, when the request arrived).
+        /// MT's own messages to the pane are held meanwhile (<see cref="ClearMessageHold"/>). Not typed when
+        /// someone types in the pane after the request or has text on its input line, or the agent is still
+        /// working after 5 min (a permission prompt would take the Enter): the note is dropped, the hold released,
+        /// and a warning logged. With no activity feed it is typed at once, as before. A newer request for the
+        /// same pane supersedes this one: this one then types nothing and leaves the newer one's note and hold alone.
         /// </summary>
         private void StartAgentClearWhenIdle(TerminalDocument targetDoc, TerminalInjectEventArgs e)
         {
             var terminal = targetDoc.Terminal;
             var requestedUtc = DateTime.UtcNow;
-            terminal.MessageHold.Begin(requestedUtc);
+            int generation = terminal.MessageHold.Begin(requestedUtc);
+
+            var feed = _mcpServer?.Broker?.ActivityFeedService;
+            long? watermark = null;
+            try
+            {
+                if (feed != null) watermark = feed.GetMaxActivityId();
+            }
+            catch (Exception ex)
+            {
+                // The runner takes it at its first read instead.
+                _debugLogService?.Trace("MainForm", $"agent /clear for '{e.AgentName}': feed position not read now ({ex.Message})");
+            }
 
             bool typed = false;
-            var feed = _mcpServer?.Broker?.ActivityFeedService;
+            bool superseded = false;
+
+            // On the UI thread. The continue note is armed, and the note and the hold marked typed, right BEFORE the
+            // /clear goes in: the note expires 2 min after it is armed and the wait for the turn can be longer, and
+            // in an idle pane the clear runs at once, so its SessionStart hook can arrive before a mark made after
+            // typing. A /clear that could not be typed undoes both below.
+            System.Threading.Tasks.Task<bool> TypeClear()
+            {
+                if (!terminal.MessageHold.IsCurrent(generation))
+                {
+                    superseded = true;
+                    return System.Threading.Tasks.Task.FromResult(false);
+                }
+
+                if (terminal.InputLineHasTypedText)
+                {
+                    _debugLogService?.Warning("MainForm", $"agent /clear for '{e.AgentName}': the input line has text on it; not typing into it");
+                    return System.Threading.Tasks.Task.FromResult(false);
+                }
+
+                terminal.ArmClearContinue(e.ContinueAfterClear);
+                terminal.NoteClearContinueTyped();
+                terminal.MessageHold.ClearTyped(DateTime.UtcNow);
+                return targetDoc.InjectInputAsync("/clear");
+            }
+
             var runner = new CompactContinueRunner(
                 feed,
                 e.AgentName,
                 paneAlive: () => OnUiThread(() => !terminal.IsDisposed && terminal.IsLiveForInjection, false),
                 lastUserInput: () => OnUiThread(() => terminal.LastUserInputUtc, (DateTime?)null),
-                type: text => OnUiThread(
-                    () => targetDoc.InjectInputAsync(text).ContinueWith(t => typed = t.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && t.Result,
+                type: _ => OnUiThread(
+                    () => TypeClear().ContinueWith(
+                        t =>
+                        {
+                            if (t.IsFaulted)
+                                _debugLogService?.Warning("MainForm", $"agent /clear for '{e.AgentName}': typing failed ({t.Exception?.GetBaseException().Message})");
+                            typed = t.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && t.Result;
+                        },
                         System.Threading.Tasks.TaskScheduler.Default),
                     System.Threading.Tasks.Task.CompletedTask),
                 sendEnter: () => System.Threading.Tasks.Task.FromResult(false),
@@ -2195,39 +2241,42 @@ namespace MultiTerminal
                 ownerInputSinceUtc: requestedUtc,
                 text: "/clear",
                 label: "agent /clear",
-                verifyAfterTyping: false);
+                verifyAfterTyping: false,
+                initialWatermark: watermark);
+
+            void Undo()
+            {
+                if (superseded || !terminal.MessageHold.IsCurrent(generation))
+                {
+                    _debugLogService?.Info("MainForm", $"agent /clear for '{e.AgentName}': superseded by a newer request; not typed");
+                    return;
+                }
+
+                terminal.DisarmClearContinue();
+                terminal.MessageHold.Release(generation);
+                _debugLogService?.Warning("MainForm", $"/clear for '{e.AgentName}' was not typed; its continue note was dropped");
+            }
 
             async System.Threading.Tasks.Task RunAsync()
             {
                 if (feed == null)
                 {
                     _debugLogService?.Warning("MainForm", $"agent /clear for '{e.AgentName}': no activity feed, so the turn's end cannot be seen; typing it now");
-                    typed = await OnUiThread(() => targetDoc.InjectInputAsync("/clear"), System.Threading.Tasks.Task.FromResult(false)).ConfigureAwait(false);
+                    typed = await OnUiThread(TypeClear, System.Threading.Tasks.Task.FromResult(false)).ConfigureAwait(false);
                 }
                 else
                 {
                     await runner.RunAsync().ConfigureAwait(false);
                 }
 
-                if (typed)
-                {
-                    terminal.NoteClearContinueTyped();
-                    terminal.MessageHold.ClearTyped(DateTime.UtcNow);
-                }
-                else
-                {
-                    terminal.DisarmClearContinue();
-                    terminal.MessageHold.Release();
-                    _debugLogService?.Warning("MainForm", $"/clear for '{e.AgentName}' was not typed; its continue note was dropped");
-                }
+                if (!typed) Undo();
             }
 
             _ = System.Threading.Tasks.Task.Run(RunAsync).ContinueWith(
                 t =>
                 {
-                    terminal.DisarmClearContinue();
-                    terminal.MessageHold.Release();
                     _debugLogService?.Error("MainForm", $"agent /clear for '{e.AgentName}' faulted: {t.Exception?.GetBaseException().Message}");
+                    Undo();
                 },
                 System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted);
         }
@@ -3337,7 +3386,11 @@ namespace MultiTerminal
             }
         }
 
-        private async Task<bool> OnMcpMessageDelivery(string messageId, string recipientId, string sender, string message)
+        private Task<bool> OnMcpMessageDelivery(string messageId, string recipientId, string sender, string message)
+            => DeliverChatMessageAsync(messageId, recipientId, sender, message, allowHold: true);
+
+        /// <param name="allowHold">False when replaying a message held for an agent /clear (ticket f7b472c9).</param>
+        private async Task<bool> DeliverChatMessageAsync(string messageId, string recipientId, string sender, string message, bool allowHold)
         {
             _debugLogService?.Trace("MainForm", $"OnMcpMessageDelivery ENTRY: messageId={messageId}, from={sender}, to={recipientId}");
             _debugLogService.Trace("MainForm", $"OnMcpMessageDelivery: messageId={messageId}, from={sender}, to={recipientId}, msg={message.Substring(0, Math.Min(50, message.Length))}...");
@@ -3364,6 +3417,11 @@ namespace MultiTerminal
             var recipientTerminal = _mcpServer.Broker.GetTerminal(recipientId);
             string recipientName = recipientTerminal?.Name ?? recipientId;
 
+            // Held while the recipient's agent /clear is on the way (ticket f7b472c9); replayed through this whole
+            // path, with its fallbacks, when the hold ends. Not added to the duplicate cache until really delivered.
+            if (allowHold && TryHoldForClear(recipientName, sender, () => DeliverChatMessageAsync(messageId, recipientId, sender, message, allowHold: false)))
+                return true;
+
             // ORACLE: Always-on — Oracle's channel delivery is handled by the normal path below.
             // No special spawn logic needed since Oracle starts with MultiTerminal.
 
@@ -3385,7 +3443,7 @@ namespace MultiTerminal
             {
                 try
                 {
-                    if (await InjectOrHoldForClearAsync(recipientName, sender, message))
+                    if (await _sessionInjector.TryInjectAsync(recipientName, sender, message))
                     {
                         _debugLogService.Info("MainForm", $"Native delivery SUCCESS for message {messageId} to {recipientName}");
                         lock (_deduplicationLock)
@@ -3638,7 +3696,9 @@ namespace MultiTerminal
                     string termName = t.Name;
                     deliveries.Add(Task.Run(async () =>
                     {
-                        bool ok = await DeliverToSessionAsync(termName, port, "MultiTerminal", payload).ConfigureAwait(false);
+                        // Never held for an agent /clear (ticket f7b472c9): this broadcast's result decides whether
+                        // the prune waits, so a held message must not count as delivered.
+                        bool ok = await DeliverToSessionAsync(termName, port, "MultiTerminal", payload, allowHold: false).ConfigureAwait(false);
                         if (!ok)
                         {
                             System.Threading.Interlocked.Increment(ref failureCount);
@@ -3697,13 +3757,20 @@ namespace MultiTerminal
         /// ingress and no channel is exactly the post-item-7 shape. <paramref name="channelPort"/>
         /// is null when there is no channel to fall back to.</para>
         /// </remarks>
-        private async Task<bool> DeliverToSessionAsync(string recipientName, int? channelPort, string sender, string message)
+        /// <param name="allowHold">
+        /// False for a message that must not wait for an agent /clear (worktree_pruning: the broker defers the prune
+        /// on a failed delivery, so a held one would be counted as delivered), and when replaying a held one.
+        /// </param>
+        private async Task<bool> DeliverToSessionAsync(string recipientName, int? channelPort, string sender, string message, bool allowHold = true)
         {
+            if (allowHold && TryHoldForClear(recipientName, sender, () => DeliverToSessionAsync(recipientName, channelPort, sender, message, allowHold: false)))
+                return true;
+
             if (_sessionInjector != null && !string.IsNullOrEmpty(recipientName))
             {
                 try
                 {
-                    if (await InjectOrHoldForClearAsync(recipientName, sender, message).ConfigureAwait(false))
+                    if (await _sessionInjector.TryInjectAsync(recipientName, sender, message).ConfigureAwait(false))
                         return true;
                 }
                 catch (Exception ex)
@@ -3717,56 +3784,45 @@ namespace MultiTerminal
             return await DeliverViaChannel(channelPort.Value, sender, message, "normal", recipientName: recipientName).ConfigureAwait(false);
         }
 
-        // Messages MT holds for a pane whose agent /clear is on the way (ticket f7b472c9), by agent name, in arrival
-        // order, and whether a flush loop is running for that name. Guarded by _clearHoldLock.
-        private readonly Dictionary<string, Queue<(string Sender, string Message)>> _heldForClear = new(StringComparer.OrdinalIgnoreCase);
+        // Deliveries MT holds for a pane whose agent /clear is on the way (ticket f7b472c9), by agent name, in arrival
+        // order, each a replay of its own full delivery path; and which names have a flush loop. Guarded by _clearHoldLock.
+        private readonly Dictionary<string, Queue<(string Sender, Func<Task<bool>> Deliver)>> _heldForClear = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _heldFlushing = new(StringComparer.OrdinalIgnoreCase);
         private readonly object _clearHoldLock = new object();
 
         /// <summary>
-        /// Native injection, except while the recipient's pane has an agent <c>/clear</c> on the way
-        /// (<see cref="ClearMessageHold"/>, ticket f7b472c9): then the message is queued and true is returned at
-        /// once, and a flush loop delivers the queue in order when the hold ends. A message delivered in that
-        /// window was submitted together with the queued <c>/clear</c> (2026-11-29, Owen) and nothing was
-        /// cleared. Once something is queued for a name, later messages join the queue so the order is kept.
-        /// A queued message that then cannot be injected is logged and dropped; it is still in MT's chat record.
+        /// Queues <paramref name="deliver"/> when <paramref name="recipientName"/>'s pane has an agent <c>/clear</c> on
+        /// the way (<see cref="ClearMessageHold"/>, ticket f7b472c9), and returns true; false means deliver now. A
+        /// message delivered in that window was submitted together with the queued <c>/clear</c> (2026-11-29, Owen)
+        /// and nothing was cleared. Once something is queued for a name, later messages join the queue, so the order
+        /// is kept. The caller reports the message delivered; <see cref="FlushHeldForClearAsync"/> replays it through
+        /// its normal path, fallbacks included, when the hold ends, and logs one that still fails.
         /// </summary>
-        private async Task<bool> InjectOrHoldForClearAsync(string recipientName, string sender, string message)
+        private bool TryHoldForClear(string recipientName, string sender, Func<Task<bool>> deliver)
         {
             var hold = FindClearHold(recipientName);
-            if (hold != null)
+            if (hold == null) return false;
+
+            bool startFlusher;
+            lock (_clearHoldLock)
             {
-                bool startFlusher = false;
-                lock (_clearHoldLock)
-                {
-                    bool queued = _heldForClear.TryGetValue(recipientName, out var pending) && pending.Count > 0;
-                    if (queued || hold.IsHolding(DateTime.UtcNow))
-                    {
-                        if (pending == null)
-                        {
-                            pending = new Queue<(string Sender, string Message)>();
-                            _heldForClear[recipientName] = pending;
-                        }
+                bool queued = _heldForClear.TryGetValue(recipientName, out var pending) && pending.Count > 0;
+                if (!queued && !hold.IsHolding(DateTime.UtcNow)) return false;
 
-                        pending.Enqueue((sender, message));
-                        startFlusher = _heldFlushing.Add(recipientName);
-                        _debugLogService?.Info("MainForm", $"message from '{sender}' to '{recipientName}' held: its /clear is on the way ({pending.Count} held)");
-                    }
-                    else
-                    {
-                        hold = null;
-                    }
+                if (pending == null)
+                {
+                    pending = new Queue<(string Sender, Func<Task<bool>> Deliver)>();
+                    _heldForClear[recipientName] = pending;
                 }
 
-                if (hold != null)
-                {
-                    if (startFlusher)
-                        _ = Task.Run(() => FlushHeldForClearAsync(recipientName));
-                    return true;
-                }
+                pending.Enqueue((sender, deliver));
+                startFlusher = _heldFlushing.Add(recipientName);
+                _debugLogService?.Info("MainForm", $"message from '{sender}' to '{recipientName}' held: its /clear is on the way ({pending.Count} held)");
             }
 
-            return await _sessionInjector.TryInjectAsync(recipientName, sender, message).ConfigureAwait(false);
+            if (startFlusher)
+                _ = Task.Run(() => FlushHeldForClearAsync(recipientName));
+            return true;
         }
 
         /// <summary>The clear hold of the pane registered under <paramref name="agentName"/>, or null.</summary>
@@ -3782,7 +3838,7 @@ namespace MultiTerminal
             return doc?.Terminal?.MessageHold;
         }
 
-        /// <summary>Waits for <paramref name="agentName"/>'s clear hold to end, then delivers its held messages in order.</summary>
+        /// <summary>Waits for <paramref name="agentName"/>'s clear hold to end, then replays its held deliveries in order.</summary>
         private async Task FlushHeldForClearAsync(string agentName)
         {
             try
@@ -3796,7 +3852,7 @@ namespace MultiTerminal
                         continue;
                     }
 
-                    (string Sender, string Message) next;
+                    (string Sender, Func<Task<bool>> Deliver) next;
                     lock (_clearHoldLock)
                     {
                         if (!_heldForClear.TryGetValue(agentName, out var pending) || pending.Count == 0)
@@ -3806,23 +3862,30 @@ namespace MultiTerminal
                             return;
                         }
 
-                        next = pending.Dequeue();
+                        next = pending.Peek();
                     }
 
                     bool ok = false;
                     try
                     {
-                        ok = await _sessionInjector.TryInjectAsync(agentName, next.Sender, next.Message).ConfigureAwait(false);
+                        ok = await next.Deliver().ConfigureAwait(false);
                     }
                     catch (Exception ex)
                     {
-                        _debugLogService?.Warning("MainForm", $"held message to '{agentName}' threw on delivery: {ex.Message}");
+                        _debugLogService?.Warning("MainForm", $"held message from '{next.Sender}' to '{agentName}' threw on delivery: {ex.Message}");
+                    }
+
+                    // Dequeued only now, so a message arriving during this delivery queues behind it, not ahead.
+                    lock (_clearHoldLock)
+                    {
+                        if (_heldForClear.TryGetValue(agentName, out var pending) && pending.Count > 0)
+                            pending.Dequeue();
                     }
 
                     if (ok)
                         _debugLogService?.Info("MainForm", $"held message from '{next.Sender}' delivered to '{agentName}' after its /clear");
                     else
-                        _debugLogService?.Warning("MainForm", $"held message from '{next.Sender}' to '{agentName}' could not be delivered after its /clear; dropped (it is still in MT's chat record)");
+                        _debugLogService?.Warning("MainForm", $"held message from '{next.Sender}' to '{agentName}' could not be delivered after its /clear by any route; dropped (it is still in MT's chat record)");
                 }
             }
             catch (Exception ex)
