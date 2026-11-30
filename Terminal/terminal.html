@@ -594,76 +594,10 @@
             return new TextDecoder('utf-8').decode(bytes);
         }
 
-        // ── Typing queue ────────────────────────────────────────────────────────────────────
-        // Every 'typeInput' payload is typed to completion before the next one starts.
-        //
-        // WHY A QUEUE AND NOT A BARE setTimeout CHAIN (task 7806024f, pipeline Run 1 debugger):
-        // each message used to start its OWN independent chain, with no queue and no mutual
-        // exclusion. Two overlapping senders therefore interleaved their characters into a single
-        // composer — and because every payload carries its own trailing CR (see
-        // WebViewTerminalRenderer.TypeInputViaXterm, which appends the line ending to the text
-        // before base64), the result was not one corrupted line but TWO garbled submissions.
-        // Nothing detected it: the C# side had already recorded the delivery as complete.
-        //
-        // The overlap only became reachable when spawned-helper delivery moved from t+120s to
-        // t+~5s, which put it in the same window as OnClaudeCodeDetected's "initializing..."
-        // injection (banner + 1.5s, 20ms/char). At 120s the two spans could never meet, which is
-        // why this latent race survived until the trigger changed.
-        //
-        // The ordering below IS the fix: drainTypeQueue() runs the next job only from the
-        // completion of the previous one. Do not "optimize" it into a per-message chain.
-        const typeQueue = [];
-        let typeInFlight = false;
-
-        function enqueueTypeInput(decoded, charDelay) {
-            typeQueue.push({ decoded, charDelay });
-            if (!typeInFlight) {
-                drainTypeQueue();
-            }
-        }
-
-        function drainTypeQueue() {
-            const job = typeQueue.shift();
-            if (!job) {
-                typeInFlight = false;
-                return;
-            }
-
-            typeInFlight = true;
-            let charIndex = 0;
-            const typeNextChar = () => {
-                // The try/catch is the UNWEDGE PATH, and it is deliberate belt-and-braces.
-                // Run 2's debugger enumerated the throw sources and found none reachable today:
-                // sendToHost is feature-guarded, btoa only ever sees atob output (all code points
-                // <= 255), and a zero-length payload throws in the handler before it is ever
-                // queued. The code-reviewer still wanted the guard, and that call was taken,
-                // because the cost of being wrong is asymmetric: an escaping throw would leave
-                // typeInFlight true forever and every later keystroke in this pane would queue
-                // and silently never be typed. A per-message failure is recoverable; a permanently
-                // wedged pane is the exact silent-failure class this ticket exists to remove.
-                try {
-                    if (charIndex < job.decoded.length) {
-                        sendToHost({ type: 'input', data: btoa(job.decoded[charIndex]) });
-                        charIndex++;
-                        setTimeout(typeNextChar, job.charDelay);
-                    } else {
-                        // This job's last character — including its trailing CR — has been sent.
-                        // Only now does the next job start. One charDelay has already elapsed since
-                        // that final character, so successive jobs keep the same inter-key spacing.
-                        drainTypeQueue();
-                    }
-                } catch (e) {
-                    // Drop THIS job and keep the pane usable, rather than wedging every future one.
-                    // ⚠️ NOT a clean abort: characters already sent are sitting in the composer with
-                    // no trailing CR, so the next job types onto that same line. This trades a
-                    // permanently dead pane for one corrupted line — deliberately, because the pane
-                    // can be recovered by the human and a wedge cannot.
-                    sendToHost({ type: 'log', level: 'error', message: 'typeInput job aborted: ' + e });
-                    drainTypeQueue();
-                }
-            };
-            typeNextChar();
-        }
+        // Typing paced by MT (ticket f7b472c9): MT types into a pane from C# (Terminal/PacedTyper.cs), one
+        // character at a time through the same "input" route a keystroke takes. The per-character setTimeout
+        // queue that lived here was throttled by Chromium in a hidden pane (about one character a minute), so
+        // a post-clear prompt typed into a background tab was still arriving hours later.
 
         // Handle messages from C#
         function handleHostMessage(message) {
@@ -723,27 +657,6 @@
                             term.scrollToBottom();
                             break;
 
-                        case 'typeInput':
-                            // Character-by-character injection — mimics real keyboard typing
-                            // (e.g. the "initializing..." banner and prompt auto-answers).
-                            // Format: "typeInput:delayMs:base64data"
-                            // Each character is sent individually through the xterm input path
-                            // with a configurable delay between keystrokes.
-                            {
-                                let charDelay = 15;
-                                let charData = data;
-                                const delayMatch = data.match(/^(\d+):(.+)$/);
-                                if (delayMatch) {
-                                    charDelay = parseInt(delayMatch[1], 10);
-                                    charData = delayMatch[2];
-                                }
-                                // Queued, not started directly: a second typeInput arriving while
-                                // this one is still typing must wait its turn rather than
-                                // interleave its characters into the same composer.
-                                enqueueTypeInput(atob(charData), charDelay);
-                            }
-                            break;
-
                         case 'sendEnter':
                             // Simulate Enter key by sending CR through the input path
                             // This goes through the same channel as physical keypresses
@@ -761,6 +674,15 @@
                             const cursorXBefore = term.buffer.active.cursorX;
 
                             sendToHost({ type: 'input', data: btoa('\r') });
+
+                            // A hidden pane (a background tab) cannot poll: Chromium throttles its timers, and
+                            // the ack below took 17 s and then read as "Enter failed" although the CR had gone
+                            // (Owen, 2026-11-29, ticket f7b472c9). The cursor check proves little anyway (see the
+                            // warning below), so a hidden pane acks as soon as the CR is sent.
+                            if (document.hidden) {
+                                sendToHost({ type: 'enterAck', enterJobId: enterJobId });
+                                break;
+                            }
 
                             // Poll for cursor movement after the CR.
                             // ⚠️ This proves only that SOMETHING moved the cursor within 500ms. It

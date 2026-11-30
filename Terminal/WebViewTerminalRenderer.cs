@@ -193,6 +193,10 @@ namespace MultiTerminal.Terminal
 
         public WebViewTerminalRenderer()
         {
+            _typer = new PacedTyper(
+                SendTypedCharacter,
+                isGone: () => _webView == null || _webView.IsDisposed,
+                logError: msg => DebugLogService?.Error("WebViewTerminalRenderer", msg));
             InitializeComponent();
         }
 
@@ -801,12 +805,13 @@ namespace MultiTerminal.Terminal
         /// <param name="text">Text to type (without line ending - it will be appended)</param>
         /// <param name="lineEnding">Line ending to append: "cr" (\r), "lf" (\n), "crlf" (\r\n), "none"</param>
         /// <param name="charDelayMs">Delay between characters in milliseconds (default: 15ms)</param>
-        public void TypeInputViaXterm(string text, string lineEnding = "cr", int charDelayMs = 15)
+        /// <returns>Completes when the last character has been typed (ticket f7b472c9); at once when not initialized.</returns>
+        public System.Threading.Tasks.Task TypeInputViaXterm(string text, string lineEnding = "cr", int charDelayMs = 15)
         {
             if (!_isInitialized || _webView?.CoreWebView2 == null)
             {
                 DebugLogService?.Trace("WebViewTerminalRenderer", "TypeInputViaXterm: Not initialized");
-                return;
+                return System.Threading.Tasks.Task.CompletedTask;
             }
 
             string ending = lineEnding switch
@@ -819,11 +824,31 @@ namespace MultiTerminal.Terminal
             };
 
             string fullText = text + ending;
-            string base64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(fullText));
 
             DebugLogService?.Trace("WebViewTerminalRenderer", $"TypeInputViaXterm: charDelay={charDelayMs}ms, text=\"{text}\", bytes={fullText.Length}");
 
-            _webView.CoreWebView2.PostWebMessageAsString($"typeInput:{charDelayMs}:{base64}");
+            // Paced by .NET timers, not the page's (ticket f7b472c9): see PacedTyper.
+            return _typer.TypeAsync(fullText, charDelayMs);
+        }
+
+        // Built in the constructor, not on first use, so two first callers cannot get two typers and two gates.
+        private readonly PacedTyper _typer;
+
+        /// <summary>
+        /// One typed character to <see cref="DataReceived"/>. A subscriber's failure is logged and the next character
+        /// still goes, as when each character arrived as its own page message (OnTerminalInput's catch); stopping
+        /// would leave a half-typed line, with no Enter, for the next job to type onto.
+        /// </summary>
+        private void SendTypedCharacter(byte[] bytes)
+        {
+            try
+            {
+                DataReceived?.Invoke(bytes);
+            }
+            catch (Exception ex)
+            {
+                DebugLogService?.Error("WebViewTerminalRenderer", "Typed character not delivered: " + ex.Message);
+            }
         }
 
         /// <summary>

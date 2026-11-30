@@ -498,10 +498,11 @@ namespace MultiTerminal.Controls
         /// Types text into the terminal character-by-character via xterm.js.
         /// Mimics real keyboard typing to avoid paste detection.
         /// </summary>
-        public void TypeInput(string text, string lineEnding = "cr", int charDelayMs = 15)
+        /// <returns>Completes when the text has been typed (ticket f7b472c9); MT paces it, not a page timer.</returns>
+        public Task TypeInput(string text, string lineEnding = "cr", int charDelayMs = 15)
         {
             LogTrace($"TypeInput: charDelay={charDelayMs}ms, lineEnding={lineEnding}, text=\"{text}\"");
-            _renderer?.TypeInputViaXterm(text, lineEnding, charDelayMs);
+            return _renderer?.TypeInputViaXterm(text, lineEnding, charDelayMs) ?? Task.CompletedTask;
         }
 
         /// <summary>
@@ -871,11 +872,9 @@ namespace MultiTerminal.Controls
         /// </summary>
         public async Task TypeAndSubmitAsync(string text, int charDelayMs = 20)
         {
-            TypeInput(text, "cr", charDelayMs);
-
-            // TypeInput is fire-and-forget; wait until the queue has typed it, so a caller timing
-            // what follows starts from the Enter, not from the first character.
-            await Task.Delay((text.Length * charDelayMs) + 500);
+            // Waits for the typing itself (ticket f7b472c9), so a caller timing what follows starts from the Enter,
+            // not from the first character; the old length x delay estimate ran short once MT paced the typing.
+            await TypeInput(text, "cr", charDelayMs);
         }
 
         /// <summary>True while the pane has a running process and a live renderer.</summary>
@@ -889,6 +888,12 @@ namespace MultiTerminal.Controls
 
         // What clear_my_context asked to carry into the fresh session (ticket cc2e51ff). Guarded by _clearInjectLock.
         private readonly ClearContinueNote _clearContinue = new ClearContinueNote();
+
+        /// <summary>
+        /// Whether MT holds its own messages to this pane because an agent's <c>/clear</c> is on the way (ticket
+        /// f7b472c9). MainForm begins it at the request; the clear and its post-clear prompt end it.
+        /// </summary>
+        public ClearMessageHold MessageHold { get; } = new ClearMessageHold();
 
         /// <summary>
         /// Keystroke fallback: called when BufferInputForSlashDetection sees the user type
@@ -935,6 +940,7 @@ namespace MultiTerminal.Controls
                 }
             }
 
+            MessageHold.ClearRan(DateTime.UtcNow);
             LogTrace($"/clear session-start injection triggered (source={source}{(note == null ? string.Empty : $", with a continue note of {note.Length} chars")})");
             _ = InjectInitializingAfterClearAsync(text, note);
         }
@@ -1012,12 +1018,17 @@ namespace MultiTerminal.Controls
             text = ClearContinueNote.PromptAfterClear(text, note, QuietStart);
             if (text == null)
             {
+                MessageHold.Typed(DateTime.UtcNow, TimeSpan.Zero);
                 LogTrace("/clear injection skipped: quiet start");
                 return;
             }
 
             LogTrace($"Injecting '{text}' after /clear to trigger session-start (renderer ready after {waitedMs}ms)");
-            TypeInput(text, "cr", 20);
+            // Held messages wait until the whole prompt and its Enter are in (ticket f7b472c9): an upper bound now (a
+            // .NET 20 ms delay can take ~31 ms), then the real end once the typing task completes.
+            MessageHold.Typed(DateTime.UtcNow, TimeSpan.FromMilliseconds(60.0 * text.Length));
+            await TypeInput(text, "cr", 20);
+            MessageHold.Typed(DateTime.UtcNow, TimeSpan.Zero);
         }
 
         /// <summary>

@@ -2538,9 +2538,10 @@ namespace MultiTerminal.Docking
         /// Types text into the terminal character-by-character via xterm.js.
         /// Mimics real keyboard typing to avoid paste detection.
         /// </summary>
-        public void TypeInput(string text, string lineEnding = "cr", int charDelayMs = 15)
+        /// <returns>Completes when the text has been typed (ticket f7b472c9).</returns>
+        public System.Threading.Tasks.Task TypeInput(string text, string lineEnding = "cr", int charDelayMs = 15)
         {
-            _terminal?.TypeInput(text, lineEnding, charDelayMs);
+            return _terminal?.TypeInput(text, lineEnding, charDelayMs) ?? System.Threading.Tasks.Task.CompletedTask;
         }
 
         /// <summary>

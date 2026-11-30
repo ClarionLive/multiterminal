@@ -43,7 +43,9 @@ namespace MultiTerminal.Tests
                 .OrderBy(n => n)
                 .ToArray();
 
-            Assert.Equal(new[] { "DeliverToSessionAsync", "OnMcpMessageDelivery" }, callers);
+            // The chat path's body is DeliverChatMessageAsync since ticket f7b472c9 (OnMcpMessageDelivery forwards to it,
+            // and a message held for an agent /clear replays through it).
+            Assert.Equal(new[] { "DeliverChatMessageAsync", "DeliverToSessionAsync" }, callers);
         }
 
         private static string MainFormPath([CallerFilePath] string thisFile = "")
