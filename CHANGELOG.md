@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Text MT types into a pane no longer crawls when the pane is in a background
+  tab.** MT typed one character per browser timer, and Chromium throttles timers
+  in hidden pages to about one a minute, so a helper's post-clear prompt could
+  still be arriving hours later and a later `/clear` was appended to it. MT now
+  paces the typing itself, at full speed whether the pane is visible or not.
 - **An agent's `clear_my_context` is no longer lost to a message arriving at the
   same time.** MT typed the `/clear` while the agent's turn was still running, so
   Claude Code queued it, and a message delivered before the turn ended was sent

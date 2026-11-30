@@ -819,12 +819,19 @@ namespace MultiTerminal.Terminal
             };
 
             string fullText = text + ending;
-            string base64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(fullText));
 
             DebugLogService?.Trace("WebViewTerminalRenderer", $"TypeInputViaXterm: charDelay={charDelayMs}ms, text=\"{text}\", bytes={fullText.Length}");
 
-            _webView.CoreWebView2.PostWebMessageAsString($"typeInput:{charDelayMs}:{base64}");
+            // Paced by .NET timers, not the page's (ticket f7b472c9): see PacedTyper.
+            _ = Typer.TypeAsync(fullText, charDelayMs);
         }
+
+        private PacedTyper _typer;
+
+        private PacedTyper Typer => _typer ??= new PacedTyper(
+            bytes => DataReceived?.Invoke(bytes),
+            isGone: () => _webView == null || _webView.IsDisposed,
+            logError: msg => DebugLogService?.Error("WebViewTerminalRenderer", msg));
 
         /// <summary>
         /// Configures Enter key retry parameters for testing.

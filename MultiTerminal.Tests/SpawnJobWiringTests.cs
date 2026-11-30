@@ -10,8 +10,8 @@ namespace MultiTerminal.Tests
     /// <summary>
     /// Pins how <c>MainForm.QueueInitialPromptDelivery</c> hands a spawned helper its job (task 8b270b37):
     /// it STORES the job for the helper to collect, pushes nothing, and reports a job nobody collected.
-    /// Plus one cross-file fact about <c>Terminal/terminal.html</c>'s typing queue, which still serialises
-    /// every other <c>typeInput</c> (the <c>initializing...</c> banner among them).
+    /// (The cross-file fact about terminal.html's typing queue moved to PacedTyperTests when MT took over
+    /// the typing, ticket f7b472c9.)
     ///
     /// <para><b>History these facts replace.</b> The job used to be typed into the pane, where a trailing
     /// CR could become a newline in the composer. It then went over the helper's channel, where a message
@@ -119,53 +119,6 @@ namespace MultiTerminal.Tests
 
             Assert.Single(Regex.Matches(src, @"SpawnService\.Jobs\.Collected\s*\+=\s*OnSpawnJobCollected"));
             Assert.Contains("private void OnSpawnJobCollected(", src, StringComparison.Ordinal);
-        }
-
-        /// <summary>
-        /// ⚠️ CROSS-FILE, and the compiler checks none of it. The typing queue lives in
-        /// <c>Terminal/terminal.html</c>; the C# side cannot observe it. Two concurrent typeInput
-        /// payloads used to interleave their characters into one composer and submit two garbled
-        /// prompts. The <c>initializing...</c> banner that starts a spawned helper's first turn still
-        /// travels this path.
-        /// <para>Asserts the queue is USED, not merely defined: a handler that defines
-        /// <c>enqueueTypeInput</c> and then still starts its own <c>typeNextChar()</c> chain is exactly
-        /// the bug, and would pass a definition-only check.</para>
-        /// </summary>
-        [Fact]
-        public void Terminal_html_serializes_typing_through_one_queue()
-        {
-            string here = Path.GetDirectoryName(ThisFile()) ?? ".";
-            string path = Path.GetFullPath(Path.Combine(here, "..", "Terminal", "terminal.html"));
-            Assert.True(File.Exists(path), $"Could not locate terminal.html at '{path}'.");
-
-            string src = File.ReadAllText(path);
-
-            Assert.Contains("function enqueueTypeInput", src, StringComparison.Ordinal);
-            Assert.Contains("function drainTypeQueue", src, StringComparison.Ordinal);
-
-            int handler = src.IndexOf("case 'typeInput':", StringComparison.Ordinal);
-            Assert.True(handler >= 0, "The typeInput message handler is gone.");
-
-            int nextCase = src.IndexOf("case '", handler + 10, StringComparison.Ordinal);
-            string handlerBody = nextCase > handler ? src[handler..nextCase] : src[handler..];
-
-            Assert.Contains("enqueueTypeInput(", handlerBody, StringComparison.Ordinal);
-            Assert.DoesNotContain("typeNextChar()", handlerBody, StringComparison.Ordinal);
-
-            // The next job may start ONLY from the previous one's completion. A drainTypeQueue call that
-            // exists solely in enqueueTypeInput would let a second message run concurrently again.
-            // The BODY only, found by brace matching, with // comment lines dropped. The earlier version
-            // sliced 1200 chars from the signature, so it matched the signature's own "drainTypeQueue()"
-            // and could never fail, and the real calls sit past 1200 chars behind long comments (code
-            // review, pipeline Run 1).
-            int drain = src.IndexOf("function drainTypeQueue", StringComparison.Ordinal);
-            int drainOpen = src.IndexOf('{', drain);
-            Assert.True(drainOpen > drain, "drainTypeQueue has no body.");
-            string drainBody = string.Join(
-                "\n",
-                BraceBody(src, drainOpen).Split('\n').Where(l => !l.TrimStart().StartsWith("//", StringComparison.Ordinal)));
-            Assert.True(drainBody.Length > 300, $"Extracted only {drainBody.Length} chars of drainTypeQueue's body.");
-            Assert.Contains("drainTypeQueue()", drainBody, StringComparison.Ordinal);
         }
 
         /// <summary>
