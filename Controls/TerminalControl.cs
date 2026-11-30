@@ -891,6 +891,12 @@ namespace MultiTerminal.Controls
         private readonly ClearContinueNote _clearContinue = new ClearContinueNote();
 
         /// <summary>
+        /// Whether MT holds its own messages to this pane because an agent's <c>/clear</c> is on the way (ticket
+        /// f7b472c9). MainForm begins it at the request; the clear and its post-clear prompt end it.
+        /// </summary>
+        public ClearMessageHold MessageHold { get; } = new ClearMessageHold();
+
+        /// <summary>
         /// Keystroke fallback: called when BufferInputForSlashDetection sees the user type
         /// "/clear". The PRIMARY trigger is now the SessionStart(source=clear) hook →
         /// POST /api/terminals/inject → TriggerClearSessionStart("hook") (task be599e08),
@@ -935,6 +941,7 @@ namespace MultiTerminal.Controls
                 }
             }
 
+            MessageHold.ClearRan(DateTime.UtcNow);
             LogTrace($"/clear session-start injection triggered (source={source}{(note == null ? string.Empty : $", with a continue note of {note.Length} chars")})");
             _ = InjectInitializingAfterClearAsync(text, note);
         }
@@ -1012,11 +1019,14 @@ namespace MultiTerminal.Controls
             text = ClearContinueNote.PromptAfterClear(text, note, QuietStart);
             if (text == null)
             {
+                MessageHold.Typed(DateTime.UtcNow, TimeSpan.Zero);
                 LogTrace("/clear injection skipped: quiet start");
                 return;
             }
 
             LogTrace($"Injecting '{text}' after /clear to trigger session-start (renderer ready after {waitedMs}ms)");
+            // Typed a character every 20 ms: held messages wait until the whole prompt and its Enter are in (ticket f7b472c9).
+            MessageHold.Typed(DateTime.UtcNow, TimeSpan.FromMilliseconds(20.0 * text.Length));
             TypeInput(text, "cr", 20);
         }
 
