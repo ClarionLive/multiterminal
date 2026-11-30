@@ -436,7 +436,18 @@ namespace MultiTerminal.Docking
         public event EventHandler<string> SettingsProjectChanged;
 
         /// <summary>Shows or hides the header's GitHub band (task e4924065). A null band or repo hides it.</summary>
-        public void SetGitHubBand(Services.GitHubBand band) => _statusBar?.SetGitHub(band);
+        public void SetGitHubBand(Services.GitHubHeader header) => _statusBar?.SetGitHub(header);
+
+        /// <summary>Ticket b3590495: shows the session's open subagents in the header ("null" hides them).</summary>
+        internal void SetSubagentsInHeader(string wireJson) => _statusBar?.SetSubagents(wireJson);
+
+        /// <summary>
+        /// Ticket 37edc158: pushes the pane's launch profile to the header, which shows it only when it is
+        /// not Default. The renderer remembers the value and replays it when its page loads, so a launch
+        /// that begins before the header page is ready is not lost.
+        /// </summary>
+        private void ShowClaudeProfileInHeader() =>
+            _statusBar?.SetClaudeProfile(Services.PaneProfileBadge.For(_launchClaudeProfile?.ProfileName, Services.ClaudeProfileResolver.CurrentContext()));
 
         /// <summary>
         /// The project the status bar's gear opens: the registered project containing the pane's folder,
@@ -911,10 +922,10 @@ namespace MultiTerminal.Docking
                 if (!string.IsNullOrEmpty(SettingsProjectId))
                     ProjectSettingsRequested?.Invoke(this, SettingsProjectId);
             };
-            _statusBar.GitHubOpenRequested += (s, target) =>
+            _statusBar.GitHubOpenRequested += (s, request) =>
             {
                 if (!string.IsNullOrEmpty(SettingsProjectId))
-                    GitHubLinkRequested?.Invoke(this, new GitHubLinkRequestedEventArgs(SettingsProjectId, target));
+                    GitHubLinkRequested?.Invoke(this, new GitHubLinkRequestedEventArgs(SettingsProjectId, request.Target, request.Repo));
             };
             _statusBar.OpenFolderRequested += OnOpenFolderRequested;
             _statusBar.HudToggleRequested += (s, e) =>
@@ -1581,6 +1592,7 @@ namespace MultiTerminal.Docking
             // Per launch, like the role below: a reused pane must not keep the last launch's profile.
             _launchClaudeProfile = new MultiTerminal.Services.ClaudePaneProfile(
                 claudeProfile == null || claudeProfile.IsDefault ? null : claudeProfile.Name);
+            ShowClaudeProfileInHeader();
             _debugLogService?.Info("TerminalDocument.StartTerminal", $"===== START =====");
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"workingDirectory: '{workingDirectory ?? "null"}'");
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"terminalName: '{terminalName ?? "null"}'");
@@ -1855,6 +1867,9 @@ namespace MultiTerminal.Docking
 
         private static readonly Color FocusBorderColor = Color.FromArgb(76, 175, 80);
         private bool _hasFocusBorder;
+
+        /// <summary>True while this pane shows the green focus border (it is the pane you are in).</summary>
+        internal bool HasFocusBorder => _hasFocusBorder;
 
         /// <summary>
         /// Shows or hides a green focus border around this terminal.
@@ -2927,6 +2942,8 @@ namespace MultiTerminal.Docking
             _terminalAgentSplitter.Visible = false;
             if (_statusBarSplitter != null) _statusBarSplitter.Visible = false;
             _statusBar.Visible = false;
+            // Back on the start screen no launch is running, so the header shows no profile (ticket 37edc158).
+            _statusBar.SetClaudeProfile(null);
 
             // Show start screen over the entire content area
             _startScreen.BringToFront();
