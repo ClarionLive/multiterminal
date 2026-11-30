@@ -45,6 +45,21 @@ namespace MultiTerminal.Tests
         }
 
         /// <summary>
+        /// CR LF is one text element; sent as one write it looks like a paste, so it goes as CR then LF (code
+        /// review). Falsified: dropping the split sends "\r\n" in one piece.
+        /// </summary>
+        [Fact]
+        public async Task CR_LF_is_sent_as_two_characters()
+        {
+            var sent = new List<byte[]>();
+            var typer = new PacedTyper(sent.Add, _ => Task.CompletedTask);
+
+            await typer.TypeAsync("a\r\n", 0);
+
+            Assert.Equal(new[] { "a", "\r", "\n" }, sent.Select(b => Encoding.UTF8.GetString(b)));
+        }
+
+        /// <summary>
         /// Two jobs started together type one after the other, never interleaved (task 7806024f: interleaving made
         /// two garbled submissions). The delay yields on every character, so without the gate the two would mix.
         /// Falsified: removing the gate in TypeAsync turns the assertion red ("interleaved: 1A2345BCDE").

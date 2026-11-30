@@ -8333,7 +8333,7 @@ namespace MultiTerminal
                 // may not be ready yet. Wait 1.5s for the prompt to appear.
                 await Task.Delay(1500);
                 _debugLogService?.Trace("MainForm", "Post-detection delay complete, injecting 'initializing...' via TypeInput");
-                doc.TypeInput("initializing...", "cr", 20);
+                _ = doc.TypeInput("initializing...", "cr", 20);
             }
             else
             {

@@ -52,7 +52,9 @@ namespace MultiTerminal.Terminal
 
         /// <summary>
         /// Types <paramref name="text"/> after every earlier job has finished, waiting <paramref name="charDelayMs"/>
-        /// between characters and once after the last, so successive jobs keep the same spacing.
+        /// between characters and once after the last, so successive jobs keep the same spacing. A .NET timer can
+        /// take longer than asked (the Windows tick is about 15.6 ms), so the job can run longer than
+        /// length x delay: callers that must know when it is done await the returned task, never an estimate.
         /// </summary>
         public async Task TypeAsync(string text, int charDelayMs)
         {
@@ -65,10 +67,16 @@ namespace MultiTerminal.Terminal
                 bool first = true;
                 while (e.MoveNext())
                 {
-                    if (_isGone()) return;
-                    if (!first && charDelayMs > 0) await _delay(charDelayMs);
-                    first = false;
-                    _send(Encoding.UTF8.GetBytes(e.GetTextElement()));
+                    string element = e.GetTextElement();
+
+                    // CR LF is one text element; sent as one two-byte write it looks like a paste (code review).
+                    foreach (string piece in element == "\r\n" ? new[] { "\r", "\n" } : new[] { element })
+                    {
+                        if (_isGone()) return;
+                        if (!first && charDelayMs > 0) await _delay(charDelayMs);
+                        first = false;
+                        _send(Encoding.UTF8.GetBytes(piece));
+                    }
                 }
 
                 if (charDelayMs > 0) await _delay(charDelayMs);
