@@ -3518,7 +3518,14 @@ namespace MultiTerminal
             bool fileDelivery = InboxFileWriter.WriteMessage(recipientName, messageId, sender, message);
             if (fileDelivery)
             {
-                _debugLogService.Warning("MainForm", $"Message {messageId} to {recipientName} BUFFERED to inbox file (no channel port) — best-effort, NOT confirmed surfaced; an idle non-channel terminal may not read it until its next hook fires.");
+                // Ticket 587152ca: say WHY it was not delivered natively. A Claude pane with no stored ingress was
+                // invisible in the log (Vela-2, 2026-11-30, all day); its MCP server now re-posts the credentials when
+                // MT reports none, and register_terminal in that session does it at once.
+                bool hasNative = _sessionInjector != null && _mcpServer?.Broker?.MessagingCredentials.Has(recipientName) == true;
+                string why = hasNative
+                    ? "native delivery failed"
+                    : "MT holds no native credentials for it (its MCP server re-posts them on its next tool call; register_terminal in that session does it at once)";
+                _debugLogService.Warning("MainForm", $"Message {messageId} to {recipientName} BUFFERED to inbox file: {why}. Best-effort, NOT confirmed surfaced; an idle terminal may not read it until its next hook fires.");
                 lock (_deduplicationLock)
                 {
                     _deliveredMessageCache[messageId] = DateTime.Now;

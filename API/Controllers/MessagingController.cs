@@ -56,7 +56,11 @@ namespace MultiTerminal.API.Controllers
             if (string.IsNullOrEmpty(name))
                 return NotFound();
 
-            return Ok(new { name });
+            // nativeRoute (ticket 587152ca): whether MT holds this name's native messaging ingress. A yes/no,
+            // never the socket or token. The session's MCP server re-posts its credentials when it reads false,
+            // so a pane whose startup post never landed (Vela-2, 2026-11-30) heals instead of being reached
+            // only through the inbox file all day.
+            return Ok(new { name, nativeRoute = _credentials.Has(name) });
         }
 
         /// <summary>
@@ -209,6 +213,11 @@ namespace MultiTerminal.API.Controllers
                 default:
                     return Problem(detail: "Credentials could not be stored", statusCode: 400);
             }
+
+            // Ticket 587152ca: an accepted post was silent, so "did this pane's credentials ever arrive?" had no
+            // answer in the log. The name and which proofs came with it; never the socket, token or nonce value.
+            _broker.DebugLogService?.Info("MessagingController",
+                $"Native credentials stored for '{request.Name}' (ownerPid {(request.OwnerPid != null ? "sent" : "absent")}, nonce {(string.IsNullOrEmpty(request.Nonce) ? "absent" : "sent")}).");
 
             // Item 15: the name only, never the body. See MessageBroker.MessagingCredentialsStored.
             _broker.NotifyMessagingCredentialsStored(request.Name);

@@ -623,5 +623,39 @@ namespace MultiTerminal.Tests
 
             Assert.True(StartupHealthProbe.Parse(body).IsMultiTerminal);
         }
+
+        // ─── Ticket 587152ca: channel-identity says whether MT holds the name's native route ────
+
+        private static System.Text.Json.JsonElement IdentityBody(MessagingController controller, int ppid)
+        {
+            var ok = Assert.IsType<OkObjectResult>(controller.GetChannelIdentity(ppid));
+            string json = System.Text.Json.JsonSerializer.Serialize(ok.Value);
+            return System.Text.Json.JsonDocument.Parse(json).RootElement.Clone();
+        }
+
+        /// <summary>
+        /// The session's MCP server re-posts its credentials when this reads false (Vela-2, 2026-11-30, ran all
+        /// day without them). Falsified: with nativeRoute hard-coded true, the first assertion went red; hard-coded
+        /// false, the second did. The body never carries the socket or token.
+        /// </summary>
+        [Fact]
+        public void Channel_identity_reports_whether_the_native_route_is_held()
+        {
+            using var broker = new MessageBroker();
+            var controller = new MessagingController(broker, broker.MessagingCredentials);
+            RegisterPidHeld(broker, "Vela");
+
+            var before = IdentityBody(controller, OwnPid);
+            Assert.Equal("Vela", before.GetProperty("name").GetString());
+            Assert.False(before.GetProperty("nativeRoute").GetBoolean());
+
+            Assert.Equal(200, StatusOf(Post(controller, "Vela", ownerPid: OwnPid)));
+
+            var after = IdentityBody(controller, OwnPid);
+            Assert.True(after.GetProperty("nativeRoute").GetBoolean());
+            string raw = after.GetRawText();
+            Assert.DoesNotContain(Token, raw, StringComparison.Ordinal);
+            Assert.DoesNotContain("cc-msg-", raw, StringComparison.Ordinal);
+        }
     }
 }

@@ -3107,6 +3107,10 @@ function formatDebugLogs(data) {
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
 
+  // Ticket 587152ca: heal a pane whose native credentials never reached MT. Rate-limited inside, never
+  // awaited, never throws into the tool call.
+  ensureNativeRoute({ get: (endpoint) => apiCall(endpoint, "GET", null, SENDER_LOOKUP_TIMEOUT_MS) }).catch(() => {});
+
   try {
     switch (name) {
       case "list_tasks": {
@@ -6607,6 +6611,50 @@ async function registerEmbeddedTab(name, env, ppid, post, deps) {
   } catch (e) {
     console.error(`${tag}: startup registration failed: ${e?.message ?? e}`);
     return "failed";
+  }
+}
+// ── Native-route self-heal (ticket 587152ca) ──────────────────────────────────────────────────────
+// Observed 2026-11-30: an MT pane (Vela-2) registered normally, but MT never stored its native messaging
+// credentials. Nothing was refused and nothing logged why, so every message to it went to the inbox file
+// all day, and it saw them only when a hook happened to fire. register_terminal in that session fixed it
+// at once, by posting the credentials again.
+//
+// This does that by itself. At most once per NATIVE_ROUTE_CHECK_INTERVAL_MS, as the agent uses tools, it
+// asks MT which name is bound to this claude.exe (channel-identity, which now also says whether MT holds
+// that name's native ingress) and, when MT says it holds none, posts this session's credentials for that
+// name. The broker's owner proof (ownerPid, nonce) still decides whether to accept them. An older MT that
+// does not report nativeRoute is left alone. Never throws, never blocks a tool call, never logs a token.
+const NATIVE_ROUTE_CHECK_INTERVAL_MS = 2 * 60 * 1000;
+const nativeRouteState = { lastCheckMs: 0, inFlight: false };
+
+async function ensureNativeRoute(deps = {}) {
+  const env = deps.env || process.env;
+  const ppid = deps.ppid !== undefined ? deps.ppid : process.ppid;
+  const state = deps.state || nativeRouteState;
+  const nowMs = (deps.now || Date.now)();
+  if (state.inFlight) return "in-flight";
+  if (state.lastCheckMs && nowMs - state.lastCheckMs < NATIVE_ROUTE_CHECK_INTERVAL_MS) return "not-due";
+  state.lastCheckMs = nowMs;
+  if (!messagingCredentialsFromEnv(env)) return "no-credentials";
+  if (!Number.isInteger(ppid) || ppid <= 0) return "no-row";
+  state.inFlight = true;
+  try {
+    let live;
+    try {
+      live = await withDeadline(() => deps.get(`/api/messaging/channel-identity?ppid=${encodeURIComponent(ppid)}`),
+        deps.stepTimeoutMs ?? CLAIM_POST_TIMEOUT_MS, "native route check");
+    } catch {
+      return "no-row"; // 404 (nothing bound to this process yet), MT down, or a timeout: try again later
+    }
+    if (!live || typeof live.name !== "string" || !live.name) return "no-row";
+    if (live.nativeRoute !== false) return "ok";
+    const status = await withDeadline(
+      () => postClaimedCredentials(live.name, env, env.CLAUDE_CODE_SESSION_ID, deps.fetchImpl || fetch, ppid),
+      deps.stepTimeoutMs ?? CLAIM_POST_TIMEOUT_MS + 500, "credentials re-post").catch(() => "failed");
+    console.error(`[native-route] MultiTerminal held no native credentials for '${live.name}'; re-posted them: ${status}.`);
+    return `reposted:${status}`;
+  } finally {
+    state.inFlight = false;
   }
 }
 // ── end claimed-identity duties ──
