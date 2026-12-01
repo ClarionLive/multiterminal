@@ -20,6 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   together with it as one prompt: nothing was cleared. MT now types the `/clear`
   once the turn is over, and holds its own messages to that agent until the
   clear has run and its follow-up prompt is typed.
+- **Messages to an agent running a subagent no longer go to the subagent.** A
+  subagent's tool calls ran MT's inbox hook under its parent's name, so the hook
+  could hand the parent's messages to the subagent, and the agent they were sent
+  to never saw them. Only the agent itself reads its inbox now. The hook also
+  claims the inbox file before reading it, so a message MT writes at that moment
+  is no longer deleted unread. (Plugin change.)
+- **A pane whose live-messaging details never reached MT now repairs itself.**
+  Such a pane got every message only through its inbox file, possibly for a whole
+  day, and nothing said why. Its MCP server now checks every couple of minutes,
+  as the agent works, and sends the details again when MT has none. MT also logs
+  when it receives them, and a message that falls back to the inbox file says
+  why.
 
 ## [3.0.1] — 2026-11-27
 
