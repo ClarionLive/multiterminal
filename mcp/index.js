@@ -6651,7 +6651,8 @@ async function ensureNativeRoute(deps = {}) {
     const status = await withDeadline(
       () => postClaimedCredentials(live.name, env, env.CLAUDE_CODE_SESSION_ID, deps.fetchImpl || fetch, ppid),
       deps.stepTimeoutMs ?? CLAIM_POST_TIMEOUT_MS + 500, "credentials re-post").catch(() => "failed");
-    console.error(`[native-route] MultiTerminal held no native credentials for '${live.name}'; re-posted them: ${status}.`);
+    const shownName = live.name.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 64);
+    console.error(`[native-route] MultiTerminal held no native credentials for '${shownName}'; re-posted them: ${status}.`);
     return `reposted:${status}`;
   } finally {
     state.inFlight = false;

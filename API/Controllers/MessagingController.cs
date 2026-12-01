@@ -183,6 +183,16 @@ namespace MultiTerminal.API.Controllers
         /// logged by name and verdict only, never with the body.
         /// </para>
         /// </remarks>
+        /// <summary>
+        /// A caller-supplied name as it may appear in a log line: control characters out, at most 64 characters
+        /// (ticket 587152ca security review), so a refused post cannot forge extra log lines.
+        /// </summary>
+        private static string LogSafeName(string name)
+        {
+            string clean = new string((name ?? string.Empty).Where(c => !char.IsControl(c)).ToArray());
+            return clean.Length > 64 ? clean.Substring(0, 64) + "…" : clean;
+        }
+
         [HttpPost("credentials")]
         public IActionResult StoreMessagingCredentials([FromBody] StoreMessagingCredentialsRequest request)
         {
@@ -197,7 +207,7 @@ namespace MultiTerminal.API.Controllers
             if (verdict != CredentialPostVerdict.Accepted)
             {
                 _broker.DebugLogService?.Warning("MessagingController",
-                    $"Credential post for '{request.Name}' refused: {verdict}. ticket 9a731cda");
+                    $"Credential post for '{LogSafeName(request.Name)}' refused: {verdict}. ticket 9a731cda");
             }
 
             switch (verdict)
@@ -217,7 +227,7 @@ namespace MultiTerminal.API.Controllers
             // Ticket 587152ca: an accepted post was silent, so "did this pane's credentials ever arrive?" had no
             // answer in the log. The name and which proofs came with it; never the socket, token or nonce value.
             _broker.DebugLogService?.Info("MessagingController",
-                $"Native credentials stored for '{request.Name}' (ownerPid {(request.OwnerPid != null ? "sent" : "absent")}, nonce {(string.IsNullOrEmpty(request.Nonce) ? "absent" : "sent")}).");
+                $"Native credentials stored for '{LogSafeName(request.Name)}' (ownerPid {(request.OwnerPid != null ? "sent" : "absent")}, nonce {(string.IsNullOrEmpty(request.Nonce) ? "absent" : "sent")}).");
 
             // Item 15: the name only, never the body. See MessageBroker.MessagingCredentialsStored.
             _broker.NotifyMessagingCredentialsStored(request.Name);
