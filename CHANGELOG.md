@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A project can choose its own Subagent model.** The project settings page has a
+  Subagent model beside Model and Helper model. Blank uses the one in Settings.
+  It applies the next time a terminal for that project starts. (GitHub #106)
+
 ### Fixed
 
 - **Text MT types into a pane no longer crawls when the pane is in a background

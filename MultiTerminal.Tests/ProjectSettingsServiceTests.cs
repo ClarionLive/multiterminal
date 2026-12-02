@@ -647,6 +647,22 @@ namespace MultiTerminal.Tests
             Assert.NotEqual("dotnet build", _db.GetRichProject(p.Id).BuildCommand);
         }
 
+        /// <summary>Ticket 053f575d: the name check covers the helper and subagent fields, not only claudeModel.</summary>
+        [Theory]
+        [InlineData("claudeHelperModel")]
+        [InlineData("claudeSubagentModel")]
+        public void A_hostile_name_in_either_other_model_field_saves_nothing(string field)
+        {
+            var p = Seed();
+            var result = _service.Save(UpdateFor(p, ("buildCommand", "dotnet build"), (field, "opus; calc")));
+
+            Assert.False(result.Success);
+            var row = _db.GetRichProject(p.Id);
+            Assert.Null(row.ClaudeHelperModel);
+            Assert.Null(row.ClaudeSubagentModel);
+            Assert.NotEqual("dotnet build", row.BuildCommand);
+        }
+
         [Fact]
         public void An_unchanged_stored_invalid_name_does_not_block_an_unrelated_save()
         {
