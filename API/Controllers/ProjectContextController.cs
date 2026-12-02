@@ -135,7 +135,7 @@ namespace MultiTerminal.API.Controllers
                 }
 
                 // Icon and Icon colour get the settings form's check (GitHub #77), with the reason.
-                string iconError = IconFieldError(kvp.Key, kvp.Value);
+                string iconError = IconFieldError(kvp.Key, kvp.Value) ?? MaxHelpersFieldError(kvp.Key, kvp.Value);
                 if (iconError != null)
                 {
                     rejected.Add($"{kvp.Key} ({iconError})");
@@ -170,6 +170,16 @@ namespace MultiTerminal.API.Controllers
                 || string.Equals(field, "icon_color", System.StringComparison.OrdinalIgnoreCase))
                 return MultiTerminal.Services.ProjectIcon.ValidateColor(value);
             return null;
+        }
+
+        // Max helpers at once (ticket 6294c8d9): refused with the settings form's reason unless blank (clears
+        // to "use global") or a whole number 1..32. UpdateProjectField refuses the same values as a backstop.
+        internal static string MaxHelpersFieldError(string field, string value)
+        {
+            if (!string.Equals(field, "maxHelpers", System.StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(field, "max_helpers", System.StringComparison.OrdinalIgnoreCase))
+                return null;
+            return MultiTerminal.Services.MaxHelpersSetting.ValidateProjectValue(value);
         }
 
         private static bool IsClaudeProfileField(string field) =>

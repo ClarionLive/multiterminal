@@ -650,6 +650,45 @@ namespace MultiTerminal.Tests
             Assert.Null(_db.GetRichProject(p.Id).MaxHelpers);
         }
 
+        /// <summary>
+        /// Ticket 6294c8d9: PATCH /api/projects/{id} (what update_project calls) writes through
+        /// UpdateProjectField. A value that is not a whole number 1..32 is refused there and in the
+        /// controller's reason check, the stored value is kept, and blank still clears it.
+        /// </summary>
+        [Theory]
+        [InlineData("0")]
+        [InlineData("33")]
+        [InlineData("abc")]
+        [InlineData("2.5")]
+        public void Patch_path_refuses_max_helpers_outside_1_to_32_and_keeps_the_stored_value(string value)
+        {
+            var p = Seed();
+            Assert.True(_db.UpdateProjectField(p.Id, "maxHelpers", "5"));
+
+            Assert.False(_db.UpdateProjectField(p.Id, "maxHelpers", value));
+            Assert.False(_db.UpdateProjectField(p.Id, "max_helpers", value));
+            Assert.Equal(5, _db.GetRichProject(p.Id).MaxHelpers);
+            Assert.NotNull(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("maxHelpers", value));
+            Assert.NotNull(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("max_helpers", value));
+        }
+
+        [Fact]
+        public void Patch_path_clears_max_helpers_with_blank_and_accepts_1_to_32()
+        {
+            var p = Seed();
+            Assert.Null(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("maxHelpers", "32"));
+            Assert.Null(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("maxHelpers", ""));
+            Assert.Null(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("name", "abc"));
+
+            Assert.True(_db.UpdateProjectField(p.Id, "maxHelpers", "32"));
+            Assert.Equal(32, _db.GetRichProject(p.Id).MaxHelpers);
+            Assert.True(_db.UpdateProjectField(p.Id, "maxHelpers", ""));
+            Assert.Null(_db.GetRichProject(p.Id).MaxHelpers);
+            Assert.True(_db.UpdateProjectField(p.Id, "max_helpers", "1"));
+            Assert.True(_db.UpdateProjectField(p.Id, "max_helpers", null));
+            Assert.Null(_db.GetRichProject(p.Id).MaxHelpers);
+        }
+
         [Theory]
         [InlineData("0")]
         [InlineData("33")]

@@ -846,9 +846,14 @@ namespace MultiTerminal.Services
             }
             else if (string.Equals(fieldName, "max_helpers", StringComparison.OrdinalIgnoreCase))
             {
-                // INTEGER NULL (ticket 6294c8d9): blank or anything outside 1..32 stores NULL, which reads
-                // as "use the global setting"; text never reaches the column.
+                // INTEGER NULL (ticket 6294c8d9): blank stores NULL ("use the global setting"); anything
+                // that is not a whole number 1..32 is refused, so text never reaches the column.
                 int? maxHelpers = MaxHelpersSetting.Parse(value);
+                if (!maxHelpers.HasValue && !string.IsNullOrWhiteSpace(value))
+                {
+                    System.Diagnostics.Debug.WriteLine($"[ProjectDatabase] UpdateProjectField rejected max_helpers value: {value}");
+                    return false;
+                }
                 paramValue = maxHelpers.HasValue ? maxHelpers.Value : DBNull.Value;
             }
             else
