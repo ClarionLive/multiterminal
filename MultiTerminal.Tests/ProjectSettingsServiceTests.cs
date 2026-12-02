@@ -651,34 +651,59 @@ namespace MultiTerminal.Tests
         }
 
         /// <summary>
-        /// Ticket 6294c8d9: PATCH /api/projects/{id} (what update_project calls) writes through
-        /// UpdateProjectField. A value that is not a whole number 1..32 is refused there and in the
-        /// controller's reason check, the stored value is kept, and blank still clears it.
+        /// Ticket 6294c8d9: Max helpers at once limits the agents that call PATCH /api/projects/{id}
+        /// (update_project), so every value is refused there, valid or blank, and the stored value is kept.
+        /// UpdateProjectField itself, which the settings form's save uses, still refuses a bad value.
         /// </summary>
         [Theory]
-        [InlineData("0")]
-        [InlineData("33")]
-        [InlineData("abc")]
-        [InlineData("2.5")]
-        public void Patch_path_refuses_max_helpers_outside_1_to_32_and_keeps_the_stored_value(string value)
+        [InlineData("maxHelpers", "32")]
+        [InlineData("maxHelpers", "1")]
+        [InlineData("max_helpers", "8")]
+        [InlineData("MaxHelpers", "")]
+        [InlineData("maxHelpers", "0")]
+        [InlineData("maxHelpers", "abc")]
+        public void Patch_path_refuses_every_max_helpers_value_and_keeps_the_stored_value(string field, string value)
         {
             var p = Seed();
             Assert.True(_db.UpdateProjectField(p.Id, "maxHelpers", "5"));
 
-            Assert.False(_db.UpdateProjectField(p.Id, "maxHelpers", value));
-            Assert.False(_db.UpdateProjectField(p.Id, "max_helpers", value));
-            Assert.Equal(5, _db.GetRichProject(p.Id).MaxHelpers);
-            Assert.NotNull(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("maxHelpers", value));
-            Assert.NotNull(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("max_helpers", value));
+            var controller = new MultiTerminal.API.Controllers.ProjectContextController(null, _db, null);
+            var request = new MultiTerminal.API.Controllers.ProjectContextController.UpdateProjectRequest
+            {
+                Fields = new Dictionary<string, string> { [field] = value, ["buildCommand"] = "dotnet build" },
+            };
+
+            controller.UpdateProject(p.Id, request);
+
+            var row = _db.GetRichProject(p.Id);
+            Assert.Equal(5, row.MaxHelpers);
+            Assert.Equal("dotnet build", row.BuildCommand); // the other field in the same request still saves
         }
 
         [Fact]
-        public void Patch_path_clears_max_helpers_with_blank_and_accepts_1_to_32()
+        public void Patch_path_names_where_max_helpers_is_set_when_it_refuses_it()
         {
             var p = Seed();
-            Assert.Null(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("maxHelpers", "32"));
-            Assert.Null(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("maxHelpers", ""));
-            Assert.Null(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("name", "abc"));
+            var controller = new MultiTerminal.API.Controllers.ProjectContextController(null, _db, null);
+            var request = new MultiTerminal.API.Controllers.ProjectContextController.UpdateProjectRequest
+            {
+                Fields = new Dictionary<string, string> { ["maxHelpers"] = "12" },
+            };
+
+            var ok = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(controller.UpdateProject(p.Id, request));
+            var rejected = (System.Collections.Generic.IEnumerable<string>)ok.Value!.GetType().GetProperty("rejected")!.GetValue(ok.Value)!;
+            string reason = Assert.Single(rejected);
+            Assert.StartsWith("maxHelpers (", reason, StringComparison.Ordinal);
+            Assert.Contains("project's settings", reason, StringComparison.Ordinal);
+            Assert.Contains("New Project window", reason, StringComparison.Ordinal);
+            Assert.Null(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("name"));
+        }
+
+        [Fact]
+        public void The_settings_save_path_still_clears_max_helpers_with_blank_and_accepts_1_to_32()
+        {
+            var p = Seed();
+            Assert.False(_db.UpdateProjectField(p.Id, "maxHelpers", "33"));
 
             Assert.True(_db.UpdateProjectField(p.Id, "maxHelpers", "32"));
             Assert.Equal(32, _db.GetRichProject(p.Id).MaxHelpers);

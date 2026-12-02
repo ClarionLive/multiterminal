@@ -134,11 +134,14 @@ namespace MultiTerminal.API.Controllers
                     continue;
                 }
 
-                // Icon and Icon colour get the settings form's check (GitHub #77), with the reason.
-                string iconError = IconFieldError(kvp.Key, kvp.Value) ?? MaxHelpersFieldError(kvp.Key, kvp.Value);
-                if (iconError != null)
+                // Max helpers at once (ticket 6294c8d9) is the limit on the agents that call this endpoint,
+                // so an agent must not raise its own: Owner-only, like the extra flags above.
+                string fieldError = MaxHelpersFieldError(kvp.Key)
+                    // Icon and Icon colour get the settings form's check (GitHub #77), with the reason.
+                    ?? IconFieldError(kvp.Key, kvp.Value);
+                if (fieldError != null)
                 {
-                    rejected.Add($"{kvp.Key} ({iconError})");
+                    rejected.Add($"{kvp.Key} ({fieldError})");
                     continue;
                 }
 
@@ -172,14 +175,17 @@ namespace MultiTerminal.API.Controllers
             return null;
         }
 
-        // Max helpers at once (ticket 6294c8d9): refused with the settings form's reason unless blank (clears
-        // to "use global") or a whole number 1..32. UpdateProjectField refuses the same values as a backstop.
-        internal static string MaxHelpersFieldError(string field, string value)
+        /// <summary>
+        /// The refusal for Max helpers at once on this endpoint (ticket 6294c8d9), or null for any other
+        /// field. Every value is refused: the Owner sets it in the project's settings (saved through
+        /// ProjectSettingsService, not this endpoint) or the New Project window.
+        /// </summary>
+        internal static string MaxHelpersFieldError(string field)
         {
             if (!string.Equals(field, "maxHelpers", System.StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(field, "max_helpers", System.StringComparison.OrdinalIgnoreCase))
                 return null;
-            return MultiTerminal.Services.MaxHelpersSetting.ValidateProjectValue(value);
+            return "Max helpers at once is set by the Owner in the project's settings or the New Project window, not here.";
         }
 
         private static bool IsClaudeProfileField(string field) =>
