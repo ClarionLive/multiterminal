@@ -99,12 +99,13 @@ namespace MultiTerminal.Services
             string requestedModel,
             string projectModel,
             string projectHelperModel,
-            ClaudeModelSettingsValues settings)
+            ClaudeModelSettingsValues settings,
+            string projectSubagentModel = null)
         {
             var result = new ClaudeModelDecision();
             bool helper = role == ClaudeModelRole.Helper;
 
-            result.SubagentModel = ResolveSubagent(settings, result);
+            result.SubagentModel = ResolveSubagent(projectSubagentModel, settings, result);
 
             string requested = Normalize(requestedModel);
             if (requested != null && helper)
@@ -141,8 +142,18 @@ namespace MultiTerminal.Services
             return result;
         }
 
-        private static string ResolveSubagent(ClaudeModelSettingsValues settings, ClaudeModelDecision result)
+        // Project's Subagent model first (a valid name, or the default token = none), then the global one,
+        // then the built-in. A stored invalid project name is skipped with a warning like the other levels.
+        private static string ResolveSubagent(string projectSubagentModel, ClaudeModelSettingsValues settings, ClaudeModelDecision result)
         {
+            string project = Normalize(projectSubagentModel);
+            if (project != null)
+            {
+                if (IsDefaultToken(project)) return null;
+                if (IsValidModelName(project)) return project;
+                AddProblem(result, $"Stored model '{project}' in the project's Subagent model is not a valid model name; skipped.");
+            }
+
             string stored = Normalize(settings?.GlobalSubagentModel);
             if (stored == null) return BuiltInSubagentModel;
             if (IsDefaultToken(stored)) return null;

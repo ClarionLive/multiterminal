@@ -154,6 +154,27 @@ namespace MultiTerminal.Tests
             Assert.Contains("Subagent", d.Problem);
         }
 
+        [Theory]
+        [InlineData(ClaudeModelRole.ProjectPane)]
+        [InlineData(ClaudeModelRole.Helper)]
+        public void Subagent_model_order_is_project_then_global_then_built_in(ClaudeModelRole role)
+        {
+            var s = Settings(sub: "haiku");
+            Assert.Equal("fable", ClaudeModelLaunchPolicy.Decide(role, null, null, null, s, "fable").SubagentModel);
+            Assert.Equal("haiku", ClaudeModelLaunchPolicy.Decide(role, null, null, null, s, null).SubagentModel);
+            Assert.Equal("haiku", ClaudeModelLaunchPolicy.Decide(role, null, null, null, s, "  ").SubagentModel);
+            Assert.Equal("sonnet", ClaudeModelLaunchPolicy.Decide(role, null, null, null, null, null).SubagentModel);
+            Assert.Null(ClaudeModelLaunchPolicy.Decide(role, null, null, null, s, "default").SubagentModel);
+        }
+
+        [Fact]
+        public void An_invalid_project_subagent_name_is_skipped_for_the_global_one_with_a_warning()
+        {
+            var d = ClaudeModelLaunchPolicy.Decide(ClaudeModelRole.ProjectPane, null, null, null, Settings(sub: "haiku"), "a b");
+            Assert.Equal("haiku", d.SubagentModel);
+            Assert.Contains("a b", d.Problem);
+        }
+
         [Fact]
         public void A_resume_with_an_invalid_stored_project_row_or_setting_still_passes_a_model_flag()
         {
