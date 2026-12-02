@@ -93,14 +93,15 @@ namespace MultiTerminal.Services
         /// <param name="requestedModel">The spawn_helper call's model; null for every other launch.</param>
         /// <param name="projectModel">The launching project's own model (a project pane); null when none.</param>
         /// <param name="projectHelperModel">The launching project's helper model; null when none.</param>
+        /// <param name="projectSubagentModel">The launching project's subagent model; null when none.</param>
         /// <param name="settings">The global settings; null is treated as all built-in defaults.</param>
         public static ClaudeModelDecision Decide(
             ClaudeModelRole role,
             string requestedModel,
             string projectModel,
             string projectHelperModel,
-            ClaudeModelSettingsValues settings,
-            string projectSubagentModel = null)
+            string projectSubagentModel,
+            ClaudeModelSettingsValues settings)
         {
             var result = new ClaudeModelDecision();
             bool helper = role == ClaudeModelRole.Helper;
