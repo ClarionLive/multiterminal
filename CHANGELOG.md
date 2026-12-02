@@ -38,6 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as the agent works, and sends the details again when MT has none. MT also logs
   when it receives them, and a message that falls back to the inbox file says
   why.
+- **A busy MultiTerminal no longer costs a pane its live messaging at start-up.**
+  The plugin's start-up step wrote to MT's database before sending the pane's
+  messaging details, and when the database was busy it ran out of time first
+  (one pane lost them for a whole day this way). It now sends them first. The
+  MCP server also sends them when its own start-up registration times out, and
+  details MT holds for a different session are now replaced instead of trusted.
+  (Partly a plugin change.)
 
 ## [3.0.1] — 2026-11-27
 

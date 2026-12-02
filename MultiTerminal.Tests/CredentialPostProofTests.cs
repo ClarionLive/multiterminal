@@ -626,9 +626,9 @@ namespace MultiTerminal.Tests
 
         // ─── Ticket 587152ca: channel-identity says whether MT holds the name's native route ────
 
-        private static System.Text.Json.JsonElement IdentityBody(MessagingController controller, int ppid)
+        private static System.Text.Json.JsonElement IdentityBody(MessagingController controller, int ppid, string socketHash = null)
         {
-            var ok = Assert.IsType<OkObjectResult>(controller.GetChannelIdentity(ppid));
+            var ok = Assert.IsType<OkObjectResult>(controller.GetChannelIdentity(ppid, socketHash));
             string json = System.Text.Json.JsonSerializer.Serialize(ok.Value);
             return System.Text.Json.JsonDocument.Parse(json).RootElement.Clone();
         }
@@ -656,6 +656,33 @@ namespace MultiTerminal.Tests
             string raw = after.GetRawText();
             Assert.DoesNotContain(Token, raw, StringComparison.Ordinal);
             Assert.DoesNotContain("cc-msg-", raw, StringComparison.Ordinal);
+        }
+
+        private static string Sha256Hex(string s)
+            => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(s))).ToLowerInvariant();
+
+        /// <summary>
+        /// Ticket 6f0eb09f: a stored credential for a DIFFERENT socket than the asker's is reported as no route,
+        /// so the asker's MCP server re-posts its own and replaces the stale one. Same socket (any hex case) is
+        /// a route; no hash (an older MCP server) keeps the old answer. Falsified: with the hash comparison
+        /// replaced by `return true`, the SocketB assertion went red; with `return false`, the SocketA ones did.
+        /// </summary>
+        [Fact]
+        public void Channel_identity_reports_a_credential_for_another_socket_as_no_route()
+        {
+            using var broker = new MessageBroker();
+            var controller = new MessagingController(broker, broker.MessagingCredentials);
+            RegisterPidHeld(broker, "Vela");
+            Assert.Equal(200, StatusOf(Post(controller, "Vela", socket: SocketA, ownerPid: OwnPid)));
+
+            Assert.True(IdentityBody(controller, OwnPid, Sha256Hex(SocketA)).GetProperty("nativeRoute").GetBoolean());
+            Assert.True(IdentityBody(controller, OwnPid, Sha256Hex(SocketA).ToUpperInvariant()).GetProperty("nativeRoute").GetBoolean());
+            Assert.False(IdentityBody(controller, OwnPid, Sha256Hex(SocketB)).GetProperty("nativeRoute").GetBoolean());
+            Assert.True(IdentityBody(controller, OwnPid).GetProperty("nativeRoute").GetBoolean());
+
+            // The asker re-posts its own socket, which replaces the stale entry: now it matches.
+            Assert.Equal(200, StatusOf(Post(controller, "Vela", socket: SocketB, ownerPid: OwnPid)));
+            Assert.True(IdentityBody(controller, OwnPid, Sha256Hex(SocketB)).GetProperty("nativeRoute").GetBoolean());
         }
     }
 }

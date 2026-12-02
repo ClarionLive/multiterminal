@@ -8,6 +8,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { readFileSync } from "fs";
 import { execFile } from "child_process";
+import { createHash } from "crypto";
 import { fileURLToPath } from "url";
 import path from "path";
 import { formatTasks } from "./lib/task-formatters.mjs";
@@ -6521,6 +6522,17 @@ async function selfRegisterTerminal(env, ppid, post, deps = {}) {
     result = await post("/api/messaging/register", buildRegisterPayload(name, undefined, env, ppid));
   } catch (e) {
     console.error(`[self-register] Startup registration of '${name}' failed; register_terminal still works: ${e?.message ?? e}`);
+    // Ticket 6f0eb09f: a timeout here usually means a slow MT, not a refusal. MT registered this pane
+    // (with its launch nonce) before the session started, so the row exists and the broker's owner
+    // proof still decides; post the credentials anyway. Observed after the 2026-11-30 relaunch: this
+    // post was lost on every pane, under SQLite contention. Not after a refusal (400): the name is
+    // held by someone else, and the credentials must not follow it.
+    if (!(e && e.status === 400)) {
+      const credStatus = await withDeadline(
+        () => postClaimedCredentials(name, env, env.CLAUDE_CODE_SESSION_ID, deps.fetchImpl || fetch, ppid),
+        deps.stepTimeoutMs ?? CLAIM_POST_TIMEOUT_MS + 500, "credentials post").catch(() => "failed");
+      console.error(`[self-register] '${name}': native credentials posted after the failed registration: ${credStatus}.`);
+    }
     return "failed";
   }
   // Accepted: the row is connected now, so the credentials post cannot 409 for want of one. Never throws.
@@ -6635,13 +6647,18 @@ async function ensureNativeRoute(deps = {}) {
   if (state.inFlight) return "in-flight";
   if (state.lastCheckMs && nowMs - state.lastCheckMs < NATIVE_ROUTE_CHECK_INTERVAL_MS) return "not-due";
   state.lastCheckMs = nowMs;
-  if (!messagingCredentialsFromEnv(env)) return "no-credentials";
+  const creds = messagingCredentialsFromEnv(env);
+  if (!creds) return "no-credentials";
   if (!Number.isInteger(ppid) || ppid <= 0) return "no-row";
+  // Ticket 6f0eb09f: a hash of this session's own socket path, so MT can say "the credential you hold
+  // for this name is not mine" (stale, or another session's) and the re-post below replaces it. The
+  // socket path only, hashed; never the token. /clear keeps the socket, so a cleared session matches.
+  const socketHash = createHash("sha256").update(creds.socket, "utf8").digest("hex");
   state.inFlight = true;
   try {
     let live;
     try {
-      live = await withDeadline(() => deps.get(`/api/messaging/channel-identity?ppid=${encodeURIComponent(ppid)}`),
+      live = await withDeadline(() => deps.get(`/api/messaging/channel-identity?ppid=${encodeURIComponent(ppid)}&socketHash=${encodeURIComponent(socketHash)}`),
         deps.stepTimeoutMs ?? CLAIM_POST_TIMEOUT_MS, "native route check");
     } catch {
       return "no-row"; // 404 (nothing bound to this process yet), MT down, or a timeout: try again later
@@ -6652,7 +6669,7 @@ async function ensureNativeRoute(deps = {}) {
       () => postClaimedCredentials(live.name, env, env.CLAUDE_CODE_SESSION_ID, deps.fetchImpl || fetch, ppid),
       deps.stepTimeoutMs ?? CLAIM_POST_TIMEOUT_MS + 500, "credentials re-post").catch(() => "failed");
     const shownName = live.name.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 64);
-    console.error(`[native-route] MultiTerminal held no native credentials for '${shownName}'; re-posted them: ${status}.`);
+    console.error(`[native-route] MultiTerminal held no native credentials for this session under '${shownName}'; re-posted them: ${status}.`);
     return `reposted:${status}`;
   } finally {
     state.inFlight = false;

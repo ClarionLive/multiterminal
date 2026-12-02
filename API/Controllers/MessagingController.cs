@@ -47,7 +47,7 @@ namespace MultiTerminal.API.Controllers
         /// bearer token — the exact collapse TerminalInfo.LaunchNonce is JsonIgnore'd to prevent.
         /// </remarks>
         [HttpGet("channel-identity")]
-        public IActionResult GetChannelIdentity([FromQuery] int ppid)
+        public IActionResult GetChannelIdentity([FromQuery] int ppid, [FromQuery] string socketHash = null)
         {
             if (ppid <= 0)
                 return BadRequest(new { error = "ppid must be a positive process id." });
@@ -60,7 +60,23 @@ namespace MultiTerminal.API.Controllers
             // never the socket or token. The session's MCP server re-posts its credentials when it reads false,
             // so a pane whose startup post never landed (Vela-2, 2026-11-30) heals instead of being reached
             // only through the inbox file all day.
-            return Ok(new { name, nativeRoute = _credentials.Has(name) });
+            return Ok(new { name, nativeRoute = HoldsRouteFor(name, socketHash) });
+        }
+
+        /// <summary>
+        /// Whether MT holds a native route for <paramref name="name"/> that belongs to the asking session (ticket
+        /// 6f0eb09f). With a <paramref name="socketHash"/> (lower-case hex SHA-256 of the asker's own socket path),
+        /// a stored credential for a DIFFERENT socket counts as none: it is stale or another session's, and the
+        /// asker's MCP server then re-posts its own, replacing it. Without one (an older MCP server) any stored
+        /// credential counts, as before. Compares hashes only; the stored socket and token never leave.
+        /// </summary>
+        private bool HoldsRouteFor(string name, string socketHash)
+        {
+            if (!_credentials.TryGet(name, out MessagingCredential stored) || stored == null) return false;
+            if (string.IsNullOrEmpty(socketHash)) return true;
+            string storedHash = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(stored.Socket ?? string.Empty)));
+            return string.Equals(storedHash, socketHash.Trim(), StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
