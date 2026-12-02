@@ -7342,7 +7342,7 @@ namespace MultiTerminal
         /// <param name="requestedModel">spawn_helper's model, or null.</param>
         private ClaudeModelDecision DecideLaunchClaudeModel(ClaudeModelRole role, string projectId, string folder, string requestedModel, string launchLabel)
         {
-            string projectModel = null, projectHelperModel = null;
+            string projectModel = null, projectHelperModel = null, projectSubagentModel = null;
             try
             {
                 if (string.IsNullOrWhiteSpace(projectId) && !string.IsNullOrWhiteSpace(folder))
@@ -7351,13 +7351,14 @@ namespace MultiTerminal
                 var row = string.IsNullOrWhiteSpace(projectId) ? null : _sharedProjectDatabase?.GetRichProject(projectId);
                 projectModel = row?.ClaudeModel;
                 projectHelperModel = row?.ClaudeHelperModel;
+                projectSubagentModel = row?.ClaudeSubagentModel;
             }
             catch (Exception ex)
             {
                 _debugLogService?.Warning("ClaudeModel", $"{launchLabel}: project model lookup failed, using the global settings: {ex.Message}");
             }
 
-            var decision = ClaudeModelLaunchPolicy.Decide(role, requestedModel, projectModel, projectHelperModel, _settings?.GetClaudeModelSettings());
+            var decision = ClaudeModelLaunchPolicy.Decide(role, requestedModel, projectModel, projectHelperModel, projectSubagentModel, _settings?.GetClaudeModelSettings());
             if (decision.Problem != null)
                 _debugLogService?.Warning("ClaudeModel", $"{launchLabel}: {decision.Problem}");
             _debugLogService?.Info("ClaudeModel", $"{launchLabel}: {role} model '{decision.Model ?? "(Claude Code default)"}' (from {decision.Source}), subagent model '{decision.SubagentModel ?? "(none)"}'.");
