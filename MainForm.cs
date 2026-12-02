@@ -2642,12 +2642,23 @@ namespace MultiTerminal
         /// The "Max helpers at once" limit for a spawn into <paramref name="projectId"/> (null: no project).
         /// The one place the limit is read (ticket 6294c8d9).
         /// </summary>
-        private static int ResolveHelperLimit(string projectId)
+        private int ResolveHelperLimit(string projectId)
         {
-            _ = projectId;
+            // Read from the project row, not the Project passed in: OnSpawnRequested's project comes from
+            // DiscoverProject (the folder's project.json), which does not carry this setting.
+            int? projectValue = null;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(projectId))
+                    projectValue = _sharedProjectDatabase?.GetRichProject(projectId)?.MaxHelpers;
+            }
+            catch (Exception ex)
+            {
+                _debugLogService?.Warning("HelperLimit", $"Project '{projectId}': reading Max helpers at once failed, using the global setting: {ex.Message}");
+            }
 
-            // Wired to the project and global settings when feature/max-helpers merges (Ivy).
-            return HelperLimitPolicy.Resolve(null, null);
+            int global = _settings?.GetMaxHelpersAtOnce() ?? MaxHelpersSetting.Default;
+            return MaxHelpersSetting.Effective(projectValue, global);
         }
 
         /// <summary>

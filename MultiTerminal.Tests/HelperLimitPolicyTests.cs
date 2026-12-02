@@ -15,30 +15,8 @@ namespace MultiTerminal.Tests
     /// </summary>
     public sealed class HelperLimitPolicyTests
     {
-        // ---- Resolve: project, then global, then the default; out-of-range values fall through ----
-
-        [Theory]
-        [InlineData(3, 10, 3)]      // the project wins
-        [InlineData(null, 10, 10)]  // no project value: global
-        [InlineData(null, null, HelperLimitPolicy.DefaultLimit)]
-        [InlineData(1, null, 1)]    // lower bound kept
-        [InlineData(32, null, 32)]  // upper bound kept
-        [InlineData(0, 7, 7)]       // project below range: global
-        [InlineData(33, 7, 7)]      // project above range: global
-        [InlineData(-1, null, HelperLimitPolicy.DefaultLimit)]
-        [InlineData(null, 0, HelperLimitPolicy.DefaultLimit)]
-        [InlineData(null, 33, HelperLimitPolicy.DefaultLimit)]
-        [InlineData(0, 0, HelperLimitPolicy.DefaultLimit)]
-        public void Resolve_takes_the_first_in_range_value(int? project, int? global, int expected)
-        {
-            Assert.Equal(expected, HelperLimitPolicy.Resolve(project, global));
-        }
-
-        [Fact]
-        public void Default_limit_is_four()
-        {
-            Assert.Equal(4, HelperLimitPolicy.DefaultLimit);
-        }
+        // Which limit applies (project, then global, then 4) is MaxHelpersSetting.Effective,
+        // tested in MaxHelpersSettingTests.
 
         // ---- RefusalOrNull ----
 
