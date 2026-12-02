@@ -1,0 +1,200 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
+using MultiTerminal.Services;
+using Xunit;
+using Pane = MultiTerminal.Services.HelperLimitPolicy.OpenPane;
+
+namespace MultiTerminal.Tests
+{
+    /// <summary>
+    /// "Max helpers at once" (ticket 6294c8d9): which limit applies, what counts against it, the refusal
+    /// text, and that MainForm's spawn path checks the limit before it creates a pane.
+    /// </summary>
+    public sealed class HelperLimitPolicyTests
+    {
+        // ---- Resolve: project, then global, then the default; out-of-range values fall through ----
+
+        [Theory]
+        [InlineData(3, 10, 3)]      // the project wins
+        [InlineData(null, 10, 10)]  // no project value: global
+        [InlineData(null, null, HelperLimitPolicy.DefaultLimit)]
+        [InlineData(1, null, 1)]    // lower bound kept
+        [InlineData(32, null, 32)]  // upper bound kept
+        [InlineData(0, 7, 7)]       // project below range: global
+        [InlineData(33, 7, 7)]      // project above range: global
+        [InlineData(-1, null, HelperLimitPolicy.DefaultLimit)]
+        [InlineData(null, 0, HelperLimitPolicy.DefaultLimit)]
+        [InlineData(null, 33, HelperLimitPolicy.DefaultLimit)]
+        [InlineData(0, 0, HelperLimitPolicy.DefaultLimit)]
+        public void Resolve_takes_the_first_in_range_value(int? project, int? global, int expected)
+        {
+            Assert.Equal(expected, HelperLimitPolicy.Resolve(project, global));
+        }
+
+        [Fact]
+        public void Default_limit_is_four()
+        {
+            Assert.Equal(4, HelperLimitPolicy.DefaultLimit);
+        }
+
+        // ---- RefusalOrNull ----
+
+        [Theory]
+        [InlineData(0, 1)]
+        [InlineData(2, 3)]
+        [InlineData(3, 4)]
+        public void Below_the_limit_there_is_no_refusal(int open, int limit)
+        {
+            Assert.Null(HelperLimitPolicy.RefusalOrNull(open, limit, "Alpha"));
+        }
+
+        [Fact]
+        public void At_the_limit_the_refusal_names_count_project_limit_and_the_way_out()
+        {
+            string text = HelperLimitPolicy.RefusalOrNull(3, 3, "Alpha");
+
+            Assert.NotNull(text);
+            Assert.StartsWith("3 helpers are already running for project 'Alpha' (the limit is 3).", text, StringComparison.Ordinal);
+            Assert.Contains("close_helper", text, StringComparison.Ordinal);
+            Assert.Contains("'Max helpers at once'", text, StringComparison.Ordinal);
+            Assert.Contains("No pane was created.", text, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void Above_the_limit_still_refuses_with_the_real_count()
+        {
+            // The Owner lowered the limit while helpers were running.
+            string text = HelperLimitPolicy.RefusalOrNull(5, 2, "Alpha");
+            Assert.StartsWith("5 helpers are already running for project 'Alpha' (the limit is 2).", text, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void One_helper_is_singular_and_no_project_is_said_so()
+        {
+            string text = HelperLimitPolicy.RefusalOrNull(1, 1, null);
+            Assert.StartsWith("1 helper is already running with no project (the limit is 1).", text, StringComparison.Ordinal);
+        }
+
+        // ---- CountOpenHelpers ----
+
+        [Fact]
+        public void With_a_project_every_running_helper_of_that_project_counts_whoever_spawned_it()
+        {
+            var panes = new[]
+            {
+                new Pane(true, true, "p1", "Bob"),
+                new Pane(true, true, "P1", "Alice"),     // project id match ignores case
+                new Pane(true, true, "p2", "Bob"),       // other project
+                new Pane(true, true, null, "Bob"),       // no project
+            };
+
+            Assert.Equal(2, HelperLimitPolicy.CountOpenHelpers(panes, "p1", "Bob"));
+        }
+
+        [Fact]
+        public void Non_helpers_and_ended_helpers_do_not_count()
+        {
+            var panes = new[]
+            {
+                new Pane(false, true, "p1", null),       // the PM pane
+                new Pane(false, true, "p1", null),       // another project pane
+                new Pane(true, false, "p1", "Bob"),      // helper whose process ended (back on Home)
+                new Pane(true, true, "p1", "Bob"),       // the one running helper
+                null,
+            };
+
+            Assert.Equal(1, HelperLimitPolicy.CountOpenHelpers(panes, "p1", "Bob"));
+        }
+
+        [Fact]
+        public void With_no_project_only_this_spawners_projectless_helpers_count()
+        {
+            var panes = new[]
+            {
+                new Pane(true, true, null, "Bob"),
+                new Pane(true, true, "", " bob "),       // blank project; spawner match trims and ignores case
+                new Pane(true, true, null, "Alice"),     // another spawner
+                new Pane(true, true, "p1", "Bob"),       // Bob's helper in a project
+                new Pane(true, false, null, "Bob"),      // ended
+                new Pane(false, true, null, null),       // not a helper
+            };
+
+            Assert.Equal(2, HelperLimitPolicy.CountOpenHelpers(panes, null, "Bob"));
+            Assert.Equal(1, HelperLimitPolicy.CountOpenHelpers(panes, "  ", "Alice"));
+        }
+
+        [Fact]
+        public void With_no_project_and_no_spawner_nothing_counts()
+        {
+            var panes = new[] { new Pane(true, true, null, "Bob") };
+            Assert.Equal(0, HelperLimitPolicy.CountOpenHelpers(panes, null, null));
+        }
+
+        // ---- The spawn path: the check runs before the pane is created, in the same UI-thread call ----
+
+        [Fact]
+        public void OnSpawnRequested_checks_the_limit_inside_the_ui_call_before_AddNewTerminal_and_returns_the_refusal()
+        {
+            string body = MethodBody("private async Task<(bool success, string docId, string error, string terminalName)> OnSpawnRequested(");
+            Assert.True(body.Length > 2000, "OnSpawnRequested body was not extracted.");
+
+            int invoke = body.IndexOf("Invoke(new Action(", StringComparison.Ordinal);
+            int check = body.IndexOf("limitRefusal = CheckHelperLimit(project, spawnerName);", StringComparison.Ordinal);
+            int add = body.IndexOf("AddNewTerminal(", StringComparison.Ordinal);
+            int mcpSync = body.IndexOf("EnsureMcpConfigsForProjectWithGateway(", StringComparison.Ordinal);
+            int returned = body.IndexOf("return (false, null, limitRefusal, null);", StringComparison.Ordinal);
+
+            Assert.True(invoke >= 0, "The UI-thread Invoke was not found.");
+            Assert.True(check > invoke, "The limit must be checked inside the UI-thread call that creates the pane.");
+            Assert.True(add > check, "The limit must be checked before AddNewTerminal creates the pane.");
+            Assert.True(mcpSync > check, "The limit must be checked before anything is written for the spawn.");
+            Assert.True(returned > add, "The refusal must be returned to the caller after the UI call.");
+
+            // Exactly one check: a second site could disagree with the first.
+            int checks = Regex.Count(body, @"CheckHelperLimit\(");
+            Assert.True(checks == 1, $"Expected one CheckHelperLimit call in OnSpawnRequested, found {checks}.");
+        }
+
+        [Fact]
+        public void The_limit_is_read_through_ResolveHelperLimit_only()
+        {
+            string body = MethodBody("private string CheckHelperLimit(");
+            Assert.Contains("ResolveHelperLimit(projectId)", body, StringComparison.Ordinal);
+            Assert.Contains("_gridManager.GetTerminalDocuments()", body, StringComparison.Ordinal);
+        }
+
+        private static string MethodBody(string signature)
+        {
+            string src = ReadMainFormStripped();
+            int start = src.IndexOf(signature, StringComparison.Ordinal);
+            Assert.True(start >= 0, $"'{signature}' not found in MainForm.cs.");
+
+            int open = src.IndexOf('{', start);
+            int depth = 0;
+            for (int i = open; i < src.Length; i++)
+            {
+                if (src[i] == '{') depth++;
+                else if (src[i] == '}' && --depth == 0) return src[open..(i + 1)];
+            }
+
+            Assert.Fail($"Braces never balanced after '{signature}'.");
+            return string.Empty;
+        }
+
+        /// <summary>MainForm.cs without block comments and whole-line comments, so prose cannot satisfy a check.</summary>
+        private static string ReadMainFormStripped()
+        {
+            string here = Path.GetDirectoryName(ThisFile()) ?? ".";
+            string path = Path.GetFullPath(Path.Combine(here, "..", "MainForm.cs"));
+            Assert.True(File.Exists(path), $"Could not locate MainForm.cs at '{path}'.");
+
+            string noBlocks = Regex.Replace(File.ReadAllText(path), @"/\*.*?\*/", " ", RegexOptions.Singleline);
+            return string.Join("\n", noBlocks.Split('\n').Where(l => !l.TrimStart().StartsWith("//", StringComparison.Ordinal)));
+        }
+
+        private static string ThisFile([CallerFilePath] string p = "") => p;
+    }
+}
