@@ -1608,6 +1608,7 @@ namespace MultiTerminal.Docking
             _terminalRole = MultiTerminal.Terminal.TerminalRoles.Resolve(projectId, spawnerName);
             _launchProjectId = projectId;
             _launchSpawnerName = string.IsNullOrWhiteSpace(spawnerName) ? null : spawnerName;
+            HelperLimitProjectId = null;   // per launch: the spawn path sets it right after AddNewTerminal
             _currentProjectId = projectId;
             _currentProjectKnown = true;   // the launch id IS the authoritative answer for where we start
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"terminalRole: '{_terminalRole}' launchProjectId: '{projectId}'");
@@ -3502,6 +3503,17 @@ namespace MultiTerminal.Docking
         /// to count a spawner's helpers that have no project.
         /// </summary>
         internal string LaunchSpawnerName => _launchSpawnerName;
+
+        /// <summary>
+        /// The project this pane's CURRENT helper launch counts against for "Max helpers at once" (ticket
+        /// 6294c8d9), when that differs from <see cref="LaunchProjectId"/>: a helper spawned into a project
+        /// subfolder or task worktree is launched with no project (no project.json there) but still counts
+        /// against the registered project that contains its folder. Null otherwise. Reset by
+        /// <c>StartTerminal</c>, so a reused pane does not keep it; set by MainForm.OnSpawnRequested in the
+        /// same UI-thread call that created the pane.
+        /// </summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        internal string HelperLimitProjectId { get; set; }
 
         /// <summary>
         /// The role this pane's tab shows right now, so the Attention rail's PM tag and the tab's

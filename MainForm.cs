@@ -2666,15 +2666,44 @@ namespace MultiTerminal
         /// limit of helpers open, or null. UI thread only: it must run in the same UI-thread call that
         /// creates the pane, so no other spawn can create one between the count and the creation.
         /// </summary>
-        private string CheckHelperLimit(Models.Project project, string spawnerName)
+        private string CheckHelperLimit(string limitProjectId, string limitProjectName, string spawnerName)
         {
-            string projectId = project?.Id;
+            // A pane counts against the project it was LIMITED under (a helper in a subfolder or task
+            // worktree has no launch project but a limit project), else its launch project.
             var panes = _gridManager.GetTerminalDocuments()
                 .Where(d => !d.IsDisposed)
-                .Select(d => new HelperLimitPolicy.OpenPane(d.LaunchedAsHelper, d.IsTerminalStarted, d.LaunchProjectId, d.LaunchSpawnerName));
-            int open = HelperLimitPolicy.CountOpenHelpers(panes, projectId, spawnerName);
-            int limit = ResolveHelperLimit(projectId);
-            return HelperLimitPolicy.RefusalOrNull(open, limit, project?.Name ?? projectId);
+                .Select(d => new HelperLimitPolicy.OpenPane(d.LaunchedAsHelper, d.IsTerminalStarted, d.HelperLimitProjectId ?? d.LaunchProjectId, d.LaunchSpawnerName));
+            int open = HelperLimitPolicy.CountOpenHelpers(panes, limitProjectId, spawnerName);
+            int limit = ResolveHelperLimit(limitProjectId);
+            return HelperLimitPolicy.RefusalOrNull(open, limit, limitProjectName ?? limitProjectId);
+        }
+
+        /// <summary>
+        /// The registered projects' folders (path and source path) for <see cref="HelperLimitPolicy.FindLimitProject"/>.
+        /// A database read, so called off the UI thread before the spawn's Invoke. Never throws: a failed read
+        /// gives no folders, and a spawn outside a project.json folder then counts as no project.
+        /// </summary>
+        private List<HelperLimitPolicy.RegisteredProject> ReadHelperLimitProjects()
+        {
+            var result = new List<HelperLimitPolicy.RegisteredProject>();
+            try
+            {
+                foreach (var p in _sharedProjectDatabase?.GetAllRichProjects() ?? new List<Models.Project>())
+                {
+                    if (p == null || string.IsNullOrWhiteSpace(p.Id))
+                        continue;
+                    if (!string.IsNullOrWhiteSpace(p.Path))
+                        result.Add(new HelperLimitPolicy.RegisteredProject(p.Id, p.Name, p.Path));
+                    if (!string.IsNullOrWhiteSpace(p.SourcePath))
+                        result.Add(new HelperLimitPolicy.RegisteredProject(p.Id, p.Name, p.SourcePath));
+                }
+            }
+            catch (Exception ex)
+            {
+                _debugLogService?.Warning("HelperLimit", $"Reading the registered projects failed; a spawn outside a project folder counts as no project: {ex.Message}");
+            }
+
+            return result;
         }
 
         /// <summary>
@@ -2761,6 +2790,9 @@ namespace MultiTerminal
                 string limitRefusal = null;
                 await Task.Run(() =>
                 {
+                    // Read off the UI thread: the limit project for a folder with no project.json.
+                    var limitProjects = ReadHelperLimitProjects();
+
                     Invoke(new Action(() =>
                     {
                         // Route through LaunchCommandBuilder like every other launch path (task
@@ -2787,7 +2819,19 @@ namespace MultiTerminal
                         // The count and AddNewTerminal below run in this ONE UI-thread call, and every pane is
                         // created on the UI thread, so two spawns arriving together are serialised here: the
                         // second one counts the first one's pane (already started, so IsTerminalStarted).
-                        limitRefusal = CheckHelperLimit(project, spawnerName);
+                        // The LIMIT project is decided apart from the launch project: DiscoverProject reads only
+                        // this folder's project.json, so a helper sent into a project subfolder or a task
+                        // worktree would otherwise count as "no project" and escape the project's limit. The
+                        // pane is still launched with `project` (model, worktree and role follow it).
+                        string limitProjectId = project?.Id, limitProjectName = project?.Name;
+                        if (string.IsNullOrWhiteSpace(limitProjectId))
+                        {
+                            var owner = HelperLimitPolicy.FindLimitProject(workingDir, limitProjects);
+                            limitProjectId = owner?.Id;
+                            limitProjectName = owner?.Name;
+                        }
+
+                        limitRefusal = CheckHelperLimit(limitProjectId, limitProjectName, spawnerName);
                         if (limitRefusal != null)
                             return;
 
@@ -2871,6 +2915,16 @@ namespace MultiTerminal
                             launchKind: Services.PaneLaunchKind.From(kind),
                             yieldFocusToTyping: true,
                             subagentModel: kind == Models.TerminalKind.ClaudeCode ? spawnModel.SubagentModel : null);
+
+                        // Record the limit project on the new pane (ticket 6294c8d9) in this same UI-thread
+                        // call, so the next spawn's count sees it. Only when it differs from the launch project.
+                        if (!string.IsNullOrEmpty(resolvedDocId) && !string.IsNullOrWhiteSpace(limitProjectId)
+                            && !string.Equals(limitProjectId, project?.Id, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var limitDoc = _gridManager.GetTerminalDocuments().FirstOrDefault(d => d.DocId == resolvedDocId);
+                            if (limitDoc != null)
+                                limitDoc.HelperLimitProjectId = limitProjectId;
+                        }
 
                         // Task 7d20e94c: the helper's launch row points at the launch its PROVEN spawner
                         // pane is running (spawnerDocId comes from the caller's launch nonce, never from

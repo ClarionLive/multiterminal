@@ -120,7 +120,7 @@ namespace MultiTerminal.Tests
             Assert.True(body.Length > 2000, "OnSpawnRequested body was not extracted.");
 
             int invoke = body.IndexOf("Invoke(new Action(", StringComparison.Ordinal);
-            int check = body.IndexOf("limitRefusal = CheckHelperLimit(project, spawnerName);", StringComparison.Ordinal);
+            int check = body.IndexOf("limitRefusal = CheckHelperLimit(limitProjectId, limitProjectName, spawnerName);", StringComparison.Ordinal);
             int add = body.IndexOf("AddNewTerminal(", StringComparison.Ordinal);
             int mcpSync = body.IndexOf("EnsureMcpConfigsForProjectWithGateway(", StringComparison.Ordinal);
             int returned = body.IndexOf("return (false, null, limitRefusal, null);", StringComparison.Ordinal);
@@ -140,8 +140,27 @@ namespace MultiTerminal.Tests
         public void The_limit_is_read_through_ResolveHelperLimit_only()
         {
             string body = MethodBody("private string CheckHelperLimit(");
-            Assert.Contains("ResolveHelperLimit(projectId)", body, StringComparison.Ordinal);
+            Assert.Contains("ResolveHelperLimit(limitProjectId)", body, StringComparison.Ordinal);
             Assert.Contains("_gridManager.GetTerminalDocuments()", body, StringComparison.Ordinal);
+            // A pane counts against the project it was limited under, else its launch project.
+            Assert.Contains("d.HelperLimitProjectId ?? d.LaunchProjectId", body, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void OnSpawnRequested_falls_back_to_the_containing_project_and_records_it_on_the_pane()
+        {
+            string body = MethodBody("private async Task<(bool success, string docId, string error, string terminalName)> OnSpawnRequested(");
+            Assert.True(body.Length > 2000, "OnSpawnRequested body was not extracted.");
+
+            int find = body.IndexOf("HelperLimitPolicy.FindLimitProject(workingDir, limitProjects)", StringComparison.Ordinal);
+            int check = body.IndexOf("CheckHelperLimit(limitProjectId", StringComparison.Ordinal);
+            int add = body.IndexOf("AddNewTerminal(", StringComparison.Ordinal);
+            int record = body.IndexOf(".HelperLimitProjectId = limitProjectId;", StringComparison.Ordinal);
+
+            Assert.True(find >= 0 && check > find, "The containing project must be found before the limit is checked.");
+            Assert.True(record > add, "The limit project must be recorded on the pane AddNewTerminal created.");
+            // The launch keeps DiscoverProject's project: the limit project never reaches AddNewTerminal.
+            Assert.Contains("projectId: project?.Id,", body, StringComparison.Ordinal);
         }
 
         private static string MethodBody(string signature)
@@ -171,6 +190,61 @@ namespace MultiTerminal.Tests
 
             string noBlocks = Regex.Replace(File.ReadAllText(path), @"/\*.*?\*/", " ", RegexOptions.Singleline);
             return string.Join("\n", noBlocks.Split('\n').Where(l => !l.TrimStart().StartsWith("//", StringComparison.Ordinal)));
+        }
+
+        // ---- FindLimitProject: which registered project a spawn folder counts against ----
+
+        private static readonly HelperLimitPolicy.RegisteredProject[] Registered =
+        {
+            new("p-proj", "Proj", @"C:\work\proj"),
+            new("p-proj2", "Project2", @"C:\work\project2"),
+            new("p-nested", "Nested", @"C:\work\proj\tools\nested"),
+        };
+
+        [Theory]
+        [InlineData(@"C:\work\proj", "p-proj")]                                   // the project root itself
+        [InlineData(@"C:\work\proj\src\Lib", "p-proj")]                           // a subfolder
+        [InlineData(@"C:\work\proj\.claude\worktrees\task-1234", "p-proj")]       // a task worktree
+        [InlineData(@"C:\work\proj\", "p-proj")]                                  // trailing separator
+        [InlineData(@"c:\WORK\Proj\SRC", "p-proj")]                               // case
+        [InlineData(@"C:\work\project2\src", "p-proj2")]                          // sibling with a longer name
+        [InlineData(@"C:\work\proj\tools\nested\x", "p-nested")]                  // longest prefix wins
+        [InlineData(@"C:\work\proj\tools", "p-proj")]                             // above the nested one
+        public void The_project_whose_folder_contains_the_spawn_folder_is_found(string workingDir, string expectedId)
+        {
+            Assert.Equal(expectedId, HelperLimitPolicy.FindLimitProject(workingDir, Registered)?.Id);
+        }
+
+        [Theory]
+        [InlineData(@"C:\work\pro")]          // a prefix of a project's name, not a folder of it
+        [InlineData(@"C:\work\projects")]     // sibling-name trap: starts with "proj" but is not under it
+        [InlineData(@"C:\work")]              // above every project
+        [InlineData(@"D:\work\proj")]         // another drive
+        [InlineData("")]
+        [InlineData(null)]
+        public void A_folder_no_project_contains_has_no_limit_project(string workingDir)
+        {
+            Assert.Null(HelperLimitPolicy.FindLimitProject(workingDir, Registered));
+        }
+
+        [Fact]
+        public void A_project_registered_with_a_trailing_separator_still_matches_on_a_segment_boundary()
+        {
+            var projects = new[] { new HelperLimitPolicy.RegisteredProject("p", "P", @"C:\work\proj\") };
+            Assert.Equal("p", HelperLimitPolicy.FindLimitProject(@"C:\work\proj\src", projects)?.Id);
+            Assert.Null(HelperLimitPolicy.FindLimitProject(@"C:\work\project2", projects));
+        }
+
+        [Fact]
+        public void Rows_without_an_id_or_a_usable_path_are_ignored()
+        {
+            var projects = new[]
+            {
+                new HelperLimitPolicy.RegisteredProject(null, "NoId", @"C:\work\proj"),
+                new HelperLimitPolicy.RegisteredProject("blank", "Blank", "  "),
+                null,
+            };
+            Assert.Null(HelperLimitPolicy.FindLimitProject(@"C:\work\proj\src", projects));
         }
 
         private static string ThisFile([CallerFilePath] string p = "") => p;

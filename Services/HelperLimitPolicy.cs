@@ -68,5 +68,70 @@ namespace MultiTerminal.Services
 
             return count;
         }
+
+        /// <summary>A registered project as the limit-project rule sees it: one of its folders.</summary>
+        /// <param name="Id">The project's id.</param>
+        /// <param name="Name">The project's name, for the refusal text.</param>
+        /// <param name="Path">A folder registered for the project (its path or its source path).</param>
+        public sealed record RegisteredProject(string Id, string Name, string Path);
+
+        /// <summary>
+        /// Which registered project a helper spawned into <paramref name="workingDir"/> counts against: the
+        /// one whose folder is the longest path-segment prefix of it (the folder itself, a subfolder, or a
+        /// task worktree under <c>.claude\worktrees</c>). Paths are compared full, with trailing separators
+        /// trimmed, ignoring case; <c>C:\a\proj</c> does not own <c>C:\a\project2</c>. Null when no project's
+        /// folder contains it, or the folder is unusable. MainForm uses this only when DiscoverProject found
+        /// no project.json in the folder itself; it never changes the project the pane is launched with.
+        /// </summary>
+        public static RegisteredProject FindLimitProject(string workingDir, IEnumerable<RegisteredProject> projects)
+        {
+            ArgumentNullException.ThrowIfNull(projects);
+
+            string dir = NormalizeFolder(workingDir);
+            if (dir == null)
+                return null;
+
+            RegisteredProject best = null;
+            int bestLength = -1;
+            foreach (var project in projects)
+            {
+                if (project == null || string.IsNullOrWhiteSpace(project.Id))
+                    continue;
+                string root = NormalizeFolder(project.Path);
+                if (root == null || root.Length <= bestLength)
+                    continue;
+
+                bool owns = dir.Length == root.Length
+                    ? string.Equals(dir, root, StringComparison.OrdinalIgnoreCase)
+                    : dir.Length > root.Length
+                        && dir.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+                        && (dir[root.Length] == System.IO.Path.DirectorySeparatorChar || root.EndsWith(System.IO.Path.DirectorySeparatorChar));
+                if (owns)
+                {
+                    best = project;
+                    bestLength = root.Length;
+                }
+            }
+
+            return best;
+        }
+
+        // Full path with trailing separators trimmed (a drive root keeps its one separator), or null.
+        private static string NormalizeFolder(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return null;
+            try
+            {
+                string full = System.IO.Path.GetFullPath(path.Trim());
+                string root = System.IO.Path.GetPathRoot(full) ?? string.Empty;
+                string trimmed = full.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+                return trimmed.Length < root.Length ? root : trimmed;
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is System.IO.PathTooLongException || ex is System.Security.SecurityException)
+            {
+                return null;
+            }
+        }
     }
 }
