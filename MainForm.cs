@@ -2639,6 +2639,34 @@ namespace MultiTerminal
         }
 
         /// <summary>
+        /// The "Max helpers at once" limit for a spawn into <paramref name="projectId"/> (null: no project).
+        /// The one place the limit is read (ticket 6294c8d9).
+        /// </summary>
+        private static int ResolveHelperLimit(string projectId)
+        {
+            _ = projectId;
+
+            // Wired to the project and global settings when feature/max-helpers merges (Ivy).
+            return HelperLimitPolicy.Resolve(null, null);
+        }
+
+        /// <summary>
+        /// The refusal for a spawn when the project (or, with no project, this spawner) already has its
+        /// limit of helpers open, or null. UI thread only: it must run in the same UI-thread call that
+        /// creates the pane, so no other spawn can create one between the count and the creation.
+        /// </summary>
+        private string CheckHelperLimit(Models.Project project, string spawnerName)
+        {
+            string projectId = project?.Id;
+            var panes = _gridManager.GetTerminalDocuments()
+                .Where(d => !d.IsDisposed)
+                .Select(d => new HelperLimitPolicy.OpenPane(d.LaunchedAsHelper, d.IsTerminalStarted, d.LaunchProjectId, d.LaunchSpawnerName));
+            int open = HelperLimitPolicy.CountOpenHelpers(panes, projectId, spawnerName);
+            int limit = ResolveHelperLimit(projectId);
+            return HelperLimitPolicy.RefusalOrNull(open, limit, project?.Name ?? projectId);
+        }
+
+        /// <summary>
         /// Callback for spawning new teammate terminals via MCP tool.
         /// </summary>
         private async Task<(bool success, string docId, string error, string terminalName)> OnSpawnRequested(
@@ -2717,6 +2745,9 @@ namespace MultiTerminal
                 // Set when the helper's Claude profile cannot be honoured (ticket c8ee0eec). Returned as
                 // the spawn's error, like bootstrapError: the spawner is told, and no pane is left behind.
                 string profileRefusal = null;
+
+                // Set when the project already has its limit of helpers open (ticket 6294c8d9).
+                string limitRefusal = null;
                 await Task.Run(() =>
                 {
                     Invoke(new Action(() =>
@@ -2740,6 +2771,14 @@ namespace MultiTerminal
                         {
                             _debugLogService?.Warning("MainForm", $"Spawn: project discovery failed for '{workingDir}', launching without project context: {ex.Message}");
                         }
+
+                        // Max helpers at once (ticket 6294c8d9), before anything is created or registered.
+                        // The count and AddNewTerminal below run in this ONE UI-thread call, and every pane is
+                        // created on the UI thread, so two spawns arriving together are serialised here: the
+                        // second one counts the first one's pane (already started, so IsTerminalStarted).
+                        limitRefusal = CheckHelperLimit(project, spawnerName);
+                        if (limitRefusal != null)
+                            return;
 
                         // The cwd is passed EXPLICITLY. BuildFlags reads the cwd's
                         // .claude/settings.local.json to merge the project's hooks/deny before it
@@ -2834,6 +2873,12 @@ namespace MultiTerminal
                         }
                     }));
                 });
+
+                if (limitRefusal != null)
+                {
+                    _debugLogService?.Info("MainForm", $"Spawn of '{agentName}' refused at the helper limit: {limitRefusal}");
+                    return (false, null, limitRefusal, null);
+                }
 
                 if (bootstrapError != null)
                     return (false, null, $"Launch command could not be built: {bootstrapError}", null);

@@ -1607,6 +1607,7 @@ namespace MultiTerminal.Docking
             // launch (task ad7f6721) — so a tab can never advertise a role the session-start hook withheld.
             _terminalRole = MultiTerminal.Terminal.TerminalRoles.Resolve(projectId, spawnerName);
             _launchProjectId = projectId;
+            _launchSpawnerName = string.IsNullOrWhiteSpace(spawnerName) ? null : spawnerName;
             _currentProjectId = projectId;
             _currentProjectKnown = true;   // the launch id IS the authoritative answer for where we start
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"terminalRole: '{_terminalRole}' launchProjectId: '{projectId}'");
@@ -3492,6 +3493,15 @@ namespace MultiTerminal.Docking
 
         /// <summary>True when this pane's CURRENT launch was a <c>spawn_helper</c> spawn.</summary>
         internal bool LaunchedAsHelper => _terminalRole == MultiTerminal.Terminal.TerminalRole.Helper;
+
+        private string _launchSpawnerName;
+
+        /// <summary>
+        /// The spawner name this pane's CURRENT launch was started with, or null. Set per launch, so a
+        /// reused pane does not keep the last launch's spawner. Used by the helper limit (ticket 6294c8d9)
+        /// to count a spawner's helpers that have no project.
+        /// </summary>
+        internal string LaunchSpawnerName => _launchSpawnerName;
 
         /// <summary>
         /// The role this pane's tab shows right now, so the Attention rail's PM tag and the tab's
