@@ -41,6 +41,12 @@ namespace MultiTerminal.Dialogs
         public bool SelectedQuietStart { get; private set; }
 
         /// <summary>
+        /// The Max helpers at once typed for the new project (ticket 6294c8d9). The caller stores it only
+        /// when it differs from the global value (<see cref="MaxHelpersSetting.ForNewProject"/>).
+        /// </summary>
+        public int SelectedMaxHelpers { get; private set; } = MaxHelpersSetting.Default;
+
+        /// <summary>
         /// What to do once the dialog closes with true (task 9f95ab0c): create a new project, or —
         /// when the folder already held one — open it or rename it. Never CreateNew for an occupied folder.
         /// </summary>
@@ -57,7 +63,8 @@ namespace MultiTerminal.Dialogs
             bool isDark,
             List<(string Id, string DisplayName, string AvatarUrl)> teamLeadProfiles,
             bool initialQuietStart = false,
-            Func<string, ExistingProjectMatch> findExistingProject = null)
+            Func<string, ExistingProjectMatch> findExistingProject = null,
+            int initialMaxHelpers = MaxHelpersSetting.Default)
         {
             _teamLeadProfiles = teamLeadProfiles ?? new List<(string, string, string)>();
             _findExistingProject = findExistingProject;
@@ -71,6 +78,8 @@ namespace MultiTerminal.Dialogs
             PopulateTeamLeadDropdown();
             PopulateDefaultTerminalDropdown();
             QuietStartCheck.IsChecked = initialQuietStart;
+            MaxHelpersBox.Text = (MaxHelpersSetting.IsValid(initialMaxHelpers) ? initialMaxHelpers : MaxHelpersSetting.Default)
+                .ToString(System.Globalization.CultureInfo.InvariantCulture);
             SetupPlaceholder();
         }
 
@@ -196,6 +205,15 @@ namespace MultiTerminal.Dialogs
                 return;
             }
 
+            int? maxHelpers = MaxHelpersSetting.Parse(MaxHelpersBox.Text);
+            if (!maxHelpers.HasValue)
+            {
+                ShowError(MaxHelpersSetting.RangeMessage);
+                MaxHelpersBox.Focus();
+                MaxHelpersBox.SelectAll();
+                return;
+            }
+
             // A folder that already holds a project is never created over (task 9f95ab0c, Owner
             // decision 2026-10-02): ask, offering exactly open / rename / different folder / cancel.
             var existing = _findExistingProject?.Invoke(folder) ?? ExistingProjectMatch.None;
@@ -232,6 +250,7 @@ namespace MultiTerminal.Dialogs
                 : TerminalKindHelper.ClaudeCodeValue;
 
             SelectedQuietStart = QuietStartCheck.IsChecked == true;
+            SelectedMaxHelpers = maxHelpers.Value;
 
             DialogResult = true;
         }

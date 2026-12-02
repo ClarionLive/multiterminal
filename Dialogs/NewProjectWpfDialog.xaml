@@ -324,6 +324,26 @@
                       FontSize="12"
                       Margin="0,16,0,0"/>
 
+            <!-- MAX HELPERS AT ONCE (ticket 6294c8d9): pre-filled with the global value -->
+            <TextBlock Text="MAX HELPERS AT ONCE"
+                       Foreground="#A0A0A0"
+                       FontFamily="Segoe UI"
+                       FontSize="11"
+                       FontWeight="SemiBold"
+                       Margin="0,16,0,6"/>
+            <TextBox x:Name="MaxHelpersBox"
+                     Style="{StaticResource DarkTextBox}"
+                     Height="32"
+                     Width="80"
+                     HorizontalAlignment="Left"
+                     ToolTip="A whole number from 1 to 32."/>
+            <TextBlock Text="You can change this later in the project's settings."
+                       Foreground="#808080"
+                       FontFamily="Segoe UI"
+                       FontSize="11"
+                       TextWrapping="Wrap"
+                       Margin="0,4,0,0"/>
+
             <!-- Error label (hidden by default) -->
             <TextBlock x:Name="ErrorLabel"
                        Foreground="#F14C4C"

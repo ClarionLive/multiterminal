@@ -115,6 +115,7 @@ namespace MultiTerminal.Services
         private const string ClaudeProjectModelKey = "ClaudeProjectModel";
         private const string ClaudeHelperModelKey = "ClaudeHelperModel";
         private const string ClaudeSubagentModelKey = "ClaudeSubagentModel";
+        private const string MaxHelpersAtOnceKey = "MaxHelpersAtOnce";
         private const string DefaultWorkingDirectoryKey = "DefaultWorkingDirectory";
         private const string RecentDirectoriesKey = "RecentDirectories";
         private const int MaxRecentDirectories = 10;
@@ -1486,6 +1487,26 @@ namespace MultiTerminal.Services
         {
             string name = ClaudeModelLaunchPolicy.Normalize(value);
             if (name == null) Remove(key); else Set(key, name);
+        }
+
+        /// <summary>
+        /// Max helpers at once (ticket 6294c8d9): how many helper terminals one project may run at the
+        /// same time, unless the project overrides it. Missing, unreadable or outside
+        /// <see cref="MaxHelpersSetting.Min"/>..<see cref="MaxHelpersSetting.Max"/> reads as
+        /// <see cref="MaxHelpersSetting.Default"/> (4).
+        /// </summary>
+        public int GetMaxHelpersAtOnce() => MaxHelpersSetting.ReadGlobal(Get(MaxHelpersAtOnceKey));
+
+        /// <summary>
+        /// Stores Max helpers at once. A value outside 1..32 removes the key, so it reads as the default
+        /// rather than as a number nobody chose; the Settings window refuses such a value before calling.
+        /// </summary>
+        public void SetMaxHelpersAtOnce(int value)
+        {
+            if (MaxHelpersSetting.IsValid(value))
+                Set(MaxHelpersAtOnceKey, value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            else
+                Remove(MaxHelpersAtOnceKey);
         }
 
         /// <summary>

@@ -616,18 +616,138 @@ namespace MultiTerminal.Tests
             var p = Seed();
             Assert.Null(_db.GetRichProject(p.Id).ClaudeModel);
 
-            var set = _service.Save(UpdateFor(p, ("claudeModel", " fable "), ("claudeHelperModel", "default")));
+            var set = _service.Save(UpdateFor(p, ("claudeModel", " fable "), ("claudeHelperModel", "default"), ("claudeSubagentModel", " haiku ")));
             Assert.True(set.Success, set.Error);
             Assert.True(set.AppliesAtNextLaunch);
             var row = _db.GetRichProject(p.Id);
             Assert.Equal("fable", row.ClaudeModel);
             Assert.Equal("default", row.ClaudeHelperModel);
+            Assert.Equal("haiku", row.ClaudeSubagentModel);
 
-            var cleared = _service.Save(UpdateFor(p, ("claudeModel", ""), ("claudeHelperModel", "  ")));
+            var cleared = _service.Save(UpdateFor(p, ("claudeModel", ""), ("claudeHelperModel", "  "), ("claudeSubagentModel", "")));
             Assert.True(cleared.Success, cleared.Error);
             row = _db.GetRichProject(p.Id);
             Assert.Null(row.ClaudeModel);
             Assert.Null(row.ClaudeHelperModel);
+            Assert.Null(row.ClaudeSubagentModel);
+        }
+
+        /// <summary>Ticket 6294c8d9: Max helpers at once round-trips, blank clears it to NULL (use global).</summary>
+        [Fact]
+        public void Max_helpers_round_trips_and_blank_returns_to_the_global_setting()
+        {
+            var p = Seed();
+            Assert.Null(_db.GetRichProject(p.Id).MaxHelpers);
+
+            var set = _service.Save(UpdateFor(p, ("maxHelpers", " 7 ")));
+            Assert.True(set.Success, set.Error);
+            Assert.Equal(7, _db.GetRichProject(p.Id).MaxHelpers);
+            Assert.Contains("maxHelpers", set.ChangedFields);
+            Assert.False(set.AppliesAtNextLaunch); // read at the next spawn, not at launch
+
+            var cleared = _service.Save(UpdateFor(p, ("maxHelpers", "  ")));
+            Assert.True(cleared.Success, cleared.Error);
+            Assert.Null(_db.GetRichProject(p.Id).MaxHelpers);
+        }
+
+        /// <summary>
+        /// Ticket 6294c8d9: Max helpers at once limits the agents that call PATCH /api/projects/{id}
+        /// (update_project), so every value is refused there, valid or blank, and the stored value is kept.
+        /// UpdateProjectField itself, which the settings form's save uses, still refuses a bad value.
+        /// </summary>
+        [Theory]
+        [InlineData("maxHelpers", "32")]
+        [InlineData("maxHelpers", "1")]
+        [InlineData("max_helpers", "8")]
+        [InlineData("MaxHelpers", "")]
+        [InlineData("maxHelpers", "0")]
+        [InlineData("maxHelpers", "abc")]
+        public void Patch_path_refuses_every_max_helpers_value_and_keeps_the_stored_value(string field, string value)
+        {
+            var p = Seed();
+            Assert.True(_db.UpdateProjectField(p.Id, "maxHelpers", "5"));
+
+            var controller = new MultiTerminal.API.Controllers.ProjectContextController(null, _db, null);
+            var request = new MultiTerminal.API.Controllers.ProjectContextController.UpdateProjectRequest
+            {
+                Fields = new Dictionary<string, string> { [field] = value, ["buildCommand"] = "dotnet build" },
+            };
+
+            controller.UpdateProject(p.Id, request);
+
+            var row = _db.GetRichProject(p.Id);
+            Assert.Equal(5, row.MaxHelpers);
+            Assert.Equal("dotnet build", row.BuildCommand); // the other field in the same request still saves
+        }
+
+        [Fact]
+        public void Patch_path_names_where_max_helpers_is_set_when_it_refuses_it()
+        {
+            var p = Seed();
+            var controller = new MultiTerminal.API.Controllers.ProjectContextController(null, _db, null);
+            var request = new MultiTerminal.API.Controllers.ProjectContextController.UpdateProjectRequest
+            {
+                Fields = new Dictionary<string, string> { ["maxHelpers"] = "12" },
+            };
+
+            var ok = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(controller.UpdateProject(p.Id, request));
+            var rejected = (System.Collections.Generic.IEnumerable<string>)ok.Value!.GetType().GetProperty("rejected")!.GetValue(ok.Value)!;
+            string reason = Assert.Single(rejected);
+            Assert.StartsWith("maxHelpers (", reason, StringComparison.Ordinal);
+            Assert.Contains("project's settings", reason, StringComparison.Ordinal);
+            Assert.Contains("New Project window", reason, StringComparison.Ordinal);
+            Assert.Null(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("name"));
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(33)]
+        [InlineData(-1)]
+        public void SetMaxHelpers_refuses_an_out_of_range_value_and_keeps_the_stored_one(int value)
+        {
+            var p = Seed();
+            Assert.True(_db.SetMaxHelpers(p.Id, 6));
+
+            Assert.False(_db.SetMaxHelpers(p.Id, value));
+            Assert.Equal(6, _db.GetRichProject(p.Id).MaxHelpers);
+
+            Assert.True(_db.SetMaxHelpers(p.Id, null));
+            Assert.Null(_db.GetRichProject(p.Id).MaxHelpers);
+        }
+
+        [Fact]
+        public void The_settings_save_path_still_clears_max_helpers_with_blank_and_accepts_1_to_32()
+        {
+            var p = Seed();
+            Assert.False(_db.UpdateProjectField(p.Id, "maxHelpers", "33"));
+
+            Assert.True(_db.UpdateProjectField(p.Id, "maxHelpers", "32"));
+            Assert.Equal(32, _db.GetRichProject(p.Id).MaxHelpers);
+            Assert.True(_db.UpdateProjectField(p.Id, "maxHelpers", ""));
+            Assert.Null(_db.GetRichProject(p.Id).MaxHelpers);
+            Assert.True(_db.UpdateProjectField(p.Id, "max_helpers", "1"));
+            Assert.True(_db.UpdateProjectField(p.Id, "max_helpers", null));
+            Assert.Null(_db.GetRichProject(p.Id).MaxHelpers);
+        }
+
+        [Theory]
+        [InlineData("0")]
+        [InlineData("33")]
+        [InlineData("-1")]
+        [InlineData("four")]
+        [InlineData("2.5")]
+        public void Max_helpers_outside_1_to_32_is_refused_and_nothing_is_saved(string value)
+        {
+            var p = Seed();
+            _db.SetMaxHelpers(p.Id, 6);
+
+            var result = _service.Save(UpdateFor(p, ("description", "changed"), ("maxHelpers", value)));
+
+            Assert.False(result.Success);
+            Assert.Contains("Max helpers at once", result.Error, StringComparison.Ordinal);
+            var row = _db.GetRichProject(p.Id);
+            Assert.Equal(6, row.MaxHelpers);
+            Assert.NotEqual("changed", row.Description);
         }
 
         [Theory]
