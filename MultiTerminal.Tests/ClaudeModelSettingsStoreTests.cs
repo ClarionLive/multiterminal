@@ -19,9 +19,9 @@ namespace MultiTerminal.Tests
             var values = new SettingsService(_dir).GetClaudeModelSettings();
 
             Xunit.Assert.Null(values.GlobalProjectModel);
-            Xunit.Assert.Equal("opus", ClaudeModelLaunchPolicy.Decide(ClaudeModelRole.ProjectPane, null, null, null, values).Model);
-            Xunit.Assert.Equal("sonnet", ClaudeModelLaunchPolicy.Decide(ClaudeModelRole.Helper, null, null, null, values).Model);
-            Xunit.Assert.Equal("sonnet", ClaudeModelLaunchPolicy.Decide(ClaudeModelRole.Helper, null, null, null, values).SubagentModel);
+            Xunit.Assert.Equal("opus", ClaudeModelLaunchPolicy.Decide(ClaudeModelRole.ProjectPane, null, null, null, null, values).Model);
+            Xunit.Assert.Equal("sonnet", ClaudeModelLaunchPolicy.Decide(ClaudeModelRole.Helper, null, null, null, null, values).Model);
+            Xunit.Assert.Equal("sonnet", ClaudeModelLaunchPolicy.Decide(ClaudeModelRole.Helper, null, null, null, null, values).SubagentModel);
         }
 
         [Xunit.Fact]
