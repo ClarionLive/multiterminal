@@ -6739,7 +6739,8 @@ namespace MultiTerminal
             var wpfDialog = new Dialogs.NewProjectWpfDialog(_currentTheme.IsDark, teamLeads,
                 initialQuietStart: _settings?.GetLastNewProjectQuietStart() ?? false,
                 findExistingProject: folder => _mcpServer?.Broker?.FindExistingProjectAtPath(folder)
-                                               ?? Services.ExistingProjectMatch.None);
+                                               ?? Services.ExistingProjectMatch.None,
+                initialMaxHelpers: _settings?.GetMaxHelpersAtOnce() ?? Services.MaxHelpersSetting.Default);
             var helper = new System.Windows.Interop.WindowInteropHelper(wpfDialog);
             helper.Owner = this.Handle;
             if (wpfDialog.ShowDialog() != true) return;
@@ -6802,6 +6803,14 @@ namespace MultiTerminal
                 _sharedProjectDatabase?.SetQuietStart(project.Id, wpfDialog.SelectedQuietStart);
                 project.QuietStart = wpfDialog.SelectedQuietStart;
                 _settings?.SetLastNewProjectQuietStart(wpfDialog.SelectedQuietStart);
+
+                // Max helpers at once (ticket 6294c8d9), out-of-band like Quiet start. Stored only when it
+                // differs from the global value; the prefilled value leaves NULL so the project keeps
+                // following the global setting if that changes later.
+                int? maxHelpers = Services.MaxHelpersSetting.ForNewProject(
+                    wpfDialog.SelectedMaxHelpers, _settings?.GetMaxHelpersAtOnce() ?? Services.MaxHelpersSetting.Default);
+                if (maxHelpers.HasValue)
+                    _sharedProjectDatabase?.SetMaxHelpers(project.Id, maxHelpers);
 
                 // Claude profile (ticket c8ee0eec), from the row just written. A new project has none
                 // unless the folder's project.json carried one, and then it must be one this machine has.

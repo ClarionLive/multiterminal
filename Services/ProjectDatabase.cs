@@ -226,7 +226,10 @@ namespace MultiTerminal.Services
                 // resumable. SQLite-only, not in project.json or the SaveRichProject UPSERT.
                 ("previous_paths",        "TEXT"),
                 // Extra Claude Code flags (ticket 5380b6fb). NULL = none.
-                ("claude_extra_args",     "TEXT")
+                ("claude_extra_args",     "TEXT"),
+                // Max helpers at once for this project (ticket 6294c8d9). No DEFAULT: NULL = use the
+                // global setting (Settings > General), so every existing project follows it.
+                ("max_helpers",           "INTEGER NULL")
             };
 
             foreach (var (colName, colDef) in newColumns)
@@ -759,7 +762,7 @@ namespace MultiTerminal.Services
             "source_control_account_id", "quiet_start", "claude_profile",
             "github_watch_mode", "github_check_on_start", "github_check_interval",
             "claude_model", "claude_helper_model", "github_extra_repos", "claude_extra_args",
-            "claude_subagent_model"
+            "claude_subagent_model", "max_helpers"
         };
 
         // Map camelCase JS field names to snake_case SQLite column names.
@@ -787,6 +790,7 @@ namespace MultiTerminal.Services
             ["claudeSubagentModel"] = "claude_subagent_model",
             ["gitHubExtraRepos"] = "github_extra_repos",
             ["claudeExtraArgs"] = "claude_extra_args",
+            ["maxHelpers"] = "max_helpers",
         };
 
         // Fields that map to INTEGER 0/1 booleans in the database.
@@ -839,6 +843,13 @@ namespace MultiTerminal.Services
             {
                 // Blank or "Default" clears the column, the same as SetClaudeProfile.
                 paramValue = (object)NormalizeClaudeProfileName(value) ?? DBNull.Value;
+            }
+            else if (string.Equals(fieldName, "max_helpers", StringComparison.OrdinalIgnoreCase))
+            {
+                // INTEGER NULL (ticket 6294c8d9): blank or anything outside 1..32 stores NULL, which reads
+                // as "use the global setting"; text never reaches the column.
+                int? maxHelpers = MaxHelpersSetting.Parse(value);
+                paramValue = maxHelpers.HasValue ? maxHelpers.Value : DBNull.Value;
             }
             else
             {
@@ -1143,7 +1154,7 @@ namespace MultiTerminal.Services
                            claude_profile, launch_mode,
                            github_watch_mode, github_check_on_start, github_check_interval,
                            claude_model, claude_helper_model, github_extra_repos, claude_extra_args,
-                           claude_subagent_model
+                           claude_subagent_model, max_helpers
                     FROM projects
                     WHERE id = @id
                 ";
@@ -1179,7 +1190,7 @@ namespace MultiTerminal.Services
                            claude_profile, launch_mode,
                            github_watch_mode, github_check_on_start, github_check_interval,
                            claude_model, claude_helper_model, github_extra_repos, claude_extra_args,
-                           claude_subagent_model
+                           claude_subagent_model, max_helpers
                     FROM projects
                     ORDER BY is_pinned DESC, created_at DESC
                 ";
@@ -1420,6 +1431,40 @@ namespace MultiTerminal.Services
 
                 return command.ExecuteNonQuery() > 0;
             }
+        }
+
+        /// <summary>
+        /// Sets a project's Max helpers at once (ticket 6294c8d9) out-of-band from the SaveRichProject
+        /// UPSERT, like <see cref="SetQuietStart"/>. Null, or a value outside 1..32, stores NULL: the project
+        /// follows the global setting.
+        /// </summary>
+        /// <returns>True if a row was updated, false if the project was not found.</returns>
+        public bool SetMaxHelpers(string projectId, int? maxHelpers)
+        {
+            if (string.IsNullOrWhiteSpace(projectId))
+                return false;
+
+            object value = maxHelpers.HasValue && MaxHelpersSetting.IsValid(maxHelpers.Value) ? maxHelpers.Value : DBNull.Value;
+            lock (_dbLock)
+            {
+                using var command = new SQLiteCommand(
+                    "UPDATE projects SET max_helpers = @maxHelpers, updated_at = @updatedAt WHERE id = @id",
+                    _connection);
+                command.Parameters.AddWithValue("@maxHelpers", value);
+                command.Parameters.AddWithValue("@updatedAt", DateTime.UtcNow);
+                command.Parameters.AddWithValue("@id", projectId);
+
+                return command.ExecuteNonQuery() > 0;
+            }
+        }
+
+        // projects.max_helpers as the model holds it: a stored value outside 1..32 (or not a number) reads
+        // as null, i.e. the global setting, so a bad row can never raise or zero the limit.
+        private static int? ReadMaxHelpers(SQLiteDataReader reader, int ordinal)
+        {
+            if (reader.IsDBNull(ordinal))
+                return null;
+            return MaxHelpersSetting.Parse(Convert.ToString(reader.GetValue(ordinal), System.Globalization.CultureInfo.InvariantCulture));
         }
 
         /// <summary>
@@ -1824,7 +1869,8 @@ namespace MultiTerminal.Services
                 ClaudeHelperModel = reader.IsDBNull(34) ? null : reader.GetString(34),
                 GitHubExtraRepos = reader.IsDBNull(35) ? null : reader.GetString(35),
                 ClaudeExtraArgs = reader.IsDBNull(36) ? null : reader.GetString(36),
-                ClaudeSubagentModel = reader.IsDBNull(37) ? null : reader.GetString(37)
+                ClaudeSubagentModel = reader.IsDBNull(37) ? null : reader.GetString(37),
+                MaxHelpers = ReadMaxHelpers(reader, 38)
             };
         }
 

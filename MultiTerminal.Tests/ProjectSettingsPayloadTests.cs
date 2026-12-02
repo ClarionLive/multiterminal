@@ -59,6 +59,30 @@ namespace MultiTerminal.Tests
         }
 
         /// <summary>
+        /// Ticket 6294c8d9: Max helpers at once loads as text (blank for "use global"), the global value is
+        /// sent as an option for the placeholder, and a blank or numeric field comes back as the string sent.
+        /// </summary>
+        [Fact]
+        public void Max_helpers_loads_blank_or_its_number_and_parses_back()
+        {
+            var project = SampleProject();
+            using (var doc = JsonDocument.Parse(ProjectSettingsPayload.BuildLoad(project, null, new ProjectSettingsOptions { GlobalMaxHelpers = 6 }, isDark: true)))
+            {
+                Assert.Equal(string.Empty, doc.RootElement.GetProperty("fields").GetProperty("maxHelpers").GetString());
+                Assert.Equal(6, doc.RootElement.GetProperty("options").GetProperty("globalMaxHelpers").GetInt32());
+            }
+
+            project.MaxHelpers = 3;
+            using (var doc = JsonDocument.Parse(ProjectSettingsPayload.BuildLoad(project, null, new ProjectSettingsOptions(), isDark: true)))
+                Assert.Equal("3", doc.RootElement.GetProperty("fields").GetProperty("maxHelpers").GetString());
+
+            using var save = JsonDocument.Parse("{\"type\":\"save\",\"fields\":{\"maxHelpers\":\"\"}}");
+            Assert.Equal(string.Empty, ProjectSettingsPayload.ParseSave("p-1", save.RootElement).Fields["maxHelpers"]);
+            Assert.Contains("data-field=\"maxHelpers\"", Page(), StringComparison.Ordinal);
+            Assert.Contains("globalMaxHelpers", Page(), StringComparison.Ordinal);
+        }
+
+        /// <summary>
         /// Ticket b0d2f090. The two model dropdowns are fed by the <c>claudeModels</c> option and bound by
         /// <c>claudeModel</c> / <c>claudeHelperModel</c>; the page, the payload and the service must agree on
         /// those strings, which no compiler checks. The agents list still CARRIES each agent's stored

@@ -632,6 +632,44 @@ namespace MultiTerminal.Tests
             Assert.Null(row.ClaudeSubagentModel);
         }
 
+        /// <summary>Ticket 6294c8d9: Max helpers at once round-trips, blank clears it to NULL (use global).</summary>
+        [Fact]
+        public void Max_helpers_round_trips_and_blank_returns_to_the_global_setting()
+        {
+            var p = Seed();
+            Assert.Null(_db.GetRichProject(p.Id).MaxHelpers);
+
+            var set = _service.Save(UpdateFor(p, ("maxHelpers", " 7 ")));
+            Assert.True(set.Success, set.Error);
+            Assert.Equal(7, _db.GetRichProject(p.Id).MaxHelpers);
+            Assert.Contains("maxHelpers", set.ChangedFields);
+            Assert.False(set.AppliesAtNextLaunch); // read at the next spawn, not at launch
+
+            var cleared = _service.Save(UpdateFor(p, ("maxHelpers", "  ")));
+            Assert.True(cleared.Success, cleared.Error);
+            Assert.Null(_db.GetRichProject(p.Id).MaxHelpers);
+        }
+
+        [Theory]
+        [InlineData("0")]
+        [InlineData("33")]
+        [InlineData("-1")]
+        [InlineData("four")]
+        [InlineData("2.5")]
+        public void Max_helpers_outside_1_to_32_is_refused_and_nothing_is_saved(string value)
+        {
+            var p = Seed();
+            _db.SetMaxHelpers(p.Id, 6);
+
+            var result = _service.Save(UpdateFor(p, ("description", "changed"), ("maxHelpers", value)));
+
+            Assert.False(result.Success);
+            Assert.Contains("Max helpers at once", result.Error, StringComparison.Ordinal);
+            var row = _db.GetRichProject(p.Id);
+            Assert.Equal(6, row.MaxHelpers);
+            Assert.NotEqual("changed", row.Description);
+        }
+
         [Theory]
         [InlineData("opus; calc")]
         [InlineData("a b")]

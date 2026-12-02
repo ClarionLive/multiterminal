@@ -209,6 +209,12 @@ namespace MultiTerminal.Models
         public string ClaudeSubagentModel { get; set; }
 
         /// <summary>
+        /// How many helper terminals this project may run at once (ticket 6294c8d9), or null to use the
+        /// global Max helpers at once setting (<c>projects.max_helpers</c>). Rules in <c>Services/MaxHelpersSetting</c>.
+        /// </summary>
+        public int? MaxHelpers { get; set; }
+
+        /// <summary>
         /// Extra Claude Code flags for every Claude terminal of this project (ticket 5380b6fb), or null for
         /// none. SQLite-only (<c>projects.claude_extra_args</c>) like <see cref="ClaudeModel"/>; written through
         /// UpdateProjectField and read only by <see cref="MultiTerminal.Services.ClaudeExtraArgsPolicy"/>.
