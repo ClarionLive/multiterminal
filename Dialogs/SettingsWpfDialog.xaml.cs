@@ -375,7 +375,7 @@ namespace MultiTerminal.Dialogs
             if (parsed.HasValue)
                 return true;
             MessageBox.Show(this,
-                $"Max helpers at once must be a whole number from {MaxHelpersSetting.Min} to {MaxHelpersSetting.Max}.",
+                MaxHelpersSetting.RangeMessage,
                 "Max helpers at once", MessageBoxButton.OK, MessageBoxImage.Warning);
             return false;
         }

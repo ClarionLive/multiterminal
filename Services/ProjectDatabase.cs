@@ -1440,16 +1440,22 @@ namespace MultiTerminal.Services
 
         /// <summary>
         /// Sets a project's Max helpers at once (ticket 6294c8d9) out-of-band from the SaveRichProject
-        /// UPSERT, like <see cref="SetQuietStart"/>. Null, or a value outside 1..32, stores NULL: the project
-        /// follows the global setting.
+        /// UPSERT, like <see cref="SetQuietStart"/>. Null stores NULL: the project follows the global setting.
+        /// A value outside 1..32 is refused and nothing is written (the caller passes validated values; a bad
+        /// one must not silently clear an override).
         /// </summary>
-        /// <returns>True if a row was updated, false if the project was not found.</returns>
+        /// <returns>True if a row was updated; false if the value is out of range or the project was not found.</returns>
         public bool SetMaxHelpers(string projectId, int? maxHelpers)
         {
             if (string.IsNullOrWhiteSpace(projectId))
                 return false;
+            if (maxHelpers.HasValue && !MaxHelpersSetting.IsValid(maxHelpers.Value))
+            {
+                System.Diagnostics.Debug.WriteLine($"[ProjectDatabase] SetMaxHelpers rejected value: {maxHelpers.Value}");
+                return false;
+            }
 
-            object value = maxHelpers.HasValue && MaxHelpersSetting.IsValid(maxHelpers.Value) ? maxHelpers.Value : DBNull.Value;
+            object value = maxHelpers.HasValue ? maxHelpers.Value : DBNull.Value;
             lock (_dbLock)
             {
                 using var command = new SQLiteCommand(
@@ -1464,7 +1470,9 @@ namespace MultiTerminal.Services
         }
 
         // projects.max_helpers as the model holds it: a stored value outside 1..32 (or not a number) reads
-        // as null, i.e. the global setting, so a bad row can never raise or zero the limit.
+        // as null, i.e. the global setting, so a bad row can never raise or zero the limit. Read through text,
+        // not GetInt32: SQLite's column affinity does not stop a TEXT value being stored in an INTEGER column
+        // (an older build, a hand edit), and GetInt32 on such a row would throw and fail the whole project read.
         private static int? ReadMaxHelpers(SQLiteDataReader reader, int ordinal)
         {
             if (reader.IsDBNull(ordinal))

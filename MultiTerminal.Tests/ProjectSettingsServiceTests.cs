@@ -699,6 +699,22 @@ namespace MultiTerminal.Tests
             Assert.Null(MultiTerminal.API.Controllers.ProjectContextController.MaxHelpersFieldError("name"));
         }
 
+        [Theory]
+        [InlineData(0)]
+        [InlineData(33)]
+        [InlineData(-1)]
+        public void SetMaxHelpers_refuses_an_out_of_range_value_and_keeps_the_stored_one(int value)
+        {
+            var p = Seed();
+            Assert.True(_db.SetMaxHelpers(p.Id, 6));
+
+            Assert.False(_db.SetMaxHelpers(p.Id, value));
+            Assert.Equal(6, _db.GetRichProject(p.Id).MaxHelpers);
+
+            Assert.True(_db.SetMaxHelpers(p.Id, null));
+            Assert.Null(_db.GetRichProject(p.Id).MaxHelpers);
+        }
+
         [Fact]
         public void The_settings_save_path_still_clears_max_helpers_with_blank_and_accepts_1_to_32()
         {

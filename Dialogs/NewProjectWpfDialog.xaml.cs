@@ -208,7 +208,7 @@ namespace MultiTerminal.Dialogs
             int? maxHelpers = MaxHelpersSetting.Parse(MaxHelpersBox.Text);
             if (!maxHelpers.HasValue)
             {
-                ShowError($"Max helpers at once must be a whole number from {MaxHelpersSetting.Min} to {MaxHelpersSetting.Max}.");
+                ShowError(MaxHelpersSetting.RangeMessage);
                 MaxHelpersBox.Focus();
                 MaxHelpersBox.SelectAll();
                 return;

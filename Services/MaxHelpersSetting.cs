@@ -35,8 +35,10 @@ namespace MultiTerminal.Services
 
         /// <summary>
         /// A project's override as stored in <c>projects.max_helpers</c>: the number as text, or null for
-        /// blank ("use the global setting"). Text that is not a valid number also normalizes to itself
-        /// trimmed, so <see cref="ValidateProjectValue"/> can name it; it is never written.
+        /// blank ("use the global setting"). Invalid text (not a number, or outside 1..32) is NOT dropped:
+        /// it is returned trimmed, so the save sees a change and <see cref="ValidateProjectValue"/> then
+        /// refuses it with the reason. Returning null instead would silently clear the override. Invalid
+        /// text is never written.
         /// </summary>
         public static string NormalizeProjectValue(string text)
         {
@@ -51,8 +53,15 @@ namespace MultiTerminal.Services
         {
             if (string.IsNullOrWhiteSpace(text) || Parse(text).HasValue)
                 return null;
-            return $"Max helpers at once must be a whole number from {Min} to {Max}, or blank to use the global setting.";
+            return RangeMessage + " Leave it blank to use the global setting.";
         }
+
+        /// <summary>
+        /// The one wording for an out-of-range value, shown by the Settings window, the New Project window and
+        /// (with the blank hint) the project settings form.
+        /// </summary>
+        public static readonly string RangeMessage =
+            $"Max helpers at once must be a whole number from {Min} to {Max}.";
 
         /// <summary>
         /// What the New Project window stores for the project: null (follow the global setting) when the

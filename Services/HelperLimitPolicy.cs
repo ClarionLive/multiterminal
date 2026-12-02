@@ -13,7 +13,10 @@ namespace MultiTerminal.Services
     {
         /// <summary>
         /// The refusal text when <paramref name="openCount"/> helpers are open and the limit is
-        /// <paramref name="limit"/>, or null when another may be spawned.
+        /// <paramref name="limit"/>, or null when another may be spawned. Only spawn_helper asks: helpers
+        /// resumed with their PM are not refused, so <paramref name="openCount"/> may already exceed the limit.
+        /// With no project the count is per spawner name, which the caller supplies (see
+        /// <see cref="CountOpenHelpers"/>), so that case is cooperative.
         /// </summary>
         public static string RefusalOrNull(int openCount, int limit, string projectLabel)
         {
@@ -41,6 +44,14 @@ namespace MultiTerminal.Services
         /// With a project: every running helper launched for that project, whoever spawned it. With no
         /// project: running helpers with no project that <paramref name="spawnerName"/> spawned.
         /// Panes that are not helpers, and helper panes whose process has ended, do not count.
+        /// <para>Limits of this rule, by design:</para>
+        /// <list type="bullet">
+        /// <item>The no-project case is per SPAWNER NAME, and that name is whatever the caller typed, so it is
+        /// cooperative: an agent spawning under several names gets an allowance for each.</item>
+        /// <item>Helpers resumed with their PM (MainForm.ResumeHelpersFor) are counted here but never
+        /// checked: a resume reopens every helper the PM had, so it can leave a project over its limit until
+        /// helpers finish. Only spawn_helper is refused.</item>
+        /// </list>
         /// </summary>
         public static int CountOpenHelpers(IEnumerable<OpenPane> panes, string projectId, string spawnerName)
         {
