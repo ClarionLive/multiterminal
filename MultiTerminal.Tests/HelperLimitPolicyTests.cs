@@ -141,9 +141,63 @@ namespace MultiTerminal.Tests
         {
             string body = MethodBody("private string CheckHelperLimit(");
             Assert.Contains("ResolveHelperLimit(limitProjectId)", body, StringComparison.Ordinal);
-            Assert.Contains("_gridManager.GetTerminalDocuments()", body, StringComparison.Ordinal);
+            // Contents, not Documents: a helper floated into its own window is not in Documents, so it went
+            // uncounted (ticket 00166111). And the Owner's phone starts are not agents' helpers.
+            Assert.Contains("_dockPanel.Contents.OfType<TerminalDocument>()", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("GetTerminalDocuments(", body, StringComparison.Ordinal);
+            Assert.Contains("d.LaunchedAsHelper && !d.StartedFromPhone", body, StringComparison.Ordinal);
             // A pane counts against the project it was limited under, else its launch project.
             Assert.Contains("d.HelperLimitProjectId ?? d.LaunchProjectId", body, StringComparison.Ordinal);
+        }
+
+        /// <summary>Ticket 00166111: "from the phone" comes from which callback was used, never from the spawner name.</summary>
+        [Fact]
+        public void Only_the_phone_callback_skips_the_limit_and_the_name_is_never_consulted()
+        {
+            string src = ReadMainFormStripped();
+            Assert.Matches(@"OnSpawnRequested = \([^)]*\) =>\s*OnSpawnRequested\([^;]*fromPhone: false\);", src);
+            Assert.Matches(@"OnPhoneSpawnRequested = \([^)]*\) =>\s*OnSpawnRequested\([^;]*fromPhone: true\);", src);
+
+            string body = MethodBody("private async Task<(bool success, string docId, string error, string terminalName)> OnSpawnRequested(");
+            Assert.Matches(@"if \(!fromPhone\)\s*limitRefusal = CheckHelperLimit\(", body);
+            int add = body.IndexOf("AddNewTerminal(", StringComparison.Ordinal);
+            int mark = body.IndexOf("StartedFromPhone = true;", StringComparison.Ordinal);
+            Assert.True(add >= 0 && mark > add, "The pane must be marked after AddNewTerminal created it.");
+            Assert.DoesNotContain("ClaudeRemote", body, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task The_two_spawn_calls_reach_their_own_callbacks()
+        {
+            int agent = 0, phone = 0;
+            var service = new MultiTerminal.MCPServer.Services.SpawnService
+            {
+                OnSpawnRequested = (_, _, _, _, _, _, _) => { agent++; return System.Threading.Tasks.Task.FromResult((true, "d", (string)null, "n")); },
+                OnPhoneSpawnRequested = (name, _, _) => { phone++; return System.Threading.Tasks.Task.FromResult((true, "d", (string)null, name)); },
+            };
+
+            // An agent that types the phone's name is still an agent.
+            await service.SpawnTeammateAsync("A", null, null, null, "ClaudeRemote");
+            Assert.Equal((1, 0), (agent, phone));
+
+            var result = await service.SpawnFromPhoneAsync("  B ", null, "ClaudeRemote");
+            Assert.Equal((1, 1), (agent, phone));
+            Assert.Equal("B", result.terminalName);
+        }
+
+        /// <summary>The phone's own route is the only caller of SpawnFromPhoneAsync, and it uses nothing else.</summary>
+        [Fact]
+        public void Only_the_phone_gateway_calls_SpawnFromPhoneAsync()
+        {
+            string root = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(ThisFile()) ?? ".", ".."));
+            var callers = new[] { "API", "MCPServer", "Services", "Docking", "." }
+                .SelectMany(d => Directory.GetFiles(Path.Combine(root, d), "*.cs", d == "." ? SearchOption.TopDirectoryOnly : SearchOption.AllDirectories))
+                .Where(f => File.ReadLines(f).Any(l => !l.TrimStart().StartsWith("//", StringComparison.Ordinal) && l.Contains(".SpawnFromPhoneAsync(", StringComparison.Ordinal)))
+                .Select(f => Path.GetFileName(f)).ToList();
+            Assert.Equal(new[] { "GatewayServiceEndpoints.cs" }, callers);
+
+            string gateway = File.ReadAllText(Path.Combine(root, "API", "Gateway", "GatewayServiceEndpoints.cs"));
+            Assert.DoesNotContain("SpawnTeammateAsync(", gateway, StringComparison.Ordinal);
         }
 
         [Fact]

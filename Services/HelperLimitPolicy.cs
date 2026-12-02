@@ -28,7 +28,8 @@ namespace MultiTerminal.Services
                 ? "with no project"
                 : $"for project '{projectLabel}'";
             return $"{helpers} already running {where} (the limit is {limit}). "
-                + "Wait for one to finish, or close one with close_helper, then spawn again. "
+                + "An idle helper still counts until its pane is closed. Close one you no longer need with close_helper "
+                + "(only for helpers you spawned), or ask the Owner, then spawn again. "
                 + "The limit is 'Max helpers at once' in the project's settings or MultiTerminal's Settings. No pane was created.";
         }
 

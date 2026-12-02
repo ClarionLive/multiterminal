@@ -1609,6 +1609,7 @@ namespace MultiTerminal.Docking
             _launchProjectId = projectId;
             _launchSpawnerName = string.IsNullOrWhiteSpace(spawnerName) ? null : spawnerName;
             HelperLimitProjectId = null;   // per launch: the spawn path sets it right after AddNewTerminal
+            StartedFromPhone = false;      // per launch, like HelperLimitProjectId
             _currentProjectId = projectId;
             _currentProjectKnown = true;   // the launch id IS the authoritative answer for where we start
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"terminalRole: '{_terminalRole}' launchProjectId: '{projectId}'");
@@ -3515,6 +3516,14 @@ namespace MultiTerminal.Docking
         /// </summary>
         [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         internal string HelperLimitProjectId { get; set; }
+
+        /// <summary>
+        /// True when the Owner started this pane's CURRENT launch from the phone (ticket 00166111), so it does
+        /// not count toward "Max helpers at once". Set by MainForm.OnSpawnRequested from the gateway route, in
+        /// the same UI-thread call that created the pane; reset by <c>StartTerminal</c>.
+        /// </summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        internal bool StartedFromPhone { get; set; }
 
         /// <summary>
         /// The role this pane's tab shows right now, so the Attention rail's PM tag and the tab's

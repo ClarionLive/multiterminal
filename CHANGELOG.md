@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A project can choose its own Subagent model.** The project settings page has a
   Subagent model beside Model and Helper model. Blank uses the one in Settings.
   It applies the next time a terminal for that project starts. (GitHub #106)
+- **A limit on how many helpers a project runs at once.** Settings has "Max helpers
+  at once" (4 unless you change it), and a project can set its own number. At the
+  limit, `spawn_helper` is refused and no pane opens. Only you can change it, and
+  terminals you start from your phone don't count. (GitHub #107)
 
 ### Fixed
 

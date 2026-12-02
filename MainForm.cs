@@ -1437,7 +1437,10 @@ namespace MultiTerminal
                     throw new InvalidOperationException("SpawnService is null");
                 }
                 _debugLogService?.Trace("InitializeMcpServerAndChatPanel", "Step 18: Setting OnSpawnRequested");
-                _mcpServer.SpawnService.OnSpawnRequested = OnSpawnRequested;
+                _mcpServer.SpawnService.OnSpawnRequested = (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel) =>
+                    OnSpawnRequested(agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel, fromPhone: false);
+                _mcpServer.SpawnService.OnPhoneSpawnRequested = (agentName, workingDir, spawnerName) =>
+                    OnSpawnRequested(agentName, null, workingDir, null, spawnerName, null, null, fromPhone: true);
                 _mcpServer.SpawnService.OnSpawnAgentRequested = OnSpawnAgentRequested;
                 _mcpServer.SpawnService.OnCloseRequested = OnSpawnedPaneCloseRequested;
                 _mcpServer.SpawnService.Jobs.Collected += OnSpawnJobCollected;
@@ -2781,9 +2784,11 @@ namespace MultiTerminal
         {
             // A pane counts against the project it was LIMITED under (a helper in a subfolder or task
             // worktree has no launch project but a limit project), else its launch project.
-            var panes = _gridManager.GetTerminalDocuments()
+            // Contents, not Documents: Documents leaves out a pane floated into its own window (ticket 00166111).
+            // A terminal the Owner started from the phone is not an agent's helper for this count.
+            var panes = _dockPanel.Contents.OfType<TerminalDocument>()
                 .Where(d => !d.IsDisposed)
-                .Select(d => new HelperLimitPolicy.OpenPane(d.LaunchedAsHelper, d.IsTerminalStarted, d.HelperLimitProjectId ?? d.LaunchProjectId, d.LaunchSpawnerName));
+                .Select(d => new HelperLimitPolicy.OpenPane(d.LaunchedAsHelper && !d.StartedFromPhone, d.IsTerminalStarted, d.HelperLimitProjectId ?? d.LaunchProjectId, d.LaunchSpawnerName));
             int open = HelperLimitPolicy.CountOpenHelpers(panes, limitProjectId, spawnerName);
             int limit = ResolveHelperLimit(limitProjectId);
             return HelperLimitPolicy.RefusalOrNull(open, limit, limitProjectName ?? limitProjectId);
@@ -2827,7 +2832,8 @@ namespace MultiTerminal
             string initialPrompt,
             string spawnerName,
             string spawnerDocId,
-            string requestedModel)
+            string requestedModel,
+            bool fromPhone)
         {
             try
             {
@@ -2942,7 +2948,9 @@ namespace MultiTerminal
                             limitProjectName = owner?.Name;
                         }
 
-                        limitRefusal = CheckHelperLimit(limitProjectId, limitProjectName, spawnerName);
+                        // The limit is on agents: the Owner's own phone starts are not refused (ticket 00166111).
+                        if (!fromPhone)
+                            limitRefusal = CheckHelperLimit(limitProjectId, limitProjectName, spawnerName);
                         if (limitRefusal != null)
                             return;
 
@@ -3026,6 +3034,13 @@ namespace MultiTerminal
                             launchKind: Services.PaneLaunchKind.From(kind),
                             yieldFocusToTyping: true,
                             subagentModel: kind == Models.TerminalKind.ClaudeCode ? spawnModel.SubagentModel : null);
+
+                        if (fromPhone && !string.IsNullOrEmpty(resolvedDocId))
+                        {
+                            var phoneDoc = _dockPanel.Contents.OfType<TerminalDocument>().FirstOrDefault(d => d.DocId == resolvedDocId);
+                            if (phoneDoc != null)
+                                phoneDoc.StartedFromPhone = true;
+                        }
 
                         // Record the limit project on the new pane (ticket 6294c8d9) in this same UI-thread
                         // call, so the next spawn's count sees it. Only when it differs from the launch project.
