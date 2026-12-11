@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **MT can make a GitHub fork for you.** When the new-project wizard forks a
+  repository, MT asks in its own window and then makes the fork with the saved
+  account you chose. The account's login stays inside MT, and nothing is made
+  without your yes.
+
 ### Fixed
 
 - **Text MT types into a pane no longer crawls when the pane is in a background

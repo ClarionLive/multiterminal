@@ -1446,6 +1446,12 @@ namespace MultiTerminal
                     _mcpServer.ProjectOpenService.OnOpenRequested = OnProjectOpenRequested;
                     _mcpServer.ProjectOpenService.OnOpenStateRequested = OnProjectOpenStateRequested;
                 }
+                if (_mcpServer.GitHubForkService != null)
+                {
+                    _mcpServer.GitHubForkService.Accounts = () => _sourceControlAccountService?.GetAll();
+                    _mcpServer.GitHubForkService.TokenForAccount = id => _sourceControlAccountService?.GetToken(id);
+                    _mcpServer.GitHubForkService.Confirm = ConfirmForkAsync;
+                }
 
                 // The launch record (task 7d20e94c): one recorder per MT process, on the broker's
                 // database, which is open from here on. Panes are created after this (session restore
@@ -5782,6 +5788,64 @@ namespace MultiTerminal
             var (ran, result) = await Services.UiThreadCall.RunAsync<ProjectOpenOutcome>(
                 work => BeginInvoke(work), () => OpenProjectOnUiThread(projectId), Services.UiThreadCall.DefaultTimeout).ConfigureAwait(false);
             return ran ? result : new ProjectOpenOutcome(ProjectOpenResult.Failed, projectId, Error: "MultiTerminal is busy; try again.");
+        }
+
+        /// <summary>
+        /// Asks the Owner, on the UI thread, whether MT may make this fork (task 5268da3a). True only when they
+        /// pressed "Make the fork"; null when MT could not ask.
+        /// </summary>
+        private async Task<bool?> ConfirmForkAsync(Services.GitHubForkQuestion question, System.Threading.CancellationToken cancel)
+        {
+            if (IsDisposed || !IsHandleCreated)
+                return null;
+
+            var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Dialogs.ForkConfirmDialog window = null;
+            var (ran, _) = await Services.UiThreadCall.RunAsync(
+                work => BeginInvoke(work),
+                () =>
+                {
+                    var shown = new Dialogs.ForkConfirmDialog(question);
+                    window = shown;
+                    shown.FormClosed += (_, _) =>
+                    {
+                        answer.TrySetResult(shown.Approved);
+                        shown.Dispose();
+                    };
+                    // Not modal and not owned: MT stays usable, and a minimized MT does not hide the question.
+                    var area = Screen.FromControl(this).WorkingArea;
+                    shown.Location = new Point(area.Left + (area.Width / 3), area.Top + (area.Height / 3));
+                    shown.Show();
+                    Terminal.NativeMethods.FlashTaskbarUntilForeground(shown.Handle);
+                    return true;
+                },
+                Services.UiThreadCall.DefaultTimeout).ConfigureAwait(false);
+
+            // Not shown in time: a stalled UI thread may still show it, so a close is queued behind that.
+            void CloseWindow()
+            {
+                answer.TrySetResult(false); // a no from here on, even if the UI thread never gets to the close
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (window != null && !window.IsDisposed) window.Close();
+                    }));
+                }
+                catch (InvalidOperationException)
+                {
+                    // MT is closing; the window goes with it.
+                }
+            }
+
+            if (!ran)
+            {
+                CloseWindow();
+                return null;
+            }
+
+            using var stop = cancel.Register(CloseWindow);
+            return await answer.Task.ConfigureAwait(false);
         }
 
         // Launches started by POST /api/projects/{id}/open that have not finished yet (review of PR #103).
