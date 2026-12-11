@@ -1194,7 +1194,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "check_my_context",
-        description: "Check YOUR terminal's live context-window fill (plus rate-limit quota and token usage). Returns contextPct 0–100 — the signal for whether it's a good time to wrap up and clear. At/above the nudge threshold (default 70%, env MULTITERMINAL_CONTEXT_THRESHOLD) you should finish your current step, write continuation notes (update_task_continuation), then call clear_my_context at a clean boundary. Reads the same statusline stats the HUD status bar shows.",
+        description: "Check YOUR terminal's live context-window fill (plus rate-limit quota and token usage). Returns contextPct 0–100 — the signal for whether it's a good time to wrap up and clear. At/above the nudge threshold (default 70%, env MULTITERMINAL_CONTEXT_THRESHOLD) you should answer anything the Owner is waiting on, finish your current step, write continuation notes (update_task_continuation), then call compact_my_context. Reads the same statusline stats the HUD status bar shows.",
         inputSchema: {
           type: "object",
           properties: {
@@ -1211,7 +1211,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "clear_my_context",
-        description: "Clear YOUR OWN context by submitting /clear into your terminal (types '/clear' + Enter). ⚠️ This WIPES the conversation. BEFORE calling: write continuation notes (update_task_continuation) capturing where to resume — SessionStart then rebuilds you from those notes + the session summary. Only call at a clean continuation point YOU chose, never mid-step, and make it the LAST action of your turn. Two-step guard: call once to get a reminder, then again with acknowledge:true to actually clear. Use check_my_context to decide when (≥70% is the nudge threshold). This tool targets your OWN terminal ONLY: agentName defaults to $MULTITERMINAL_NAME, and an explicit agentName that isn't you is REJECTED with an error (omit agentName to self-target). Clearing a DIFFERENT agent is a separate authorized tool, not this one — same self-only standard as compact_my_context. If you have a next step that is NOT on an active task (e.g. your PM said 'clear, then claim card X'), pass it as continueWith: the fresh session gets nothing else of this conversation, and continuation notes are only shown for an active task.",
+        description: "Clear YOUR OWN context by submitting /clear into your terminal (types '/clear' + Enter). ⚠️ This WIPES the conversation. NOT for context nudges: on a nudge use compact_my_context, which keeps a summary of the conversation including the Owner's messages; a clear keeps only what you wrote down. Clear only when the Owner asks for it, or when you are a helper being given an unrelated job. Before acknowledging, list in openOwnerQuestions anything the Owner has asked that you have not answered yet; the clear is refused until that is 'none'. BEFORE calling: write continuation notes (update_task_continuation) capturing where to resume — SessionStart then rebuilds you from those notes + the session summary. Only call at a clean continuation point YOU chose, never mid-step, and make it the LAST action of your turn. Two-step guard: call once to get a reminder, then again with acknowledge:true to actually clear. Use check_my_context to decide when (≥70% is the nudge threshold). This tool targets your OWN terminal ONLY: agentName defaults to $MULTITERMINAL_NAME, and an explicit agentName that isn't you is REJECTED with an error (omit agentName to self-target). Clearing a DIFFERENT agent is a separate authorized tool, not this one — same self-only standard as compact_my_context. If you have a next step that is NOT on an active task (e.g. your PM said 'clear, then claim card X'), pass it as continueWith: the fresh session gets nothing else of this conversation, and continuation notes are only shown for an active task.",
         inputSchema: {
           type: "object",
           properties: {
@@ -1227,12 +1227,16 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               description: "What the fresh session should do next, e.g. 'Claim card 9b57140c (PROMPT designer offset) and code it through; Grace approved it.' MultiTerminal types it into your terminal right after the clear, as part of the first prompt. One line, at most 1500 characters (longer is cut).",
             },
+            openOwnerQuestions: {
+              type: "string",
+              description: "Required with acknowledge:true. Any question or request from the Owner in this conversation that you have not answered yet, or 'none'. A clear would lose them, so the clear is refused unless this is 'none': answer them first, or call compact_my_context instead.",
+            },
           },
         },
       },
       {
         name: "compact_my_context",
-        description: "Compact YOUR OWN context by submitting /compact into your terminal (types '/compact' + Enter). Unlike clear_my_context (which WIPES the conversation), /compact PRESERVES a running summary — use it at a mid-work boundary to reclaim context WITHOUT losing your place and keep going. ⚠️ BEFORE calling: write continuation notes (update_task_continuation) — /compact's auto-summary is LOSSY, so your notes stay the authoritative record of where to resume. Make this the LAST action of your turn (/compact fires at turn end). Single call — no acknowledge needed, /compact is non-destructive (this is the key difference from clear_my_context's two-step guard). When to pick which: compact = mid-work, preserve summary and continue; clear = task-end, full reset. Use check_my_context to decide when (≥70% is the nudge threshold). This tool targets your OWN terminal ONLY: agentName defaults to $MULTITERMINAL_NAME, and an explicit agentName that isn't you is REJECTED with an error (omit agentName to self-target). Compacting a DIFFERENT agent is a separate authorized tool, not this one. Keep focus SHORT (one line, under ~400 characters): terminal input over 500 bytes is split into separate submissions, which breaks /compact. Put the detail in continuation notes, not here. (Legacy clear_my_context retrofits to this self-only standard in 6d406e84.)",
+        description: "Compact YOUR OWN context by submitting /compact into your terminal (types '/compact' + Enter). Unlike clear_my_context (which WIPES the conversation), /compact PRESERVES a running summary — use it at a mid-work boundary to reclaim context WITHOUT losing your place and keep going. ⚠️ BEFORE calling: write continuation notes (update_task_continuation) — /compact's auto-summary is LOSSY, so your notes stay the authoritative record of where to resume. Make this the LAST action of your turn (/compact fires at turn end). Single call — no acknowledge needed, /compact is non-destructive (this is the key difference from clear_my_context's two-step guard). This is the tool for context nudges, mid-task or at a task boundary: it keeps the Owner's messages, which a clear loses. clear_my_context is only for when the Owner asks, or for a helper starting an unrelated job. Use check_my_context to decide when (≥70% is the nudge threshold). This tool targets your OWN terminal ONLY: agentName defaults to $MULTITERMINAL_NAME, and an explicit agentName that isn't you is REJECTED with an error (omit agentName to self-target). Compacting a DIFFERENT agent is a separate authorized tool, not this one. Keep focus SHORT (one line, under ~400 characters): terminal input over 500 bytes is split into separate submissions, which breaks /compact. Put the detail in continuation notes, not here. (Legacy clear_my_context retrofits to this self-only standard in 6d406e84.)",
         inputSchema: {
           type: "object",
           properties: {
@@ -3794,7 +3798,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         ctxText += "\n";
         if (ctx != null) {
           ctxText += ctx >= threshold
-            ? `⚠️ At/over the ${threshold}% nudge threshold — finish your current step, write continuation notes (update_task_continuation), then call clear_my_context at a clean boundary.\n`
+            ? `⚠️ At/over the ${threshold}% nudge threshold — answer anything the Owner is waiting on, finish your current step, write continuation notes (update_task_continuation), then call compact_my_context.\n`
             : `✅ Headroom remaining (nudge threshold ${threshold}%).\n`;
         }
         ctxText += formatClaudeUsage(stats);
@@ -3826,7 +3830,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           return { content: [{ type: "text", text: `clear_my_context targets your OWN terminal only; got '${args.agentName}' but you are '${selfName || "(MULTITERMINAL_NAME unset)"}'. Omit agentName to self-target. Clearing a different agent needs a separate authorized tool, not this one.` }] };
         }
         if (!args.acknowledge) {
-          return { content: [{ type: "text", text: `⚠️ clear_my_context will WIPE your conversation. Before clearing:\n1. Write continuation notes: update_task_continuation (where to resume, current file, next step).\n2. Make sure you're at a clean stopping point (not mid-step).\nThen call clear_my_context again with acknowledge:true — as the LAST action of your turn. SessionStart will rebuild you from your notes + the session summary.` }] };
+          return { content: [{ type: "text", text: `⚠️ clear_my_context will WIPE your conversation. Before clearing:\n1. Write continuation notes: update_task_continuation (where to resume, current file, next step).\n2. Make sure you're at a clean stopping point (not mid-step).\nThen call clear_my_context again with acknowledge:true and openOwnerQuestions ('none', once you have answered the Owner) — as the LAST action of your turn. SessionStart will rebuild you from your notes + the session summary.\nIf this is for a context nudge, call compact_my_context instead: it keeps the Owner's messages.` }] };
+        }
+        // Owner decision 2026-12-09: a PM cleared on a 90% nudge right after closing a ticket and lost the
+        // Owner's unanswered question (a clear keeps only what the agent wrote down). The agent must state
+        // what the Owner is still waiting on; anything but "none" refuses the clear. The tool cannot see the
+        // conversation, so this is a prompt to look, not proof; it is what turns a silent slip into a stop.
+        const clrOpen = typeof args.openOwnerQuestions === "string" ? args.openOwnerQuestions.trim() : "";
+        if (!clrOpen) {
+          return { content: [{ type: "text", text: `⚠️ Not cleared. Pass openOwnerQuestions: anything the Owner has asked you that you have not answered yet, or 'none'. A clear loses the conversation, so check before you wipe it.` }] };
+        }
+        if (!/^(none|no|n\/a|nothing)\.?$/i.test(clrOpen)) {
+          return { content: [{ type: "text", text: `⚠️ Not cleared: the Owner is still waiting on: ${clrOpen}\nAnswer them first. If you need the room now, call compact_my_context instead; it keeps the Owner's messages.` }] };
         }
         // continueWith (ticket cc2e51ff): MT holds it for this pane and types it after the clear, so a brief like
         // "clear, then claim card X" keeps its second half. MT sanitizes it (one line, capped).
