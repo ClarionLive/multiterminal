@@ -616,18 +616,20 @@ namespace MultiTerminal.Tests
             var p = Seed();
             Assert.Null(_db.GetRichProject(p.Id).ClaudeModel);
 
-            var set = _service.Save(UpdateFor(p, ("claudeModel", " fable "), ("claudeHelperModel", "default")));
+            var set = _service.Save(UpdateFor(p, ("claudeModel", " fable "), ("claudeHelperModel", "default"), ("claudeSubagentModel", " haiku ")));
             Assert.True(set.Success, set.Error);
             Assert.True(set.AppliesAtNextLaunch);
             var row = _db.GetRichProject(p.Id);
             Assert.Equal("fable", row.ClaudeModel);
             Assert.Equal("default", row.ClaudeHelperModel);
+            Assert.Equal("haiku", row.ClaudeSubagentModel);
 
-            var cleared = _service.Save(UpdateFor(p, ("claudeModel", ""), ("claudeHelperModel", "  ")));
+            var cleared = _service.Save(UpdateFor(p, ("claudeModel", ""), ("claudeHelperModel", "  "), ("claudeSubagentModel", "")));
             Assert.True(cleared.Success, cleared.Error);
             row = _db.GetRichProject(p.Id);
             Assert.Null(row.ClaudeModel);
             Assert.Null(row.ClaudeHelperModel);
+            Assert.Null(row.ClaudeSubagentModel);
         }
 
         [Theory]
