@@ -631,6 +631,20 @@
                         <TextBlock Foreground="#808080" FontFamily="Segoe UI" FontSize="11"
                                    TextWrapping="Wrap" Margin="0,8,0,0"
                                    Text="Applies to terminals started after you save. Terminals already running keep their model."/>
+                        <TextBlock Text="Max helpers at once"
+                                   Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
+                                   FontWeight="SemiBold" Margin="0,14,0,6"/>
+                        <TextBox x:Name="MaxHelpersText"
+                                 Style="{StaticResource DarkTextBox}"
+                                 Foreground="#FFFFFF"
+                                 Height="28"
+                                 Width="80"
+                                 FontSize="12"
+                                 HorizontalAlignment="Left"
+                                 ToolTip="A whole number from 1 to 32."/>
+                        <TextBlock Foreground="#808080" FontFamily="Segoe UI" FontSize="11"
+                                   TextWrapping="Wrap" Margin="0,8,0,0"
+                                   Text="How many helper terminals one project may run at once. Each is a full Claude session; several building or testing together slow the machine. A project can override this in its settings."/>
                     </StackPanel>
                 </GroupBox>
 
