@@ -1335,6 +1335,32 @@ curl "http://localhost:5050/api/session-lineage/latest?projectPath=H%3A%5CDevLap
   <h4>curl</h4>
   <pre><code>curl http://localhost:5050/api/projects/open-state</code></pre>
 
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/github/fork</code>
+  </div>
+  <p>Fork a GitHub repository into one of the accounts saved in Source Control Accounts. MT shows a
+  window naming the pane that asked, the repository and the account. Nothing is made unless
+  <b>Make the fork</b> is pressed; no answer in three minutes counts as no. MT makes the fork itself
+  with the saved login, which is never returned. The call waits for the answer, so give it at least
+  five minutes. The caller must present its launch nonce in the
+  <code>X-MultiTerminal-Launch-Nonce</code> header. This route is not available through the phone
+  gateway.</p>
+  <h4>Request</h4>
+  <pre><code>{ "login": "my-account", "owner": "octocat", "repo": "Spoon-Knife" }</code></pre>
+  <h4>Response</h4>
+  <pre><code>// 200: the fork is ready
+{ "result": "done", "fullName": "my-account/Spoon-Knife",
+  "url": "https://github.com/my-account/Spoon-Knife", "message": "..." }
+
+// 202: GitHub is still copying it ("result": "copying", same fields)
+
+// 200: not approved, nothing made
+{ "result": "not_approved", "message": "..." }</code></pre>
+  <p><code>400</code> a name is not valid, <code>401</code> no valid launch nonce, <code>404</code>
+  no saved login for that account, <code>502</code> GitHub refused or did not answer,
+  <code>503</code> another fork is being handled or MT's window is not ready. The reason is in
+  <code>detail</code>.</p>
+
   <!-- ================================================================== -->
   <h2 id="team">Team</h2>
   <!-- ================================================================== -->
