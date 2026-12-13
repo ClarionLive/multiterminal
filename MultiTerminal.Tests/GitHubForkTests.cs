@@ -205,7 +205,11 @@ namespace MultiTerminal.Tests
                 return answer.Task;
             };
             var first = service.ForkAsync("Alice", "me", "octocat", "Spoon-Knife");
-            Assert.Equal(GitHubForkStatus.Busy, (await service.ForkAsync("Bob", "me", "octocat", "Spoon-Knife")).Status);
+            // Bounded: with the one-at-a-time guard gone, the second request would wait on the same
+            // unanswered question forever, and an awaited hang gives no verdict at all.
+            var second = service.ForkAsync("Bob", "me", "octocat", "Spoon-Knife");
+            Assert.Same(second, await Task.WhenAny(second, Task.Delay(5000)));
+            Assert.Equal(GitHubForkStatus.Busy, (await second).Status);
             Assert.Equal(1, asked);
             answer.SetResult(false);
             Assert.Equal(GitHubForkStatus.NotApproved, (await first).Status);
