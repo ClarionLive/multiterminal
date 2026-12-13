@@ -2562,9 +2562,11 @@ namespace MultiTerminal
             // register_terminal request wait for a UI thread that is busy right after startup, when
             // most terminals register (measured 2026-12-11: 11.7 s for the first one). The router runs
             // snapshot, resolve and commit together whenever the step runs, so deferring it keeps
-            // 5e1dea4c's guarantee; posts run in order, and a closing form drops the step.
+            // 5e1dea4c's guarantee; posts run in order. PostRegistrationStep catches and logs what the
+            // step throws (the synchronous Invoke used to hand that back to the broker's RaiseSafe)
+            // and logs a step it cannot post.
             TerminalRegistrationRouter.Route(
-                PostUi,
+                step => PostRegistrationStep(e.Name, step),
                 () => _dockPanel.Documents.OfType<TerminalDocument>().ToList(),
                 d => new PaneIdentity(d.DocId, d.OriginalAgentName, d.CustomTitle, d.LaunchNonce),
                 e.Name, e.DocId, e.LaunchNonce,
@@ -2580,12 +2582,42 @@ namespace MultiTerminal
             _debugLogService?.Info("MainForm", $"Terminal registered: {e.Name}, seeded initial activity");
         }
 
-        private void RunOnUiThreadSync(Action action)
+        /// <summary>
+        /// Posts a registration's binding step to the UI thread (task cd0c3383). An exception in the step is
+        /// logged, not left to the WinForms ThreadException dialog: posted work has no caller to rethrow to.
+        /// A step that cannot be posted (no handle yet, or the form is closing) is logged by name; the
+        /// terminal's next registration binds it.
+        /// </summary>
+        private void PostRegistrationStep(string name, Action step)
         {
-            if (InvokeRequired)
-                Invoke(action);
-            else
-                action();
+            void Run()
+            {
+                try
+                {
+                    step();
+                }
+#pragma warning disable CA1031 // Posted UI work: any failure is logged; the terminal still works over its channel or inbox.
+                catch (Exception ex)
+#pragma warning restore CA1031
+                {
+                    _debugLogService?.Error("MainForm", $"Registration binding for '{name}' failed: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
+            try
+            {
+                if (!IsDisposed && !Disposing && IsHandleCreated)
+                {
+                    BeginInvoke(new Action(Run));
+                    return;
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                // The handle went away between the check and the post; logged below.
+            }
+
+            _debugLogService?.Warning("MainForm", $"Registration binding for '{name}' not posted: the window is not ready or is closing. Its next registration binds it.");
         }
 
         /// <summary>
