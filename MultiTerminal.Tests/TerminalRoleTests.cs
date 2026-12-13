@@ -92,6 +92,48 @@ namespace MultiTerminal.Tests
         }
 
         [Theory]
+        [InlineData(null, null)]
+        [InlineData(SomeProject, null)]
+        [InlineData(SomeProject, "Diana")]
+        public void A_monitor_launch_is_a_monitor_whatever_else_it_carries(string projectId, string spawner)
+        {
+            // Home's "Launch Monitor" passes no project today, so only the first row is a real route.
+            // The others are here because "no caller does that" is a fact about today's callers: a
+            // monitor started on a project must not silently become the project's manager.
+            Assert.Equal(TerminalRole.Monitor,
+                TerminalRoles.Resolve(projectId, spawner, TerminalLaunchKind.Monitor));
+        }
+
+        [Fact]
+        public void A_monitor_is_never_given_the_PM_role()
+        {
+            // The label and the launch variable move together: were Monitor cosmetic, this launch would
+            // print "(Monitor)" while the session-start hook handed the same terminal the PM role.
+            Assert.False(TerminalRoles.IsProjectManager(SomeProject, null, TerminalLaunchKind.Monitor));
+            Assert.Equal(
+                ConPtyTerminal.BuildProjectPmEnvAssignment(null, null),                                   // no project: cleared
+                ConPtyTerminal.BuildProjectPmEnvAssignment(SomeProject, null, TerminalLaunchKind.Monitor));
+        }
+
+        [Fact]
+        public void The_monitor_tab_reads_Monitor_after_the_project()
+        {
+            Assert.Equal("Watcher (Monitor)",
+                TerminalDocument.ComposeTabTitle("Watcher", null, TerminalRole.Monitor));
+            Assert.Equal("Watcher - CA Debugger (Monitor)",
+                TerminalDocument.ComposeTabTitle("Watcher", "CA Debugger", TerminalRole.Monitor));
+        }
+
+        [Fact]
+        public void An_ordinary_launch_is_unaffected_by_the_new_input()
+        {
+            // The default must leave every existing route exactly where ad7f6721 left it.
+            Assert.Equal(TerminalRoles.Resolve(SomeProject, null), TerminalRoles.Resolve(SomeProject, null, TerminalLaunchKind.Normal));
+            Assert.Equal(TerminalRoles.Resolve(SomeProject, "Diana"), TerminalRoles.Resolve(SomeProject, "Diana", TerminalLaunchKind.Normal));
+            Assert.Equal(TerminalRoles.Resolve(null, null), TerminalRoles.Resolve(null, null, TerminalLaunchKind.Normal));
+        }
+
+        [Theory]
         [InlineData("Unassigned")]
         [InlineData("unassigned")]
         public void An_unassigned_team_lead_shows_only_the_project(string placeholder)
@@ -139,17 +181,23 @@ namespace MultiTerminal.Tests
         {
             string[] projects = { null, "", SomeProject };
             string[] spawners = { null, "", "Diana", "ClaudeRemote" };
+            // a54d93bd added a third input; the fact ITERATES it rather than being replaced, so the
+            // combinations it used to cover are still covered.
+            TerminalLaunchKind[] kinds = { TerminalLaunchKind.Normal, TerminalLaunchKind.Monitor };
 
             foreach (var projectId in projects)
             {
                 foreach (var spawner in spawners)
                 {
-                    bool envSaysPm = ConPtyTerminal.BuildProjectPmEnvAssignment(projectId, spawner) == PmSet;
-                    bool tabSaysPm = TerminalRoles.Resolve(projectId, spawner) == TerminalRole.ProjectManager;
+                    foreach (var kind in kinds)
+                    {
+                        bool envSaysPm = ConPtyTerminal.BuildProjectPmEnvAssignment(projectId, spawner, kind) == PmSet;
+                        bool tabSaysPm = TerminalRoles.Resolve(projectId, spawner, kind) == TerminalRole.ProjectManager;
 
-                    Assert.True(envSaysPm == tabSaysPm,
-                        $"projectId='{projectId ?? "null"}' spawner='{spawner ?? "null"}': " +
-                        $"launch variable says PM={envSaysPm} but the tab says PM={tabSaysPm}.");
+                        Assert.True(envSaysPm == tabSaysPm,
+                            $"projectId='{projectId ?? "null"}' spawner='{spawner ?? "null"}' kind={kind}: " +
+                            $"launch variable says PM={envSaysPm} but the tab says PM={tabSaysPm}.");
+                    }
                 }
             }
         }

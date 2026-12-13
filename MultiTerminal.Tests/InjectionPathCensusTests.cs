@@ -108,6 +108,7 @@ namespace MultiTerminal.Tests
                 "ProcessNextMessage",             // message-injection fallback (tier 3)
                 "OnStartScreenNewProject",        // /new-project onboarding
                 "OnTaskDroppedOnTerminal",        // drag a card onto a pane
+                "OnStartScreenLaunchMonitor",     // /monitor-agents onboarding (task a54d93bd)
             };
 
             // The ONE legitimate call outside MainForm: TerminalDocument's passthrough to the control.

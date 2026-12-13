@@ -5152,6 +5152,7 @@ namespace MultiTerminal
             doc.ProjectLaunched += OnStartScreenProjectLaunched;
             doc.StartScreenOpenPowerShellRequested += OnStartScreenOpenPowerShell;
             doc.StartScreenJustClaudeRequested += OnStartScreenJustClaude;
+            doc.StartScreenLaunchMonitorRequested += OnStartScreenLaunchMonitor;
             doc.StartScreenNewProjectRequested += OnStartScreenNewProject;
             doc.StartScreenProjectDeleteRequested += OnStartScreenProjectDeleteRequested;
             doc.ProjectSettingsRequested += (s, projectId) => OpenProjectSettings(projectId);
@@ -7010,6 +7011,134 @@ namespace MultiTerminal
                 _debugLogService?.Error("StartScreen", $"OnStartScreenJustClaude error: {ex.Message}");
                 doc.ShowStartScreen();
                 MessageBox.Show($"Failed to launch Claude: {ex.Message}", "Launch Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        /// <summary>
+        /// Handles "Launch Monitor" from the start screen (task a54d93bd): a terminal whose job is to
+        /// WATCH other terminals and report to the Owner, never to touch their work.
+        ///
+        /// <para>Deliberately the Just Claude launch — same identity/folder picker, no project — with two
+        /// differences: the launch is tagged <see cref="Terminal.TerminalLaunchKind.Monitor"/> so the tab
+        /// reads "(Monitor)" and the PM role is withheld, and <c>/monitor-agents</c> is injected once
+        /// Claude Code is up, the way the New Project flow injects <c>/new-project</c>.</para>
+        ///
+        /// <para>No project is passed, and no target picker is shown. WHO to watch and WHAT to report is
+        /// the first thing the skill settles in chat: the second half of that is a sentence, not a
+        /// checkbox list, and getting it wrong is what turns twenty rounds of monitoring into noise.</para>
+        /// </summary>
+        private void OnStartScreenLaunchMonitor(object sender, EventArgs e)
+        {
+            if (sender is not TerminalDocument doc) return;
+
+            try
+            {
+                var launch = Services.LaunchCommandBuilder.BuildClaudeCommand(null);
+
+                string defaultFolder = _settings?.GetDefaultWorkingDirectory() ?? launch.WorkingDirectory;
+                var recentFolders = _settings?.GetRecentDirectories() ?? new List<string>();
+
+                // The same picker as Just Claude, Claude profile choice included.
+                var identities = GetAvailableIdentities(defaultFolder);
+                using var picker = new Dialogs.IdentityPickerDialog(
+                    null, identities, _currentTheme,
+                    isSelectionMode: true,
+                    defaultFolder: defaultFolder,
+                    recentFolders: recentFolders,
+                    claudeProfileNames: GetClaudeProfileNamesForPicker(),
+                    describeProfileChoice: DescribeClaudeProfileChoice,
+                    profileHint: DescribeClaudeProfileHint);
+
+                if (picker.ShowDialog(this) != DialogResult.OK)
+                    return; // User cancelled
+
+                // "Unassigned" gets its own unique, non-team name exactly as in Just Claude, and fails
+                // closed without the reserved-name census.
+                HashSet<string> reserved = null;
+                if (Services.JustClaudeLaunchIdentity.IsDefaultChoice(picker.SelectedIdentity)
+                    && !TryTakeJustClaudeReservedNames(identities, out reserved, out string censusError))
+                {
+                    doc.ShowStartScreen();
+                    ShowReservedCensusFailed(censusError);
+                    return;
+                }
+
+                var identity = Services.JustClaudeLaunchIdentity.FromPickerSelection(picker.SelectedIdentity, doc.DocId, reserved);
+                string workingDir = picker.SelectedFolder ?? defaultFolder;
+                bool isTeamLead = identity.IsTeamLead;
+
+                _settings?.AddRecentDirectory(workingDir);
+
+                // A folder owned by a registered project runs under that project's Claude profile
+                // (ticket c8ee0eec); a refusal leaves the pane on its start screen.
+                if (!TryGetLaunchClaudeProfile(null, workingDir, $"Monitor in '{workingDir}'", out var claudeProfile,
+                        requestedProfileName: picker.SelectedClaudeProfileName))
+                {
+                    return;
+                }
+
+                if (!Services.JustClaudeLaunchIdentity.TryRegister(
+                        identity,
+                        (string requested, out string resolved, out string error) =>
+                            TryRegisterProjectIdentity(doc.DocId, requested, doc.LaunchNonce, out resolved, out error),
+                        named => _mcpServer?.Broker != null
+                            ? PreRegisterTerminalWithName(doc.DocId, named, isTeamLead, launchNonce: doc.LaunchNonce)
+                            : named,
+                        out string terminalName,
+                        out string refusal))
+                {
+                    doc.ShowStartScreen();
+                    ShowProjectIdentityRefused(identity.TerminalName, refusal);
+                    return;
+                }
+
+                // A monitor reads OTHER agents' work and must not adopt a task worktree of its own, so
+                // the picker's folder is used as chosen: no ResolveSpawnDir, unlike Just Claude.
+                // Always a quiet start, so the session-start menu never opens and /monitor-agents (below)
+                // is the only thing typed, as with New Project (GitHub #91).
+                var monitorModel = DecideLaunchClaudeModel(ClaudeModelRole.ProjectPane, null, workingDir, null, $"Monitor in '{workingDir}'");
+                string monitorCommand = WithLaunchExtraArgs(
+                    Services.LaunchCommandBuilder.WithModel(launch.AutoRunCommand, monitorModel.Model), null, workingDir, terminalName, $"Monitor in '{workingDir}'");
+                doc.StartTerminal(workingDir, terminalName, monitorCommand, isTeamLead: isTeamLead, claudeProfile: claudeProfile,
+                    launchKind: Services.PaneLaunchKind.Claude, launchQuietStart: true, subagentModel: monitorModel.SubagentModel,
+                    purpose: Terminal.TerminalLaunchKind.Monitor);
+
+                // Claude Code only: inject /monitor-agents once the CLI is up, mirroring the New Project
+                // flow. A one-shot handler, unsubscribed on first fire, so a later restart of the same
+                // pane does not re-inject.
+                //
+                // This joins the UNSERIALIZED injection path (task f420feeb): InjectInputAsync writes
+                // straight to ConPTY with no ordering against typed input. Accepted here for the same
+                // reason as /new-project — the pane was just created by this very handler, so nobody is
+                // typing into it yet. Registered in InjectionPathCensusTests, which fails until a new
+                // caller is listed; that failure is how this comment came to be written.
+                EventHandler monitorSkillHandler = null;
+                monitorSkillHandler = async (s, ev) =>
+                {
+                    doc.ClaudeCodeDetected -= monitorSkillHandler;
+
+                    await Task.Delay(3000);   // let the standard "initializing..." injection settle
+                    _debugLogService?.Trace("MainForm", "Monitor flow: injecting /monitor-agents");
+
+                    bool injected = await doc.InjectInputAsync("/monitor-agents");
+                    if (!injected)
+                    {
+                        _debugLogService?.Error("MainForm", "/monitor-agents JS injection failed, trying direct write");
+                        try { doc.Terminal.Write("/monitor-agents\r"); }
+                        catch (Exception ex) { _debugLogService?.Error("MainForm", $"/monitor-agents fallback failed: {ex.Message}"); }
+                    }
+                };
+                doc.ClaudeCodeDetected += monitorSkillHandler;
+
+                doc.Activate();
+                doc.FocusTerminal();
+                _lastActiveTerminal = doc;
+            }
+            catch (Exception ex)
+            {
+                _debugLogService?.Error("StartScreen", $"OnStartScreenLaunchMonitor error: {ex.Message}");
+                doc.ShowStartScreen();
+                MessageBox.Show($"Failed to launch the monitor: {ex.Message}", "Launch Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 

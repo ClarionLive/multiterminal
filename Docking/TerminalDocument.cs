@@ -409,6 +409,9 @@ namespace MultiTerminal.Docking
         /// </summary>
         public event EventHandler StartScreenJustClaudeRequested;
 
+        /// <summary>Home's "Launch Monitor" (task a54d93bd), forwarded to MainForm.</summary>
+        public event EventHandler StartScreenLaunchMonitorRequested;
+
         /// <summary>
         /// Forwarded from StartScreenControl: user clicked a project card's trash button.
         /// Carries the project ID. MainForm confirms and runs the canonical broker delete,
@@ -1262,6 +1265,7 @@ namespace MultiTerminal.Docking
             _startScreen.OpenPowerShellRequested += (s, e) => StartScreenOpenPowerShellRequested?.Invoke(this, e);
             _startScreen.NewProjectRequested += (s, e) => StartScreenNewProjectRequested?.Invoke(this, e);
             _startScreen.JustClaudeRequested += (s, e) => StartScreenJustClaudeRequested?.Invoke(this, e);
+            _startScreen.LaunchMonitorRequested += (s, e) => StartScreenLaunchMonitorRequested?.Invoke(this, e);
             _startScreen.ProjectDeleteRequested += (s, id) => StartScreenProjectDeleteRequested?.Invoke(this, id);
             _startScreen.ProjectSettingsRequested += (s, id) => ProjectSettingsRequested?.Invoke(this, id);
             Controls.Add(_startScreen);
@@ -1587,7 +1591,8 @@ namespace MultiTerminal.Docking
         /// <param name="launchKind">The <see cref="PaneLaunchKind"/> of this launch, for the launch record, when the caller knows it (pipeline Run 1, task 7d20e94c). Null derives it from <paramref name="autoRunCommand"/>.</param>
         /// <param name="launchQuietStart">Quiet start whatever the project says ("Just Claude", ticket ae3d0193). A helper is still never quiet.</param>
         /// <param name="subagentModel">The model for CLAUDE_CODE_SUBAGENT_MODEL (ticket b0d2f090), from <see cref="MultiTerminal.Services.ClaudeModelLaunchPolicy"/>; null sets none. Reset on every launch.</param>
-        public void StartTerminal(string workingDirectory = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string quietStartProjectId = null, MultiTerminal.Models.ClaudeProfile claudeProfile = null, string resumeSessionId = null, string launchKind = null, bool launchQuietStart = false, string subagentModel = null)
+        /// <param name="purpose">What this launch is FOR when project and spawner do not say it: Home's "Launch Monitor" (task a54d93bd). Normal for every other launch.</param>
+        public void StartTerminal(string workingDirectory = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string quietStartProjectId = null, MultiTerminal.Models.ClaudeProfile claudeProfile = null, string resumeSessionId = null, string launchKind = null, bool launchQuietStart = false, string subagentModel = null, MultiTerminal.Terminal.TerminalLaunchKind purpose = MultiTerminal.Terminal.TerminalLaunchKind.Normal)
         {
             // Per launch, like the role below: a reused pane must not keep the last launch's profile.
             _launchClaudeProfile = new MultiTerminal.Services.ClaudePaneProfile(
@@ -1605,7 +1610,7 @@ namespace MultiTerminal.Docking
 
             // The tab's role label, from the SAME resolver that decides MULTITERMINAL_PROJECT_PM for this
             // launch (task ad7f6721) — so a tab can never advertise a role the session-start hook withheld.
-            _terminalRole = MultiTerminal.Terminal.TerminalRoles.Resolve(projectId, spawnerName);
+            _terminalRole = MultiTerminal.Terminal.TerminalRoles.Resolve(projectId, spawnerName, purpose);
             _launchProjectId = projectId;
             _currentProjectId = projectId;
             _currentProjectKnown = true;   // the launch id IS the authoritative answer for where we start
@@ -1712,7 +1717,7 @@ namespace MultiTerminal.Docking
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"Calling _terminal.Start...");
             try
             {
-                _terminal.Start(workingDirectory, _docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, _launch.LaunchNonce, claudeProfile);
+                _terminal.Start(workingDirectory, _docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, _launch.LaunchNonce, claudeProfile, purpose);
             }
             catch
             {
