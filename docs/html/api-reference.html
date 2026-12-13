@@ -2699,6 +2699,11 @@ ws.onmessage = (e) => { /* handle terminal output */ };</code></pre>
   </div>
 
   <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/spawn/terminal/ready-to-close</code>
+    <p>A helper says it is ready to be closed during a graceful <code>close_helper</code> (task 7d977b9f). The helper proves its own pane with its launch nonce, so no other pane can answer for it. <code>acknowledged</code> is false when no graceful close of that pane is waiting.</p>
+  </div>
+
+  <div class="endpoint-block">
     <span class="method get">GET</span> <code>/api/tasks/active/{agentName}</code>
   </div>
 
