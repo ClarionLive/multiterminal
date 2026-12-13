@@ -2796,11 +2796,12 @@ namespace MultiTerminal
             string initialPrompt,
             string spawnerName,
             string spawnerDocId,
-            string requestedModel)
+            string requestedModel,
+            string helperWorktreePath)
         {
             try
             {
-                _debugLogService?.Info("MainForm", $"Spawn requested: {agentName} ({agentType}) in {workingDir}");
+                _debugLogService?.Info("MainForm", $"Spawn requested: {agentName} ({agentType}) in {workingDir}{(helperWorktreePath == null ? string.Empty : $", worktree {helperWorktreePath}")}");
 
                 // A model name from the spawner goes onto a command line (ticket b0d2f090): refuse an invalid one
                 // before anything is created, whatever route the request came by.
@@ -2968,7 +2969,8 @@ namespace MultiTerminal
                             onClaudeProfileRefused: refusal => profileRefusal = refusal,
                             launchKind: Services.PaneLaunchKind.From(kind),
                             yieldFocusToTyping: true,
-                            subagentModel: kind == Models.TerminalKind.ClaudeCode ? spawnModel.SubagentModel : null);
+                            subagentModel: kind == Models.TerminalKind.ClaudeCode ? spawnModel.SubagentModel : null,
+                            helperWorktreePath: helperWorktreePath);
 
                         // Task 7d20e94c: the helper's launch row points at the launch its PROVEN spawner
                         // pane is running (spawnerDocId comes from the caller's launch nonce, never from
@@ -4863,7 +4865,7 @@ namespace MultiTerminal
         /// behalf (spawn_helper, helpers resumed with their PM). Focus then stays in the pane the Owner is
         /// typing in (<see cref="Services.PaneFocusGuard.ShouldKeepFocus"/>).</para>
         /// </summary>
-        public (string Name, string DocId) AddNewTerminal(string workingDirectory = null, float? fontSize = null, bool forceTabMode = false, string identityName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, bool atomicIdentityUniqueness = false, bool failClosedIdentity = false, Models.ClaudeProfile decidedClaudeProfile = null, string inheritedClaudeProfileName = null, Action<string> onClaudeProfileRefused = null, string resumeSessionId = null, bool pinWorkingDirectory = false, string launchKind = null, bool yieldFocusToTyping = false, string subagentModel = null)
+        public (string Name, string DocId) AddNewTerminal(string workingDirectory = null, float? fontSize = null, bool forceTabMode = false, string identityName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, bool atomicIdentityUniqueness = false, bool failClosedIdentity = false, Models.ClaudeProfile decidedClaudeProfile = null, string inheritedClaudeProfileName = null, Action<string> onClaudeProfileRefused = null, string resumeSessionId = null, bool pinWorkingDirectory = false, string launchKind = null, bool yieldFocusToTyping = false, string subagentModel = null, string helperWorktreePath = null)
         {
             _debugLogService?.Trace("AddNewTerminal", "===== START =====");
 
@@ -5062,8 +5064,17 @@ namespace MultiTerminal
                 // 28d71d14): the name's active task may belong to an older agent of the same name in
                 // another repo, and must not move this launch there. A launch with no folder still
                 // follows the task.
+                //
+                // A spawned helper given its own worktree (task dbb3165a) starts INSIDE it instead: the spawner
+                // chose that tree, and it wins over whatever task the name happens to own. A helper's worktree
+                // is removed by its PM after the helper is closed, not by a task-done prune.
                 string taskWorktreePath = null;
-                if (!pinWorkingDirectory)
+                if (!string.IsNullOrEmpty(helperWorktreePath))
+                {
+                    dir = helperWorktreePath;
+                    taskWorktreePath = helperWorktreePath;
+                }
+                else if (!pinWorkingDirectory)
                     dir = ResolveSpawnDir(terminalName, dir, out taskWorktreePath, explicitTargetDir: workingDirectory);
 
                 _debugLogService?.Trace("AddNewTerminal", $"Starting terminal...");
@@ -9310,6 +9321,8 @@ namespace MultiTerminal
             // SPAWNER keeps no power over the helpers it spawned (task 7f389704, pipeline Run 1).
             _mcpServer?.SpawnService?.Panes.Forget(doc.DocId);
             _mcpServer?.SpawnService?.Panes.ForgetSpawner(doc.DocId);
+            _mcpServer?.SpawnService?.HelperWorktrees.Forget(doc.DocId);
+            _mcpServer?.SpawnService?.BlockUsage.Forget(doc.DocId);
 
             // The Owner closed the pane (task 7d20e94c). A close_helper close already ended the launch
             // first, and nothing is written once MT is shutting down.

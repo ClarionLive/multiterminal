@@ -125,7 +125,7 @@ namespace MultiTerminal.Tests
             var captured = new Captured();
             var service = new SpawnService
             {
-                OnSpawnRequested = (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel) =>
+                OnSpawnRequested = (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel, _) =>
                 {
                     captured.Reached = true;
                     return Task.FromResult((true, "doc-9", (string)null, agentName + "-2"));
@@ -203,7 +203,7 @@ namespace MultiTerminal.Tests
             var captured = new Captured();
             var service = new SpawnService
             {
-                OnSpawnRequested = (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel) =>
+                OnSpawnRequested = (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel, _) =>
                 {
                     captured.SpawnerName = spawnerName;
                     captured.InitialPrompt = initialPrompt;

@@ -70,6 +70,12 @@ paths:
 | `project_prompts` | project_id, prompt_type, prompt_text, display_order | Stored prompts |
 | `project_skills` | project_id, skill_name, is_enabled | Skills enabled per project |
 
+## BriefBlockStore.cs Tables (same multiterminal.db file)
+
+| Table | Key Columns | Purpose |
+|-------|-------------|---------|
+| `brief_blocks` | project_id, name, version (PK all three), content, created_by, created_at | Named brief blocks a PM references from spawn_helper jobs as `{{block:name}}` (task 744d5641). Append-only: every save is a new version, so a helper's record of what it was told never changes |
+
 ## Data Storage Patterns
 
 - Checklists: JSON array in `checklist_json` -> `[{"item":"...","status":"pending|coding|testing|done","notes":[...],"dependsOn":[0,1],"gloss":{"what":"...","why":"...","without":"..."}}]`

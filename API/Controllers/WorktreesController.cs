@@ -18,10 +18,12 @@ namespace MultiTerminal.API.Controllers
     public class WorktreesController : ControllerBase
     {
         private readonly MessageBroker _broker;
+        private readonly SpawnService _spawnService;
 
-        public WorktreesController(MessageBroker broker)
+        public WorktreesController(MessageBroker broker, SpawnService spawnService = null)
         {
             _broker = broker;
+            _spawnService = spawnService;
         }
 
         /// <summary>
@@ -51,6 +53,40 @@ namespace MultiTerminal.API.Controllers
             var activeTask = _broker.ResolveActiveTaskForAgent(agentName, projectId);
             if (activeTask == null)
             {
+                // A helper spawned into its own worktree (task dbb3165a) has no active task, but it does have
+                // a worktree, and saying "none" would be a plausible wrong answer (pipeline Run 1, cross-model
+                // adversary). Looked up by the CONNECTED pane's DocId, so a later pane reusing the name does
+                // not inherit it. An active task, when there is one, still wins above.
+                //
+                // Project scope holds here too (pipeline Run 2, debugger + Codex): when projectId is given, the
+                // worktree is reported only if it belongs to that project's repository, either inside the
+                // project's path or with the project inside its repo. An unknown project matches nothing.
+                var pane = _broker.GetTerminal(agentName);
+                var helperWorktree = _spawnService?.HelperWorktrees.Get(pane?.DocId);
+                if (helperWorktree != null && !string.IsNullOrEmpty(projectId))
+                {
+                    string projectPath = _broker.GetProjectsList()?.Find(p => string.Equals(p.Id, projectId, StringComparison.Ordinal))?.Path;
+                    bool inProject = !string.IsNullOrEmpty(projectPath)
+                        && (MultiTerminal.Services.LaunchCommandBuilder.IsWithinRepo(helperWorktree.WorktreePath, projectPath)
+                            || MultiTerminal.Services.LaunchCommandBuilder.IsWithinRepo(projectPath, helperWorktree.RepoRoot));
+                    if (!inProject)
+                        helperWorktree = null;
+                }
+
+                if (helperWorktree != null)
+                {
+                    return Ok(new
+                    {
+                        agentName,
+                        taskId = (string)null,
+                        taskTitle = (string)null,
+                        worktreePath = helperWorktree.WorktreePath,
+                        repoRoot = helperWorktree.RepoRoot,
+                        branchName = helperWorktree.Branch,
+                        message = "Spawned-helper worktree: this helper was started in it by spawn_helper and has no active task.",
+                    });
+                }
+
                 // Out of scope (or genuinely no active task). Return the "no active worktree"
                 // no-op response — a null worktreePath is the auto-cd protocol's no-op signal.
                 // When an UNSCOPED resolve WOULD have found a task, note the cross-project

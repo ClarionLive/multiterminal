@@ -330,6 +330,18 @@ async function resolveProjectId() {
   return (await resolveProjectScope()).id;
 }
 
+// The project a brief-block tool acts on (task 744d5641): args.projectId, else the caller's own. On failure,
+// errorText says why, including the scope resolver's reason, so the three tools cannot drift apart.
+async function briefBlockProject(args) {
+  if (args.projectId) return { projectId: args.projectId, errorText: null };
+  const scope = await resolveProjectScope();
+  if (scope.id) return { projectId: scope.id, errorText: null };
+  return {
+    projectId: null,
+    errorText: `❌ No project: this terminal's project could not be resolved${scope.reason ? ` (${scope.reason})` : ""}. Pass projectId.`,
+  };
+}
+
 // Shared scope resolution for the project-first task-surfacing tools.
 // args.projectId: "all" -> explicit global view; any other value -> explicit project; omitted ->
 // the terminal's resolved scope. Returns { projectId, degradedText } — when degradedText is set the
@@ -1164,7 +1176,27 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             initialPrompt: {
               type: "string",
-              description: "The helper's job. Handed over as ONE prompt that the helper collects itself (get_my_spawn_job) within seconds of booting; the 120s elsewhere is the give-up bound, not the expected wait. Line breaks are kept. Optional — without it the helper boots and waits, idle, for someone to tell it what to do.",
+              description: "The helper's job. Handed over as ONE prompt that the helper collects itself (get_my_spawn_job) within seconds of booting; the 120s elsewhere is the give-up bound, not the expected wait. Line breaks are kept. Optional — without it the helper boots and waits, idle, for someone to tell it what to do. May contain {{block:name}} / {{block:name@N}} references to saved brief blocks (save_brief_block): they are replaced with the block text at spawn, an unknown block refuses the spawn, and the expanded job may be up to 64,000 chars (the text you type is still capped at 16,000).",
+            },
+            briefProjectId: {
+              type: "string",
+              description: "Optional: the project whose brief blocks the {{block:...}} references name. When given, it is used even if projectId names a different project (projectId then only sets where the helper starts). Omitted: projectId if given, else your terminal's project.",
+            },
+            branch: {
+              type: "string",
+              description: "Optional: give the helper its OWN git worktree on this branch, e.g. \"task/w5-s\". MultiTerminal creates the worktree under <repo>/.claude/worktrees/ (or reuses one that is ALREADY ON this branch; any other existing tree is refused), and the helper starts with its cwd inside it and MULTITERMINAL_TASK_WORKTREE set to it; get_active_worktree also reports it for the helper. The repository comes from workingDir or projectId, one of which is then required. Nothing is ever removed: after merging the branch, remove the worktree yourself (git worktree remove).",
+            },
+            worktree: {
+              type: "string",
+              description: "Optional worktree NAME (one segment, no slashes) under .claude/worktrees/. Defaults to the branch's last segment (\"task/w5-s\" -> \"w5-s\"). Requires branch.",
+            },
+            worktreePath: {
+              type: "string",
+              description: "Optional alternative to worktree: the full path. Accepted only when it is exactly <repo>/.claude/worktrees/<name>; any other path is refused, never moved. Requires branch.",
+            },
+            baseRef: {
+              type: "string",
+              description: "Optional commit, tag or branch a NEW branch starts at, e.g. \"ef3b7ff\". Default: the main checkout's current branch. If the branch already exists, baseRef is a check instead: the spawn is refused unless the branch contains it. Requires branch.",
             },
           },
           required: ["agentName", "spawnerName"],
@@ -1180,7 +1212,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "close_helper",
-        description: "Close the pane of a HELPER YOU SPAWNED with spawn_helper, when its work is done. The pane closes exactly as if the Owner clicked its tab's X: the helper's process is ended immediately, with no chance to finish or save, so first make sure it has reported back and committed anything it was asked to keep.\n\nOnly the pane that spawned a helper can close it. MultiTerminal checks this by your pane's MULTITERMINAL_LAUNCH_NONCE, not by any name you pass, so you cannot close another agent's helper, a terminal the Owner opened, or yourself. Helpers spawned before MultiTerminal last restarted, or spawned from the phone app, cannot be closed this way; ask the Owner. The answer for a helper you did not spawn is the same as for one that does not exist.",
+        description: "Close the pane of a HELPER YOU SPAWNED with spawn_helper, when its work is done. The pane closes exactly as if the Owner clicked its tab's X: the helper's process is ended immediately, with no chance to finish or save, so first make sure it has reported back and committed anything it was asked to keep, OR pass graceful:true to let it finish its turn first.\n\nOnly the pane that spawned a helper can close it. MultiTerminal checks this by your pane's MULTITERMINAL_LAUNCH_NONCE, not by any name you pass, so you cannot close another agent's helper, a terminal the Owner opened, or yourself. Helpers spawned before MultiTerminal last restarted, or spawned from the phone app, cannot be closed this way; ask the Owner. The answer for a helper you did not spawn is the same as for one that does not exist.",
         inputSchema: {
           type: "object",
           properties: {
@@ -1188,8 +1220,62 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               type: "string",
               description: "The helper's name as spawn_helper returned it (terminalName), e.g. \"Bob\" or \"Bob-2\".",
             },
+            graceful: {
+              type: "boolean",
+              description: "Give the helper a chance to finish first. MultiTerminal messages it that it is being closed (finish the step, save what it needs, then call ready_to_close), then closes when it calls ready_to_close, when its turn ends, or at timeoutSec, whichever comes first. The result says which (acknowledged / turn_ended / timed_out; or disconnected if its session ends meanwhile). A helper that was busy when told gets its current turn AND the next one. If the wait runs out while the helper is waiting on the Owner (a question or permission prompt), it is NOT closed and the call fails saying so, since closing would lose the question. This call waits that long. Default false: close at once.",
+            },
+            timeoutSec: {
+              type: "number",
+              description: "Longest graceful wait in seconds. Default 60, clamped to 5..600. Ignored unless graceful is true.",
+            },
           },
           required: ["terminalName"],
+        },
+      },
+      {
+        name: "ready_to_close",
+        description: "FOR A SPAWNED HELPER: tell your spawner you are ready for your pane to be closed. Call it ONLY after a message told you your pane is being closed (a graceful close_helper), and only once you have saved what you need (commits, continuation notes, board updates). Your pane closes shortly after. It proves your own pane with your MULTITERMINAL_LAUNCH_NONCE and takes no arguments. If no close is waiting, it says so and nothing happens.",
+        inputSchema: {
+          type: "object",
+          properties: {},
+        },
+      },
+      {
+        name: "save_brief_block",
+        description: "Save a named BRIEF BLOCK for spawn_helper jobs: text you would otherwise paste into every helper's brief (standing rules, build/test commands, reporting protocol). Reference it from a spawn_helper initialPrompt as {{block:name}} (latest version) or {{block:name@3}} (a pinned version); MultiTerminal replaces the reference with the block's text when the helper is spawned.\n\nEvery save is a NEW VERSION; old versions are kept unchanged, so a helper spawned earlier still has the text it was given. Blocks belong to a project (default: yours). Names: lowercase letters, digits, '.', '_', '-'. Content: at most 16,000 chars.\n\nnotifyHelpers:true also sends the new text, as a message from you, to every helper YOU spawned that was given an older version through {{block:name}} (a pinned {{block:name@N}} is left alone), is still open, and has collected its job. The result lists who was told and who was not, and why. Without it, the result still lists the helpers on an older version, so you can decide. Your pane's launch nonce proves who you are: the version is always recorded under your terminal name (updatedBy is informational), and a save from outside a MultiTerminal pane is refused. Do not put secrets in blocks: any local agent can read them.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Block name, e.g. \"standing-rules\". Lowercase letters, digits, '.', '_', '-'." },
+            content: { type: "string", description: "The block's full text (max 16,000 chars). Line breaks are kept." },
+            updatedBy: { type: "string", description: "YOUR terminal name. Recorded with the version, and the sender of any notices." },
+            projectId: { type: "string", description: "Project the block belongs to. Optional; defaults to your terminal's project." },
+            notifyHelpers: { type: "boolean", description: "Send the new text to open helpers spawned with an older version. Default false." },
+          },
+          required: ["name", "content", "updatedBy"],
+        },
+      },
+      {
+        name: "list_brief_blocks",
+        description: "List the brief blocks saved for a project (the latest version of each, with a short preview). Reference one from a spawn_helper initialPrompt as {{block:name}}.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            projectId: { type: "string", description: "Optional; defaults to your terminal's project." },
+          },
+        },
+      },
+      {
+        name: "get_brief_block",
+        description: "Read one brief block's full text: the latest version, or a given one.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            name: { type: "string", description: "Block name." },
+            version: { type: "number", description: "Optional version number; omitted means the latest." },
+            projectId: { type: "string", description: "Optional; defaults to your terminal's project." },
+          },
+          required: ["name"],
         },
       },
       {
@@ -3987,8 +4073,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
 
         let text = `🌳 Active worktree for ${agentName}:\n`;
-        text += `  taskId:       ${result.taskId}\n`;
-        text += `  taskTitle:    ${result.taskTitle}\n`;
+        if (result.taskId) {
+          text += `  taskId:       ${result.taskId}\n`;
+          text += `  taskTitle:    ${result.taskTitle}\n`;
+        } else if (result.message) {
+          // Task dbb3165a: a helper spawned into its own worktree has one but no active task.
+          text += `  (${result.message})\n`;
+        }
         text += `  worktreePath: ${result.worktreePath}\n`;
         if (result.repoRoot) text += `  repoRoot:     ${result.repoRoot}\n`;
         if (result.branchName) text += `  branchName:   ${result.branchName}\n`;
@@ -4036,6 +4127,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         // helper's spawner, and only that pane can later close it with close_helper. spawnerName above
         // is only what the helper is told; it is never used to authorize anything.
         const spawnerNonce = process.env.MULTITERMINAL_LAUNCH_NONCE;
+
+        // Task 744d5641: when the job names brief blocks and no project was given, the caller's own project is
+        // where they live. Resolved here, with its reason on failure, rather than letting the server refuse
+        // with no explanation of why no project was known.
+        let autoBriefProjectId = null;
+        if (!args.briefProjectId && !args.projectId && args.initialPrompt && /\{\{block:/.test(String(args.initialPrompt))) {
+          const { projectId, errorText } = await briefBlockProject({});
+          if (errorText) return { content: [{ type: "text", text: `${errorText} (needed for the {{block:...}} references in initialPrompt; or pass briefProjectId)` }], isError: true };
+          autoBriefProjectId = projectId;
+        }
+
         const spawned = await apiCall("/api/spawn/terminal", "POST", {
           // Trimmed for the same reason spawnerName is, one line down: the broker never trims a name,
           // so " Alice" and "Alice" would be two terminals with one apparent identity. Normalising at
@@ -4047,6 +4149,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           initialPrompt: args.initialPrompt || null,
           spawnerName: String(args.spawnerName).trim(),
           model: args.model ? String(args.model).trim() : null,
+          // Task dbb3165a: the helper's own worktree. The server validates and refuses; nothing to check here.
+          branch: args.branch || null,
+          worktree: args.worktree || null,
+          worktreePath: args.worktreePath || null,
+          baseRef: args.baseRef || null,
+          // Task 744d5641: where {{block:...}} references are looked up. Only resolved when the job has one,
+          // so a spawn without blocks never waits on project resolution.
+          // An explicit briefProjectId wins on the server; the caller's own project is filled in only when
+          // neither it nor projectId was given, so an explicit projectId still decides otherwise.
+          briefProjectId: args.briefProjectId || autoBriefProjectId,
         }, API_TIMEOUT_MS, spawnerNonce ? { "X-MultiTerminal-Launch-Nonce": spawnerNonce } : null);
 
         // What the API's success means: the PANE exists and its identity is registered. The helper
@@ -4059,8 +4171,29 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         if (renamed) {
           text += `⚠️ "${spawned.requestedName}" was already held on this MultiTerminal, so the helper is registered as "${spawned.terminalName}" — use THAT name from here on.\n`;
         }
+        if (spawned.worktree) {
+          const wt = spawned.worktree;
+          const how = !wt.createdWorktree
+            ? "reused (it was already on this branch)"
+            : wt.createdBranch ? "created, with a new branch" : "created from the existing branch";
+          text += `🌳 Worktree ${how}: ${wt.path} on ${wt.branch} at ${wt.headCommit ? String(wt.headCommit).slice(0, 7) : "(unknown commit)"}. The helper starts inside it. Remove it yourself after merging (git worktree remove).\n`;
+          if (wt.warning) text += `⚠️ ${wt.warning}\n`;
+        }
+        if (Array.isArray(spawned.briefBlocks) && spawned.briefBlocks.length) {
+          text += `📎 Brief blocks expanded into the job: ${spawned.briefBlocks.map((b) => `${b.name}@${b.version}${b.pinned ? " (pinned)" : ""} by ${b.createdBy || "?"}`).join(", ")} (${spawned.jobChars} chars in all).\n`;
+          // Any local agent can save a version; say so when the text handed over was not written by the spawner.
+          // The server decides this against your nonce-proven pane, so a typed name cannot pass for yours.
+          const others = spawned.briefBlocks.filter((b) => b.writtenBySpawner !== true);
+          if (others.length) text += `⚠️ Not written by you: ${others.map((b) => `${b.name}@${b.version} (by ${b.createdBy || "unknown"})`).join(", ")}. Check it is the text you meant (get_brief_block).\n`;
+        }
+        if (Array.isArray(spawned.blocksUpdatedDuringSpawn) && spawned.blocksUpdatedDuringSpawn.length) {
+          text += `⚠️ Saved again while this helper was being spawned, so it has the OLDER text: ${spawned.blocksUpdatedDuringSpawn.map((b) => `${b.name} (given v${b.versionGiven}, latest v${b.latestVersion})`).join(", ")}. Once it has collected its job, save_brief_block(notifyHelpers:true) or message it.\n`;
+        }
+        if (Array.isArray(spawned.unexpandedReferences) && spawned.unexpandedReferences.length) {
+          text += `⚠️ Left in the job as typed (not valid block references; names are lowercase, no spaces): ${spawned.unexpandedReferences.join(", ")}.\n`;
+        }
         text += args.initialPrompt
-          ? `Its job (${String(args.initialPrompt).length} chars) is held until the helper collects it as its first action — expect that within seconds of it booting, NOT minutes. If it has not collected the job within 120s, a spawn_failed message lands in your inbox (get_inbox), and in the Owner's inbox if your spawnerName is not a live terminal.\n`
+          ? `Its job (${spawned.jobChars || String(args.initialPrompt).length} chars) is held until the helper collects it as its first action — expect that within seconds of it booting, NOT minutes. If it has not collected the job within 120s, a spawn_failed message lands in your inbox (get_inbox), and in the Owner's inbox if your spawnerName is not a live terminal.\n`
           : `No initialPrompt given — it will boot and sit idle until told what to do.\n`;
         text += `${spawned.readiness || "It is messageable once list_terminals shows it with a channel port (~10-30s)"}; then send_message to "${spawned.terminalName}".`;
         text += spawned.closableBySpawner
@@ -4170,15 +4303,112 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
         // Errors propagate with the controller's own detail: 401 (pane not proven), 404 (no open helper
         // by that name that this pane spawned), 409 (ambiguous name).
+        // Task 7d977b9f: a graceful close waits server-side for up to timeoutSec, so this call's own HTTP
+        // timeout must outlast it, or the tool would report a failure for a close that then goes ahead.
+        const graceful = args.graceful === true;
+        // Only a missing value means the default; the server field is an int, so round (12.5 would not bind).
+        const requestedSec = args.timeoutSec === undefined || args.timeoutSec === null ? 60 : Math.round(Number(args.timeoutSec));
+        const waitSec = Math.min(600, Math.max(5, Number.isFinite(requestedSec) ? requestedSec : 60));
         const r = await apiCall(
           "/api/spawn/terminal/close",
           "POST",
-          { terminalName: String(args.terminalName).trim() },
-          API_TIMEOUT_MS,
+          { terminalName: String(args.terminalName).trim(), graceful, timeoutSec: graceful ? waitSec : null },
+          graceful ? (waitSec + 15) * 1000 : API_TIMEOUT_MS,
           { "X-MultiTerminal-Launch-Nonce": closerNonce },
         );
+        const how = {
+          acknowledged: `it called ready_to_close after ${r.waitedSeconds}s`,
+          turn_ended: `its turn ended after ${r.waitedSeconds}s without calling ready_to_close`,
+          timed_out: `it neither called ready_to_close nor ended its turn within ${waitSec}s`,
+          not_connected: "it had never connected (no session to tell), so it was closed at once",
+          notice_failed: "the closing notice could not be delivered, so it was closed at once",
+          disconnected: `its session disconnected after ${r.waitedSeconds}s (it exited or was cleared), so it was closed without waiting further`,
+        }[r.outcome];
         return {
-          content: [{ type: "text", text: `🗙 Closed helper "${r.terminalName}" (docId ${r.docId}). Its pane is gone and its process has ended.` }],
+          content: [{
+            type: "text",
+            text: `🗙 Closed helper "${r.terminalName}" (docId ${r.docId}). Its pane is gone and its process has ended.`
+              + (how ? `\nGraceful close: ${how}.` : ""),
+          }],
+        };
+      }
+
+      case "ready_to_close": {
+        // Task 7d977b9f. The helper's own nonce, from its environment, is the only proof accepted: an argument
+        // would let any agent acknowledge on another helper's behalf.
+        const nonce = process.env.MULTITERMINAL_LAUNCH_NONCE;
+        if (!nonce) {
+          return {
+            content: [{ type: "text", text: "❌ MULTITERMINAL_LAUNCH_NONCE is not set in this session, so MultiTerminal cannot tell which pane is ready. This tool only works inside a terminal MultiTerminal launched." }],
+            isError: true,
+          };
+        }
+        const r = await apiCall("/api/spawn/terminal/ready-to-close", "POST", null, API_TIMEOUT_MS, { "X-MultiTerminal-Launch-Nonce": nonce });
+        return {
+          content: [{
+            type: "text",
+            text: r.acknowledged
+              ? "✅ Your spawner has been told you are ready. Your pane closes in a moment; stop here."
+              : "Nobody is closing your pane right now, so nothing happened. Carry on with your work.",
+          }],
+        };
+      }
+
+      case "save_brief_block": {
+        // Task 744d5641. The project defaults to the caller's own, so a PM never has to look its id up.
+        const { projectId, errorText } = await briefBlockProject(args);
+        if (errorText) return { content: [{ type: "text", text: errorText }], isError: true };
+        // The launch nonce proves which pane is saving: the server records that pane's name as the author and
+        // sends notices only to helpers that pane spawned (pipeline Run 1).
+        const saverNonce = process.env.MULTITERMINAL_LAUNCH_NONCE;
+        if (!saverNonce) {
+          return {
+            content: [{ type: "text", text: "❌ MULTITERMINAL_LAUNCH_NONCE is not set in this session, so MultiTerminal cannot tell which pane is saving. Brief blocks become other agents' instructions, so only a terminal MultiTerminal launched can save one." }],
+            isError: true,
+          };
+        }
+        const r = await apiCall("/api/brief-blocks", "POST", {
+          projectId,
+          name: args.name,
+          content: args.content,
+          updatedBy: args.updatedBy,
+          notifyHelpers: args.notifyHelpers === true,
+        }, API_TIMEOUT_MS, { "X-MultiTerminal-Launch-Nonce": saverNonce });
+        let text = `📎 Saved brief block "${r.name}" version ${r.version} (${r.chars} chars) in project ${r.projectId}. Reference it as {{block:${r.name}}}.\n`;
+        if (r.otherHelpersOnOlderVersion) text += `(${r.otherHelpersOnOlderVersion} helper(s) spawned by other panes also hold an older version; only their spawners can notify them.)\n`;
+        const older = r.helpersOnOlderVersion || [];
+        if (args.notifyHelpers === true) {
+          if (r.notified.length) text += `Told: ${r.notified.map((n) => `${n.helper} (had v${n.versionHeld})`).join(", ")}.\n`;
+          if (r.notNotified.length) text += `⚠️ NOT told: ${r.notNotified.map((n) => `${n.helper} (v${n.versionHeld}: ${n.reason})`).join("; ")}.\n`;
+          if (!r.notified.length && !r.notNotified.length) text += "No open helper was spawned with an older version.\n";
+        } else if (older.length) {
+          text += `Helpers still on an older version (not told; pass notifyHelpers:true to send them the new text): ${older.map((n) => `${n.helper} (v${n.versionHeld})`).join(", ")}.\n`;
+        }
+        return { content: [{ type: "text", text }] };
+      }
+
+      case "list_brief_blocks": {
+        const { projectId, errorText } = await briefBlockProject(args);
+        if (errorText) return { content: [{ type: "text", text: errorText }], isError: true };
+        const r = await apiCall(`/api/brief-blocks?projectId=${encodeURIComponent(projectId)}`);
+        if (!r.blocks.length) {
+          return { content: [{ type: "text", text: `No brief blocks in project ${r.projectId}. save_brief_block creates one.` }] };
+        }
+        let text = `📎 Brief blocks in project ${r.projectId} (latest versions):\n`;
+        for (const b of r.blocks) {
+          text += `• {{block:${b.name}}} v${b.version}, ${b.chars} chars, by ${b.createdBy || "?"}: ${String(b.preview).replace(/\s+/g, " ")}\n`;
+        }
+        return { content: [{ type: "text", text }] };
+      }
+
+      case "get_brief_block": {
+        const { projectId, errorText } = await briefBlockProject(args);
+        if (errorText) return { content: [{ type: "text", text: errorText }], isError: true };
+        let url = `/api/brief-blocks/${seg(projectId)}/${seg(args.name)}`;
+        if (args.version !== undefined && args.version !== null) url += `?version=${encodeURIComponent(args.version)}`;
+        const r = await apiCall(url);
+        return {
+          content: [{ type: "text", text: `📎 Brief block "${r.name}" v${r.version} (project ${r.projectId}, by ${r.createdBy || "?"}, ${r.createdUtc}):\n\n${r.content}` }],
         };
       }
 
