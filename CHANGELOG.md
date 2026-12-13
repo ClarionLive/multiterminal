@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repository, MT asks in its own window and then makes the fork with the saved
   account you chose. The account's login stays inside MT, and nothing is made
   without your yes.
+- **A project can choose its own Subagent model.** The project settings page has a
+  Subagent model beside Model and Helper model. Blank uses the one in Settings.
+  It applies the next time a terminal for that project starts. (GitHub #106)
+- **A limit on how many helpers a project runs at once.** Settings has "Max helpers
+  at once" (4 unless you change it), and a project can set its own number. At the
+  limit, `spawn_helper` is refused and no pane opens. Only you can change it, and
+  terminals you start from your phone don't count. (GitHub #107)
 
 ### Fixed
 
@@ -39,6 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as the agent works, and sends the details again when MT has none. MT also logs
   when it receives them, and a message that falls back to the inbox file says
   why.
+- **A busy MultiTerminal no longer costs a pane its live messaging at start-up.**
+  The plugin's start-up step wrote to MT's database before sending the pane's
+  messaging details, and when the database was busy it ran out of time first
+  (one pane lost them for a whole day this way). It now sends them first. The
+  MCP server also sends them when its own start-up registration times out, and
+  details MT holds for a different session are now replaced instead of trusted.
+  (Partly a plugin change.)
 
 ## [3.0.1] — 2026-11-27
 

@@ -163,7 +163,8 @@ Sonnet for helpers, Sonnet for subagents; they are settings, because Anthropic's
   them in. No site reads a setting itself. Order, first match wins: spawn_helper's model (helpers only);
   a helper: the project's `claude_helper_model`, then Settings > General "Helper model"; a project pane:
   the project's `claude_model`, then "Project model"; then the built-in default (`opus` / `sonnet`).
-  `default` at any level means no `--model` flag. Subagent model: Settings only (`sonnet` unless set).
+  `default` at any level means no `--model` flag. Subagent model: the
+  project's `claude_subagent_model`, then Settings > General "Subagent model", then `sonnet`.
 - **Roles.** Launch Project (new or resume), Just Claude, Launch as and New Project are project panes.
   spawn_helper, a headless agent and a helper resumed with its PM (`ResumeHelpersInto`) are helpers: a
   helper resumed with its PM must keep using the helper branch, or it would silently run on the PM's model.

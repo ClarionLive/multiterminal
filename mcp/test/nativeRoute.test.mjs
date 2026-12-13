@@ -19,6 +19,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { createHash } from "node:crypto";
 
 const indexPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "index.js");
 const src = readFileSync(indexPath, "utf8").replace(/\r\n/g, "\n");
@@ -50,9 +51,9 @@ function load() {
   const logged = [];
   const fakeConsole = { log: (...a) => logged.push(a.join(" ")), error: (...a) => logged.push(a.join(" ")), warn: () => {} };
   const tripFetch = (url) => { tripped.push(`fetch ${url}`); throw new Error(`TRIPWIRE: real fetch to ${url}`); };
-  const mod = new Function("API_BASE", "console", "fetch", "execFile",
+  const mod = new Function("API_BASE", "console", "fetch", "execFile", "createHash",
     `${BLOCK}\nreturn { ensureNativeRoute, NATIVE_ROUTE_CHECK_INTERVAL_MS };`)(
-    "http://localhost:5050", fakeConsole, tripFetch, () => { throw new Error("no execFile"); });
+    "http://localhost:5050", fakeConsole, tripFetch, () => { throw new Error("no execFile"); }, createHash);
   return { ...mod, logged };
 }
 
@@ -72,7 +73,11 @@ test("re-posts the credentials when MT holds none, under the name MT binds to th
   const r = recorder({ name: "Vela-2", nativeRoute: false });
   const out = await ensureNativeRoute({ env: ENV, ppid: 4242, state: { lastCheckMs: 0, inFlight: false }, now: () => 1e12, get: r.get, fetchImpl: r.fetchImpl });
   assert.equal(out, "reposted:sent");
-  assert.deepEqual(r.gets, ["/api/messaging/channel-identity?ppid=4242"]);
+  // Ticket 6f0eb09f: the check carries a SHA-256 of this session's socket path, so MT can tell a stale or
+  // foreign credential from this session's own. The token never goes in the query.
+  const expectedHash = createHash("sha256").update(GOOD_SOCKET, "utf8").digest("hex");
+  assert.deepEqual(r.gets, [`/api/messaging/channel-identity?ppid=4242&socketHash=${expectedHash}`]);
+  assert.ok(!r.gets[0].includes(SENTINEL_TOKEN) && !r.gets[0].includes("cc-msg-"), "no token or raw socket in the query");
   assert.equal(r.posts.length, 1);
   assert.match(r.posts[0].url, /\/api\/messaging\/credentials$/);
   assert.equal(r.posts[0].body.name, "Vela-2");

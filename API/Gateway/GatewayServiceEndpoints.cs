@@ -145,11 +145,9 @@ namespace MultiTerminal.API.Gateway
                     workingDir = project.SourcePath;
                 }
 
-                var (success, docId, error, terminalName) = await spawnService.SpawnTeammateAsync(
+                var (success, docId, error, terminalName) = await spawnService.SpawnFromPhoneAsync(
                     agentName,
-                    agentType: null,
                     workingDir,
-                    initialPrompt: null,
                     spawnerName: "ClaudeRemote");
 
                 if (!success)

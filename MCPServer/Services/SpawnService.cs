@@ -29,6 +29,14 @@ namespace MultiTerminal.MCPServer.Services
         public Func<string, string, string, string, string, string, string, string, Task<(bool success, string docId, string error, string terminalName)>> OnSpawnRequested { get; set; }
 
         /// <summary>
+        /// Callback for a terminal the Owner starts from the phone (ticket 00166111):
+        /// (agentName, workingDir, spawnerName). Separate from <see cref="OnSpawnRequested"/> so that "from the
+        /// phone" is decided by the ROUTE that called, never by the spawner name, which any agent can type: such
+        /// a terminal is not limited by, and does not count toward, "Max helpers at once".
+        /// </summary>
+        public Func<string, string, string, Task<(bool success, string docId, string error, string terminalName)>> OnPhoneSpawnRequested { get; set; }
+
+        /// <summary>
         /// Callback to spawn a headless AgentProcess.
         /// Parameters: (agentName, workingDir, initialPrompt, mcpConfigPath, spawnerName, taskDescription, subagentType)
         /// Returns: (success, agentProcess, errorMessage)
@@ -142,6 +150,29 @@ namespace MultiTerminal.MCPServer.Services
             {
                 var result = await OnSpawnRequested(agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel, helperWorktreePath);
                 return result;
+            }
+            catch (Exception ex)
+            {
+                return (false, null, $"Spawn failed: {ex.Message}", null);
+            }
+        }
+
+        /// <summary>
+        /// Starts a terminal for the Owner's phone. Called ONLY by the phone gateway's <c>/api/spawn</c>
+        /// (ticket 00166111); see <see cref="OnPhoneSpawnRequested"/>.
+        /// </summary>
+        public async Task<(bool success, string docId, string error, string terminalName)> SpawnFromPhoneAsync(
+            string agentName, string workingDir, string spawnerName)
+        {
+            if (OnPhoneSpawnRequested == null)
+                return (false, null, "Spawn callback not registered. MainForm not initialized.", null);
+            if (string.IsNullOrWhiteSpace(agentName))
+                return (false, null, "Agent name is required", null);
+
+            try
+            {
+                // Trimmed for the same reason as SpawnTeammateAsync (task c28e6177).
+                return await OnPhoneSpawnRequested(agentName.Trim(), workingDir, spawnerName);
             }
             catch (Exception ex)
             {

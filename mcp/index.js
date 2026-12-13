@@ -8,6 +8,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { readFileSync } from "fs";
 import { execFile } from "child_process";
+import { createHash } from "crypto";
 import { fileURLToPath } from "url";
 import path from "path";
 import { formatTasks } from "./lib/task-formatters.mjs";
@@ -1150,7 +1151,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "spawn_helper",
-        description: "Spawn a HELPER: a full MultiTerminal terminal in its own docked pane — own identity, plugin + messaging channel, registers itself, appears in list_terminals — with its job handed to it as one prompt. POSTs /api/spawn/terminal (the endpoint existed all along; no tool pointed at it, so agents could only find it by reading C# source).\n\nA SUBAGENT IS A WORKER; A SPAWNED HELPER IS A PEER. Default to the Agent tool (a subagent): cheaper, faster, returns a structured result directly, tool surface scoped by agent type. Spawn a helper ONLY when at least one of these holds: (1) the work outlives your turn; (2) the human needs to watch or steer it; (3) it needs MT identity — kanban claims, board presence, checklist items; (4) it needs its own process environment, worktree or machine state — a subagent inherits YOUR environment, so 'report what is in a DIFFERENT terminal's environment' cannot be done by one at all; (5) you need something that can DISAGREE with you. Measured (b42b1883 session 9): a helper used as a mere worker was strictly WORSE than a subagent — slow to boot, parked on its startup menu, a full session to run eight read-only commands. Do not replace subagents wholesale.\n\ninitialPrompt is handed over as ONE prompt that the helper COLLECTS itself: its startup instruction tells it to call get_my_spawn_job as its first action. Nothing is typed into its pane or pushed at it, so line breaks are kept (max 16,000 chars) and the job cannot be lost to a helper that was not yet listening (task 8b270b37: both push paths lost jobs silently). DELIVERY IS PROMPT: the helper collects it within seconds of booting, and MT logs the collection as the receipt. The 120s below is the GIVE-UP BOUND, not the expected wait, so silence lasting minutes is a FAILURE signal rather than the norm. spawnerName MUST be your own name: the helper sees it as MULTITERMINAL_SPAWNER.\n\nWHAT THE RESULT MEANS: success = the PANE exists and its identity is registered — NOT that the helper has booted. It needs ~10–30s to boot and register itself (its SessionStart hook does that — a spawned helper does NOT run /session-start, so do not wait for a startup menu that never appears); it is messageable once list_terminals shows it WITH a channel port. If it does not collect its job within 120s (it never booted, or its first turn never started), a spawn_failed message lands in YOUR inbox (get_inbox), and in the Owner's if your spawnerName is not a live terminal. A name that is already held on this MultiTerminal (the broker keeps every launched name for the session) comes back SUFFIXED (\"Name-2\"): always use the terminalName in the result, not the name you asked for.",
+        description: "Spawn a HELPER: a full MultiTerminal terminal in its own docked pane — own identity, plugin + messaging channel, registers itself, appears in list_terminals — with its job handed to it as one prompt. POSTs /api/spawn/terminal (the endpoint existed all along; no tool pointed at it, so agents could only find it by reading C# source).\n\nA SUBAGENT IS A WORKER; A SPAWNED HELPER IS A PEER. Default to the Agent tool (a subagent): cheaper, faster, returns a structured result directly, tool surface scoped by agent type. Spawn a helper ONLY when at least one of these holds: (1) the work outlives your turn; (2) the human needs to watch or steer it; (3) it needs MT identity — kanban claims, board presence, checklist items; (4) it needs its own process environment, worktree or machine state — a subagent inherits YOUR environment, so 'report what is in a DIFFERENT terminal's environment' cannot be done by one at all; (5) you need something that can DISAGREE with you. Measured (b42b1883 session 9): a helper used as a mere worker was strictly WORSE than a subagent — slow to boot, parked on its startup menu, a full session to run eight read-only commands. Do not replace subagents wholesale.\n\ninitialPrompt is handed over as ONE prompt that the helper COLLECTS itself: its startup instruction tells it to call get_my_spawn_job as its first action. Nothing is typed into its pane or pushed at it, so line breaks are kept (max 16,000 chars) and the job cannot be lost to a helper that was not yet listening (task 8b270b37: both push paths lost jobs silently). DELIVERY IS PROMPT: the helper collects it within seconds of booting, and MT logs the collection as the receipt. The 120s below is the GIVE-UP BOUND, not the expected wait, so silence lasting minutes is a FAILURE signal rather than the norm. spawnerName MUST be your own name: the helper sees it as MULTITERMINAL_SPAWNER.\n\nLIMIT: a project may have only so many helpers open at once ('Max helpers at once', default 4); at the limit the spawn is refused with an error and no pane is created, so wait for a helper to finish or close one with close_helper first.\n\nWHAT THE RESULT MEANS: success = the PANE exists and its identity is registered — NOT that the helper has booted. It needs ~10–30s to boot and register itself (its SessionStart hook does that — a spawned helper does NOT run /session-start, so do not wait for a startup menu that never appears); it is messageable once list_terminals shows it WITH a channel port. If it does not collect its job within 120s (it never booted, or its first turn never started), a spawn_failed message lands in YOUR inbox (get_inbox), and in the Owner's if your spawnerName is not a live terminal. A name that is already held on this MultiTerminal (the broker keeps every launched name for the session) comes back SUFFIXED (\"Name-2\"): always use the terminalName in the result, not the name you asked for.",
         inputSchema: {
           type: "object",
           properties: {
@@ -1676,7 +1677,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
       },
       {
         name: "update_project",
-        description: "Update one or more project fields. Accepts a fields object with camelCase keys (e.g., deployPath, buildCommand, projectType, description, icon, iconColor, teamLead, gitRepoUrl, gitDefaultBranch, currentVersion, isPinned). icon: an emoji or a known icon name (terminal, code, folder, web, database, cloud, star, rocket, gear, bug, package, extension, smartphone, hub, apps), blank for the first letter; iconColor: a CSS colour such as #4FC3F7, blank for automatic; other values are rejected with the reason. gitRepoUrl is the GitHub repository MT watches for issues and PRs, never where code is pushed (pushes use the folder's own git remote). gitDefaultBranch is the branch task branches merge into. gitAutoCommit is stored but has no effect.",
+        description: "Update one or more project fields. Accepts a fields object with camelCase keys (e.g., deployPath, buildCommand, projectType, description, icon, iconColor, teamLead, gitRepoUrl, gitDefaultBranch, currentVersion, isPinned). icon: an emoji or a known icon name (terminal, code, folder, web, database, cloud, star, rocket, gear, bug, package, extension, smartphone, hub, apps), blank for the first letter; iconColor: a CSS colour such as #4FC3F7, blank for automatic; other values are rejected with the reason. gitRepoUrl is the GitHub repository MT watches for issues and PRs, never where code is pushed (pushes use the folder's own git remote). gitDefaultBranch is the branch task branches merge into. gitAutoCommit is stored but has no effect. claudeModel, claudeHelperModel and claudeSubagentModel set the models this project's terminals, helpers and their subagents start on (blank: use the global setting). maxHelpers (Max helpers at once) is set by the Owner in the project's settings and is refused here.",
         inputSchema: {
           type: "object",
           properties: {
@@ -6751,6 +6752,17 @@ async function selfRegisterTerminal(env, ppid, post, deps = {}) {
     result = await post("/api/messaging/register", buildRegisterPayload(name, undefined, env, ppid));
   } catch (e) {
     console.error(`[self-register] Startup registration of '${name}' failed; register_terminal still works: ${e?.message ?? e}`);
+    // Ticket 6f0eb09f: a timeout here usually means a slow MT, not a refusal. MT registered this pane
+    // (with its launch nonce) before the session started, so the row exists and the broker's owner
+    // proof still decides; post the credentials anyway. Observed after the 2026-11-30 relaunch: this
+    // post was lost on every pane, under SQLite contention. Not after a refusal (400): the name is
+    // held by someone else, and the credentials must not follow it.
+    if (!(e && e.status === 400)) {
+      const credStatus = await withDeadline(
+        () => postClaimedCredentials(name, env, env.CLAUDE_CODE_SESSION_ID, deps.fetchImpl || fetch, ppid),
+        deps.stepTimeoutMs ?? CLAIM_POST_TIMEOUT_MS + 500, "credentials post").catch(() => "failed");
+      console.error(`[self-register] '${name}': native credentials posted after the failed registration: ${credStatus}.`);
+    }
     return "failed";
   }
   // Accepted: the row is connected now, so the credentials post cannot 409 for want of one. Never throws.
@@ -6865,13 +6877,18 @@ async function ensureNativeRoute(deps = {}) {
   if (state.inFlight) return "in-flight";
   if (state.lastCheckMs && nowMs - state.lastCheckMs < NATIVE_ROUTE_CHECK_INTERVAL_MS) return "not-due";
   state.lastCheckMs = nowMs;
-  if (!messagingCredentialsFromEnv(env)) return "no-credentials";
+  const creds = messagingCredentialsFromEnv(env);
+  if (!creds) return "no-credentials";
   if (!Number.isInteger(ppid) || ppid <= 0) return "no-row";
+  // Ticket 6f0eb09f: a hash of this session's own socket path, so MT can say "the credential you hold
+  // for this name is not mine" (stale, or another session's) and the re-post below replaces it. The
+  // socket path only, hashed; never the token. /clear keeps the socket, so a cleared session matches.
+  const socketHash = createHash("sha256").update(creds.socket, "utf8").digest("hex");
   state.inFlight = true;
   try {
     let live;
     try {
-      live = await withDeadline(() => deps.get(`/api/messaging/channel-identity?ppid=${encodeURIComponent(ppid)}`),
+      live = await withDeadline(() => deps.get(`/api/messaging/channel-identity?ppid=${encodeURIComponent(ppid)}&socketHash=${encodeURIComponent(socketHash)}`),
         deps.stepTimeoutMs ?? CLAIM_POST_TIMEOUT_MS, "native route check");
     } catch {
       return "no-row"; // 404 (nothing bound to this process yet), MT down, or a timeout: try again later
@@ -6882,7 +6899,7 @@ async function ensureNativeRoute(deps = {}) {
       () => postClaimedCredentials(live.name, env, env.CLAUDE_CODE_SESSION_ID, deps.fetchImpl || fetch, ppid),
       deps.stepTimeoutMs ?? CLAIM_POST_TIMEOUT_MS + 500, "credentials re-post").catch(() => "failed");
     const shownName = live.name.replace(/[\x00-\x1f\x7f]/g, "").slice(0, 64);
-    console.error(`[native-route] MultiTerminal held no native credentials for '${shownName}'; re-posted them: ${status}.`);
+    console.error(`[native-route] MultiTerminal held no native credentials for this session under '${shownName}'; re-posted them: ${status}.`);
     return `reposted:${status}`;
   } finally {
     state.inFlight = false;

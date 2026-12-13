@@ -97,7 +97,7 @@ namespace MultiTerminal.Services
         public static readonly IReadOnlyCollection<string> LaunchTimeFields = new HashSet<string>(StringComparer.Ordinal)
         {
             "claudeProfile", "launchMode", "defaultTerminal", "quietStart", "launchCommand",
-            "claudeModel", "claudeHelperModel", "claudeExtraArgs",
+            "claudeModel", "claudeHelperModel", "claudeSubagentModel", "claudeExtraArgs",
         };
 
         /// <summary>True when this save changed something running terminals will not pick up until they restart.</summary>
@@ -148,7 +148,8 @@ namespace MultiTerminal.Services
             "launchCommand", "sourcePath", "deployPath", "buildOutputPath", "buildCommand", "deployCommand",
             "gitRepoUrl", "gitDefaultBranch", "sourceControlAccountId", "changeLog",
             "gitHubWatchMode", "gitHubCheckOnStart", "gitHubCheckInterval", "gitHubExtraRepos",
-            "claudeModel", "claudeHelperModel", "claudeExtraArgs",
+            "claudeModel", "claudeHelperModel", "claudeSubagentModel", "claudeExtraArgs",
+            "maxHelpers",
         };
 
         private static readonly HashSet<string> BooleanFields = new HashSet<string>(StringComparer.Ordinal)
@@ -191,7 +192,7 @@ namespace MultiTerminal.Services
             if (normalized.TryGetValue("name", out var newName) && string.IsNullOrWhiteSpace(newName))
                 return ProjectSettingsSaveResult.Fail("The project name cannot be blank.");
 
-            foreach (var modelField in new[] { "claudeModel", "claudeHelperModel" })
+            foreach (var modelField in new[] { "claudeModel", "claudeHelperModel", "claudeSubagentModel" })
             {
                 // Only a name the user changed is checked: a stored name this build rejects must not stop an
                 // unrelated save (the launch policy launches such a project with no flag and logs it).
@@ -215,6 +216,14 @@ namespace MultiTerminal.Services
                 string colorError = ProjectIcon.ValidateColor(iconColor);
                 if (colorError != null)
                     return ProjectSettingsSaveResult.Fail(colorError + " Nothing was saved.");
+            }
+
+            // Max helpers at once (ticket 6294c8d9): blank = use the global setting, else 1..32.
+            if (normalized.TryGetValue("maxHelpers", out var maxHelpers))
+            {
+                string maxError = MaxHelpersSetting.ValidateProjectValue(maxHelpers);
+                if (maxError != null)
+                    return ProjectSettingsSaveResult.Fail(maxError + " Nothing was saved.");
             }
 
             string watchListError = ValidateWatchList(current, normalized);
@@ -446,10 +455,14 @@ namespace MultiTerminal.Services
                     return ClaudeProfile.NormalizeName(value);
                 case "claudeModel":
                 case "claudeHelperModel":
+                case "claudeSubagentModel":
                     // Blank means "use the global setting" and is stored as NULL (ticket b0d2f090).
                     return ClaudeModelLaunchPolicy.Normalize(value);
                 case "claudeExtraArgs":
                     return NormalizeExtraArgs(value);
+                case "maxHelpers":
+                    // Blank means "use the global setting" and is stored as NULL (ticket 6294c8d9).
+                    return MaxHelpersSetting.NormalizeProjectValue(value);
                 case "launchMode":
                     // Unknown or blank reads as ask, the same rule as the stored value (task ec2ed636).
                     return Project.LaunchModeToStorage(Project.ParseLaunchMode(value));
@@ -524,7 +537,10 @@ namespace MultiTerminal.Services
                 case "launchMode": return Project.LaunchModeToStorage(p.LaunchMode);
                 case "claudeModel": return ClaudeModelLaunchPolicy.Normalize(p.ClaudeModel);
                 case "claudeHelperModel": return ClaudeModelLaunchPolicy.Normalize(p.ClaudeHelperModel);
+                case "claudeSubagentModel": return ClaudeModelLaunchPolicy.Normalize(p.ClaudeSubagentModel);
                 case "claudeExtraArgs": return NormalizeExtraArgs(p.ClaudeExtraArgs);
+                case "maxHelpers": return p.MaxHelpers.HasValue && MaxHelpersSetting.IsValid(p.MaxHelpers.Value)
+                    ? p.MaxHelpers.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
                 case "defaultTerminal": return TerminalKindHelper.Normalize(p.DefaultTerminal);
                 case "quietStart": return p.IsQuietStart ? "true" : "false";
                 case "teamLead": return p.TeamLead;

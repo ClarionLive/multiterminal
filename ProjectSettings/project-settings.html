@@ -206,7 +206,7 @@
         <section id="launch">
             <h2>Launch</h2>
             <p class="lead">How new terminals for this project start.</p>
-            <div class="note">Claude profile, model, helper model, launch mode, default terminal, quiet start, launch command and extra Claude flags apply the next time a terminal for this project starts. Terminals already running keep what they started with.</div>
+            <div class="note">Claude profile, model, helper model, subagent model, launch mode, default terminal, quiet start, launch command and extra Claude flags apply the next time a terminal for this project starts. Terminals already running keep what they started with.</div>
             <div class="field"><label for="f-claudeProfile">Claude profile</label><select id="f-claudeProfile" data-field="claudeProfile" data-options="claudeProfiles"></select>
                 <div class="hint" id="profile-hint">Which Claude configuration folder (account, settings, sessions) the project's terminals use.</div></div>
             <div class="field"><label for="f-launchMode">Launch mode</label><select id="f-launchMode" data-field="launchMode" data-options="launchModes"></select>
@@ -215,6 +215,10 @@
                 <div class="hint">The Claude model this project's own terminals start on, resumed sessions included. Blank uses the global Project model in Settings.</div></div>
             <div class="field"><label for="f-claudeHelperModel">Helper model</label><select id="f-claudeHelperModel" data-field="claudeHelperModel" data-options="claudeModels" data-none="Use global"></select>
                 <div class="hint">The Claude model this project's helpers start on. Blank uses the global Helper model in Settings.</div></div>
+            <div class="field"><label for="f-claudeSubagentModel">Subagent model</label><select id="f-claudeSubagentModel" data-field="claudeSubagentModel" data-options="claudeModels" data-none="Use global"></select>
+                <div class="hint">The model for Task-tool subagents inside this project's terminals, the pipeline's review gates included. Blank uses the global Subagent model in Settings.</div></div>
+            <div class="field"><label for="f-maxHelpers">Max helpers at once</label><input type="text" id="f-maxHelpers" data-field="maxHelpers" inputmode="numeric" spellcheck="false" style="width:120px" placeholder="Use global">
+                <div class="hint">How many helper terminals this project may run at the same time, 1 to 32. Blank uses the global Max helpers at once in Settings<span id="max-helpers-global"></span>. Applies to the next helper spawned.</div></div>
             <div class="field"><label for="f-defaultTerminal">Default terminal</label><select id="f-defaultTerminal" data-field="defaultTerminal" data-options="terminals"></select></div>
             <div class="field"><label>Quiet start</label><label class="check"><input type="checkbox" data-field="quietStart"> Open straight to an idle prompt, no recap or menu</label>
                 <div class="hint">Claude Code terminals only; Codex terminals still get their startup prompt. Helpers never start quietly.</div></div>
@@ -575,6 +579,9 @@
         $('about-updated').textContent = msg.about.updatedAt || '—';
         $('about-opened').textContent = msg.about.lastOpenedAt || '—';
         $('github-watch-status').textContent = msg.about.gitHubWatchStatus || '';
+        var globalMax = state.options.globalMaxHelpers;
+        $('f-maxHelpers').placeholder = globalMax ? 'Use global (' + globalMax + ')' : 'Use global';
+        $('max-helpers-global').textContent = globalMax ? ' (now ' + globalMax + ')' : '';
 
         var missing = (state.options.claudeProfiles || []).some(function (c) { return c.missing && c.value === msg.fields.claudeProfile; });
         var hint = $('profile-hint');

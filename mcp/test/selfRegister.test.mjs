@@ -43,6 +43,8 @@
 //   - case-1 postClaimedCredentials call short-circuited   -> "MT pane: after the broker ACCEPTS ..." red
 //   - case-1 `return "failed"` removed (refusal falls through to the post)
 //                                                          -> "MT pane: a refused or failed refresh ..." red
+//     (ticket 6f0eb09f split that test: "a REFUSED refresh (400) ..." keeps this guarantee for a
+//      refusal only; a timeout or unreachable MT now posts, see "a timed-out ... refresh still posts")
 //   - `if (probe.kind !== "retry") break;` -> `break;`     -> "CA: capability absent twice ...",
 //                                                             "CA: unreachable twice ...",
 //                                                             "CA: health 404, bad JSON or a hang forever ..." red
@@ -238,15 +240,34 @@ test("MT pane: after the broker ACCEPTS the refresh, the launch name's credentia
   for (const line of logged) assert.ok(!line.includes(SENTINEL_TOKEN), `token leaked into: ${line}`);
 });
 
-test("MT pane: a refused or failed refresh posts no credentials", async () => {
-  const refused = async () => { const e = new Error("API error: 409 — name held"); e.status = 409; throw e; };
+// The register route answers every refusal with 400 (MessagingController.RegisterTerminal): the name is
+// held by someone else, and this session's credentials must not follow it.
+test("MT pane: a REFUSED refresh (400) posts no credentials", async () => {
+  const refused = async () => { const e = new Error("API error: 400 — name held"); e.status = 400; throw e; };
+  const { mod, logged } = load();
+  const p = paneDeps();
+  assert.equal(await within(mod.selfRegisterTerminal(PANE_ENV, 4242, refused, p.deps)), "failed");
+  assert.deepEqual(p.seq, [], "credentials were posted after a refused registration");
+  for (const line of logged) assert.ok(!line.includes(SENTINEL_TOKEN), `token leaked into: ${line}`);
+});
+
+// Ticket 6f0eb09f: after the 2026-11-30 relaunch this startup post was lost on every pane, because a
+// slow MT made the register call time out. MT registered the pane (with its nonce) before the session
+// started, so the credentials are posted anyway and the broker's owner proof decides. Falsified: with the
+// post in the failure branch removed, this went red.
+test("MT pane: a timed-out, unreachable or otherwise failed refresh still posts the credentials", async () => {
+  const timedOut = async () => { throw new Error("registration timed out after 5000ms"); };
   const down = async () => { throw new Error("MultiTerminal isn't running"); };
+  const other = async () => { const e = new Error("API error: 500"); e.status = 500; throw e; };
   const syncThrow = () => { throw new TypeError("boom"); };
-  for (const reg of [refused, down, syncThrow]) {
+  for (const reg of [timedOut, down, other, syncThrow]) {
     const { mod, logged } = load();
     const p = paneDeps();
     assert.equal(await within(mod.selfRegisterTerminal(PANE_ENV, 4242, reg, p.deps)), "failed");
-    assert.deepEqual(p.seq, [], "credentials were posted after a failed registration");
+    assert.deepEqual(p.seq, ["fetch http://localhost:5050/api/messaging/credentials"]);
+    assert.equal(p.creds[0].name, "Alice");
+    assert.equal(p.creds[0].ownerPid, 4242, "owner proof goes with it");
+    assert.equal(p.creds[0].nonce, "nonce-abc");
     for (const line of logged) assert.ok(!line.includes(SENTINEL_TOKEN), `token leaked into: ${line}`);
   }
 });
