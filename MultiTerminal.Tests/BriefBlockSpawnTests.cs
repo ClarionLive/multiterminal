@@ -328,7 +328,7 @@ namespace MultiTerminal.Tests
             var seen = new Seen();
             var service = new SpawnService
             {
-                OnSpawnRequested = (agentName, _, _, initialPrompt, _, _) =>
+                OnSpawnRequested = (agentName, _, _, initialPrompt, _, _, _, _) =>
                 {
                     seen.InitialPrompt = initialPrompt;
                     return Task.FromResult((true, "doc-h", (string)null, agentName));
@@ -363,7 +363,7 @@ namespace MultiTerminal.Tests
             var seen = new Seen();
             var service = new SpawnService
             {
-                OnSpawnRequested = (agentName, _, _, initialPrompt, _, _) =>
+                OnSpawnRequested = (agentName, _, _, initialPrompt, _, _, _, _) =>
                 {
                     seen.InitialPrompt = initialPrompt;
                     _store.Save("p1", "rules", "v2", "Diana"); // lands after expansion, before the usage is recorded
