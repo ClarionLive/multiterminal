@@ -16,7 +16,15 @@ namespace MultiTerminal.Tests
     public class TerminalRoleTests
     {
         private const string SomeProject = "5d7853b8-c695-4684-8f32-dfad644b0669";
-        private const string PmSet = "$env:MULTITERMINAL_PROJECT_PM = 'true'; ";
+        private const string OtherProject = "9f2a1c44-0b73-4e55-8a10-6cc2d9e41b7f";
+
+        // The production const, not a retyped copy of it. Here the string is a DECODER — it answers
+        // "did the launch set PM?" — and is not itself under test (ConPtyTerminalProjectPmTests pins the
+        // literal per case). Retyping it means a harmless change to the const's spacing or casing makes
+        // envSaysPm false for every pair, and the agreement fact below goes red accusing the code of drift
+        // when nothing drifted: the manufactured-failure direction .claude/rules/verification-discipline.md
+        // warns about, in the one test whose whole job is to be believed.
+        private const string PmSet = ConPtyTerminal.ProjectPmSetAssignment;
 
         [Theory]
         [InlineData(null)]
@@ -125,6 +133,25 @@ namespace MultiTerminal.Tests
             Assert.Equal(TerminalRoles.Resolve(null, null), TerminalRoles.Resolve(null, null, TerminalLaunchKind.Normal));
         }
 
+        [Theory]
+        [InlineData("Unassigned")]
+        [InlineData("unassigned")]
+        public void An_unassigned_team_lead_shows_only_the_project(string placeholder)
+        {
+            // GH #26: a project with no team lead launches under the "Unassigned" placeholder, and the
+            // tab used to read "Unassigned - MultiTerminal". The role suffix is still appended.
+            Assert.Equal("MultiTerminal", TerminalDocument.ComposeTabTitle(placeholder, "MultiTerminal", TerminalRole.None));
+            Assert.Equal("MultiTerminal (PM)",
+                TerminalDocument.ComposeTabTitle(placeholder, "MultiTerminal", TerminalRole.ProjectManager));
+        }
+
+        [Fact]
+        public void An_unassigned_terminal_with_no_project_keeps_its_placeholder()
+        {
+            // With no project the placeholder is the tab's only text; dropping it would leave a blank tab.
+            Assert.Equal("Unassigned", TerminalDocument.ComposeTabTitle("Unassigned", null, TerminalRole.None));
+        }
+
         [Fact]
         public void A_renamed_tab_keeps_its_role()
         {
@@ -173,6 +200,113 @@ namespace MultiTerminal.Tests
                     }
                 }
             }
+        }
+
+        // ---------------------------------------------------------------------------------------------
+        // ForDisplay — withdrawing the badge when the agent walks away from the project it manages.
+        //
+        // Found by the pipeline (Run 1) AFTER the facts above were green, by the debugger and the
+        // cross-model adversary independently. The facts above pin that ONE rule decides the role; they
+        // cannot see this, because the tab is composed from TWO values and only the role was launch-scoped.
+        // _projectName keeps moving — the statusline poll re-resolves it from the agent's current folder —
+        // so a frozen role beside a moving project name eventually reads "Alice - OtherProject (PM)".
+        // ---------------------------------------------------------------------------------------------
+
+        // Every fact below asserts the COMPOSED TAB TEXT, not only the enum. That is not belt-and-braces:
+        // the pipeline's Run 2 defect was live underneath a green enum-only assertion here, because the lie
+        // ("Alice - Scratch (PM)") exists only in the composition — the role and the project name are each
+        // defensible alone and wrong together. A fact about this rule that never composes cannot see it.
+
+        [Fact]
+        public void A_PM_who_walks_into_another_project_stops_being_labelled_its_PM()
+        {
+            // The defect, stated as the thing that must not happen: PM of SomeProject, agent now in
+            // OtherProject. MULTITERMINAL_PROJECT_PM still says true — it is fixed in the child env at
+            // launch — so the tab is the ONLY thing that can stop over-claiming here.
+            var shown = TerminalRoles.ForDisplay(TerminalRole.ProjectManager, SomeProject, OtherProject, true);
+
+            Assert.Equal(TerminalRole.None, shown);
+            Assert.Equal("Alice - OtherProject", TerminalDocument.ComposeTabTitle("Alice", "OtherProject", shown));
+        }
+
+        [Fact]
+        public void A_PM_still_in_its_own_project_keeps_the_badge()
+        {
+            // This is the ordinary state of a PM terminal, including one sitting in a worktree: the poll
+            // resolves a worktree under .claude\worktrees\ back to its containing registered project, so the
+            // current id EQUALS the launch id. That containment behaviour is pinned in ProjectPathResolverTests,
+            // NOT here — this fact only asserts what equal ids produce. Getting it wrong would strip "(PM)"
+            // from most real PM terminals.
+            var shown = TerminalRoles.ForDisplay(TerminalRole.ProjectManager, SomeProject, SomeProject, true);
+
+            Assert.Equal(TerminalRole.ProjectManager, shown);
+            Assert.Equal("Alice - MultiTerminal (PM)", TerminalDocument.ComposeTabTitle("Alice", "MultiTerminal", shown));
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        public void A_folder_in_no_registered_project_is_a_departure(string noMatch)
+        {
+            // The lookup RAN and matched nothing, so the agent is positively outside every registered
+            // project — including the one it manages. Withdraw.
+            //
+            // This is the fact that was wrong. Its previous form asserted the opposite ("an unresolved folder
+            // is not evidence of leaving") and was GREEN while the tab read "Alice - Scratch (PM)", because it
+            // checked only the enum and never composed the title. The composed assertion below is the part
+            // that would have caught it: _projectName is downgraded to the folder's leaf name whether or not a
+            // project resolved, so the role is the only half left that can tell the truth.
+            var shown = TerminalRoles.ForDisplay(TerminalRole.ProjectManager, SomeProject, noMatch, true);
+
+            Assert.Equal(TerminalRole.None, shown);
+            Assert.Equal("Alice - Scratch", TerminalDocument.ComposeTabTitle("Alice", "Scratch", shown));
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData(OtherProject)]
+        public void A_lookup_that_could_not_run_changes_nothing(string whatever)
+        {
+            // The other half of the distinction: currentProjectKnown false means the registry was empty or
+            // absent, or the resolver threw — we never learned where the agent is. Guessing "departed" here
+            // would STICK, because the poll only re-runs when the folder CHANGES, so a badge dropped on a
+            // transient failure stays dropped until the agent happens to move again. The id argument is
+            // ignored entirely, which is why even OtherProject must keep the badge.
+            Assert.Equal(
+                TerminalRole.ProjectManager,
+                TerminalRoles.ForDisplay(TerminalRole.ProjectManager, SomeProject, whatever, false));
+        }
+
+        [Fact]
+        public void Walking_back_into_the_project_restores_the_badge()
+        {
+            // ForDisplay is derived, never destructive — _terminalRole still holds what the launch granted.
+            // A one-way "set the role to None on departure" would look identical in the departure facts above
+            // and leave the tab permanently unlabelled for the rest of the session.
+            var launched = TerminalRoles.Resolve(SomeProject, null);
+
+            Assert.Equal(TerminalRole.None, TerminalRoles.ForDisplay(launched, SomeProject, OtherProject, true));
+            Assert.Equal(TerminalRole.None, TerminalRoles.ForDisplay(launched, SomeProject, null, true));
+            Assert.Equal(TerminalRole.ProjectManager, TerminalRoles.ForDisplay(launched, SomeProject, SomeProject, true));
+        }
+
+        [Fact]
+        public void A_helper_keeps_its_label_wherever_it_goes()
+        {
+            // Only PM is project-scoped, because only PM is a claim ABOUT the named project. "(Helper)"
+            // says who spawned this terminal, which stays true in any folder. Scoping it too would strip
+            // the label from every helper that cd's anywhere, for no gain in honesty.
+            var helper = TerminalRoles.ForDisplay(TerminalRole.Helper, SomeProject, OtherProject, true);
+
+            Assert.Equal(TerminalRole.Helper, helper);
+            Assert.Equal("Nadia - OtherProject (Helper)",
+                TerminalDocument.ComposeTabTitle("Nadia", "OtherProject", helper));
+
+            // And a terminal granted nothing is never granted something by moving.
+            Assert.Equal(
+                TerminalRole.None,
+                TerminalRoles.ForDisplay(TerminalRole.None, SomeProject, OtherProject, true));
         }
     }
 }

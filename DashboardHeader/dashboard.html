@@ -17,6 +17,7 @@
     --mauve: #cba6f7;
     --border: #313244;
     --surface: #181825;
+    --pill-border: #3a3a52;
   }
 
   body.light {
@@ -33,6 +34,7 @@
     --mauve: #8839ef;
     --border: #ccd0da;
     --surface: #e6e9ef;
+    --pill-border: #bcc0cc;
   }
 
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -79,24 +81,35 @@
 
   .divider { width: 1px; height: 36px; background: var(--border); flex-shrink: 0; }
 
-  /* New Terminal button */
-  .new-terminal-btn {
+  /* Project action buttons (task 4cac608c): rounded pills, a thin line icon and a label, filled
+     with the M button's accent so they stand out (Owner, live test). */
+  .actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .action-btn {
+    height: 38px;
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: 8px 16px;
+    gap: 8px;
+    padding: 0 14px;
     background: var(--accent);
     color: var(--bg);
-    border: none;
+    border: 1px solid var(--accent);
     border-radius: 10px;
+    font: inherit;
     font-size: 14px;
     font-weight: 600;
     cursor: pointer;
-    transition: all 0.15s ease;
     white-space: nowrap;
+    transition: filter 0.15s ease;
   }
+  .action-btn:hover { filter: brightness(1.15); }
+  .action-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .action-btn[aria-expanded="true"] { filter: brightness(1.15); }
+  .action-btn svg { flex-shrink: 0; }
+  .action-btn .chev { opacity: 0.75; }
 
-  .new-terminal-btn:hover { filter: brightness(1.1); transform: translateY(-1px); }
+  /* Narrow window: every action but Launch Project becomes icon-only; its title is the tooltip. */
+  body.compact .action-btn.shrinks { width: 38px; padding: 0; justify-content: center; }
+  body.compact .action-btn.shrinks .label { display: none; }
 
   /* Panel groups */
   .panel-group {
@@ -157,13 +170,22 @@
     min-width: 0;
   }
 
-  .project-info { display: flex; align-items: center; gap: 10px; min-width: 0; }
-  .project-name { font-weight: 600; font-size: 14px; color: var(--text); white-space: nowrap; }
+  /* The project name and branch keep their width, so only the task title (which ellipsizes) absorbs
+     a narrow bar. When this box was allowed to shrink, its nowrap text was not clipped and painted
+     over the start of the task title (GH #70). Each part has its own cap and ellipsis instead, with
+     the full text in a tooltip. */
+  .project-info { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+  .project-name {
+    font-weight: 600; font-size: 14px; color: var(--text); white-space: nowrap;
+    max-width: 220px; overflow: hidden; text-overflow: ellipsis;
+  }
   .git-branch {
     display: flex; align-items: center; gap: 5px;
     font-size: 12px; color: var(--mauve);
     background: rgba(203,166,247,0.1); padding: 3px 10px; border-radius: 12px; white-space: nowrap;
+    max-width: 240px; overflow: hidden;
   }
+  #branchName { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   body.light .git-branch { background: rgba(136,57,239,0.1); }
 
   .task-info { display: flex; align-items: center; gap: 10px; min-width: 0; flex-shrink: 1; }
@@ -174,47 +196,47 @@
 
   .no-task { font-size: 13px; color: var(--text-dim); font-style: italic; }
 
-  /* Session chips */
-  .sessions-group { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; overflow: hidden; }
-
-  .session-chip {
-    display: flex; align-items: center; gap: 6px;
-    padding: 6px 12px; border-radius: 16px; font-size: 12px; font-weight: 500;
-    cursor: pointer; transition: all 0.15s ease; white-space: nowrap;
-    background: var(--surface); border: 1px solid var(--border);
-  }
-
-  .session-chip:hover { background: var(--bg-hover); border-color: var(--bg-active); }
-  .session-chip.active { background: rgba(137,180,250,0.15); border-color: var(--accent); }
-  body.light .session-chip.active { background: rgba(30,102,245,0.1); }
-
-  .status-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-  .status-dot.running { background: var(--green); box-shadow: 0 0 6px var(--green); }
-  .status-dot.idle { background: var(--yellow); }
-  .status-dot.waiting { background: var(--blue); animation: pulse 2s infinite; }
-  .status-dot.error { background: var(--red); }
-
-  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
-
   .gap-sm { width: 6px; flex-shrink: 0; }
 </style>
 </head>
 <body>
 <div class="dashboard">
 
-  <!-- Logo button — menu handled natively in C# (HTML dropdown clips at 80px control height) -->
+  <!-- Logo button. Its menu opens in a separate popup window (HeaderPopupForm), because a dropdown
+       inside this 80px-tall page would be clipped at its bottom edge. -->
   <div class="logo-container">
-    <button class="logo-btn" onclick="sendAction('show_menu')">M</button>
+    <button class="logo-btn" id="btn-menu" aria-haspopup="menu" aria-label="MultiTerminal menu" onclick="sendPopupAction('show_menu', this, event)">M</button>
   </div>
 
-  <!-- New Terminal -->
-  <button class="new-terminal-btn" onclick="sendAction('new_terminal')">+ New</button>
+  <!-- Project actions (task 4cac608c; these replaced "+ New", which only opened a start-screen tab) -->
+  <div class="actions" id="actions">
+    <button class="action-btn" id="btn-launch-project" aria-haspopup="listbox" title="Launch Project" onclick="sendPopupAction('select_project', this, event)">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2h8.5A1.5 1.5 0 0 1 21 9.5v8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"/></svg>
+      <span class="label">Launch Project</span>
+      <svg class="chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+    </button>
+    <button class="action-btn shrinks" title="Browse All Projects" aria-label="Browse All Projects" onclick="sendAction('browse_all')">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>
+      <span class="label">Browse All Projects</span>
+    </button>
+    <button class="action-btn shrinks" title="New Project" aria-label="New Project" onclick="sendAction('new_project')">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+      <span class="label">New Project</span>
+    </button>
+    <button class="action-btn shrinks" title="Just Claude" aria-label="Just Claude" onclick="sendAction('just_claude')">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18M9 9l6 6M15 9l-6 6"/></svg>
+      <span class="label">Just Claude</span>
+    </button>
+    <button class="action-btn shrinks" title="Open PowerShell" aria-label="Open PowerShell" onclick="sendAction('open_powershell')">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM7 10l3 2-3 2M12 15h5"/></svg>
+      <span class="label">Open PowerShell</span>
+    </button>
+  </div>
 
   <div class="gap-sm"></div>
 
   <!-- Primary panel toggles -->
   <div class="panel-group">
-    <button class="icon-btn" id="btn-projects" title="Projects" onclick="sendAction('toggle_projects')">&#128194;</button>
     <button class="icon-btn" id="btn-tasks" title="Tasks" onclick="sendAction('toggle_tasks')">&#128203;</button>
     <button class="icon-btn" id="btn-chat" title="Chat" onclick="sendAction('toggle_chat')">&#128172;</button>
     <button class="icon-btn" id="btn-activity" title="Activity" onclick="sendAction('toggle_activity')">&#9889;</button>
@@ -257,12 +279,6 @@
         <span id="progressText">0/0</span>
       </div>
     </div>
-
-    <div class="divider"></div>
-
-    <div class="sessions-group" id="sessionsGroup">
-      <!-- Session chips injected dynamically -->
-    </div>
   </div>
 </div>
 
@@ -274,11 +290,29 @@
     }
   }
 
-  function sendTerminalClick(terminalName) {
-    if (window.chrome && window.chrome.webview) {
-      window.chrome.webview.postMessage({ type: 'switch_terminal', name: terminalName });
-    }
+  // The M menu and the project picker open under their button, so send its position (CSS px).
+  // A click with detail 0 came from the keyboard (Enter/Space): the popup then focuses its first item.
+  function sendPopupAction(action, btn, ev) {
+    if (!(window.chrome && window.chrome.webview)) return;
+    const r = btn.getBoundingClientRect();
+    window.chrome.webview.postMessage({
+      type: 'action', action: action,
+      rect: { x: r.left, y: r.top, w: r.width, h: r.height },
+      keyboard: !!ev && ev.detail === 0
+    });
   }
+
+  // ============ Narrow window ============
+  // Labels go first when the right-hand project/task info would be squeezed below a readable
+  // width; measured rather than a fixed breakpoint, so it holds at any zoom level.
+  const MIN_INFO_WIDTH = 260;
+  function fitActions() {
+    document.body.classList.remove('compact');
+    const zone = document.querySelector('.dashboard-zone');
+    if (zone && zone.clientWidth < MIN_INFO_WIDTH) document.body.classList.add('compact');
+  }
+  window.addEventListener('resize', fitActions);
+  fitActions();
 
   // ============ C# → JS Communication ============
   if (window.chrome && window.chrome.webview) {
@@ -300,14 +334,10 @@
         updateProject(msg);
       } else if (msg.type === 'task') {
         updateTask(msg);
-      } else if (msg.type === 'sessions') {
-        updateSessions(msg.sessions);
       } else if (msg.type === 'inbox_count') {
         updateInboxBadge(msg.count);
       } else if (msg.type === 'panel_state') {
         updatePanelState(msg.panel, msg.visible);
-      } else if (msg.type === 'active_session') {
-        setActiveSession(msg.name);
       } else if (msg.type === 'version') {
         document.getElementById('appVersion').textContent = 'MultiTerminal ' + msg.version;
       }
@@ -316,8 +346,12 @@
 
   // ============ Update Functions ============
   function updateProject(data) {
-    document.getElementById('projectName').textContent = data.name || '—';
-    document.getElementById('branchName').textContent = data.branch || '—';
+    const nameEl = document.getElementById('projectName');
+    nameEl.textContent = data.name || '—';
+    nameEl.title = data.name || '';
+    const branchEl = document.getElementById('branchName');
+    branchEl.textContent = data.branch || '—';
+    branchEl.title = data.branch || '';
   }
 
   function updateTask(data) {
@@ -344,24 +378,6 @@
     }
   }
 
-  function updateSessions(sessions) {
-    const container = document.getElementById('sessionsGroup');
-    container.innerHTML = '';
-
-    if (!sessions || sessions.length === 0) {
-      container.innerHTML = '<span style="font-size:12px;color:var(--text-dim)">No terminals</span>';
-      return;
-    }
-
-    sessions.forEach(s => {
-      const chip = document.createElement('div');
-      chip.className = 'session-chip' + (s.active ? ' active' : '');
-      chip.onclick = () => sendTerminalClick(s.name);
-      chip.innerHTML = '<div class="status-dot ' + escapeHtml(s.status || 'idle') + '"></div>' + escapeHtml(s.name);
-      container.appendChild(chip);
-    });
-  }
-
   function updateInboxBadge(count) {
     const badge = document.getElementById('inboxBadge');
     if (count > 0) {
@@ -379,21 +395,6 @@
     }
   }
 
-  function setActiveSession(name) {
-    const chips = document.querySelectorAll('.session-chip');
-    chips.forEach(chip => {
-      const chipName = chip.textContent.trim();
-      chip.classList.toggle('active', chipName === name);
-    });
-  }
-
-
-  // ============ Utilities ============
-  function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
-  }
 
   // ============ Ready Signal ============
   if (window.chrome && window.chrome.webview) {

@@ -64,6 +64,15 @@ namespace MultiTerminal.Terminal
         private WebView2 _webView;
         private bool _isInitialized;
         private bool _isInitializing;
+
+        // Host-side copy of the terminal menu's open state (SetContextMenuOpen), read by the Esc
+        // handler below on the UI thread, so it needs no round trip to the page (11edbec4).
+        // terminal.html keeps its own mirror of both (contextMenuOpen, swallowEscapeUntilKeyUp).
+        private bool _contextMenuOpen;
+
+        // Which Esc events are taken from the page once the menu is dismissed: the dismissing
+        // press's auto-repeats and keyup too, with no time-based expiry (see EscapeMenuLatch).
+        private readonly EscapeMenuLatch _escapeLatch = new EscapeMenuLatch();
         private TerminalTheme _theme = TerminalTheme.Dark;
         private float _fontSize = 10f;
         private int _cols = 80;
@@ -94,6 +103,7 @@ namespace MultiTerminal.Terminal
         /// Debug log sink, wired by the owning TerminalControl. Null until wired, so all
         /// call sites use the null-conditional.
         /// </summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public DebugLogService DebugLogService { get; set; }
 
         /// <summary>
@@ -142,6 +152,11 @@ namespace MultiTerminal.Terminal
         public event EventHandler<TerminalContextMenuEventArgs> ContextMenuRequested;
 
         /// <summary>
+        /// Event fired when Esc is pressed while the context menu is open; the host closes it.
+        /// </summary>
+        public event EventHandler ContextMenuDismissRequested;
+
+        /// <summary>
         /// Event fired when WebView2 initialization completes.
         /// </summary>
         public event EventHandler Initialized;
@@ -178,6 +193,10 @@ namespace MultiTerminal.Terminal
 
         public WebViewTerminalRenderer()
         {
+            _typer = new PacedTyper(
+                SendTypedCharacter,
+                isGone: () => _webView == null || _webView.IsDisposed,
+                logError: msg => DebugLogService?.Error("WebViewTerminalRenderer", msg));
             InitializeComponent();
         }
 
@@ -195,6 +214,13 @@ namespace MultiTerminal.Terminal
                 Dock = DockStyle.Fill,
                 Name = "webView"
             };
+
+            // Raised by the WinForms WebView2 from CoreWebView2Controller.AcceleratorKeyPressed,
+            // with e.Handled passed back (checked in Microsoft.Web.WebView2.WinForms
+            // 1.0.3800.47). Escape is always an accelerator, so this sees Esc before the page.
+            _webView.KeyDown += OnWebViewKeyDown;
+            _webView.KeyUp += OnWebViewKeyUp;
+            _webView.LostFocus += OnWebViewLostFocus;
 
             Controls.Add(_webView);
 
@@ -236,7 +262,7 @@ namespace MultiTerminal.Terminal
                     // serve a stale copy of the document on the same file:// URL.
                     string baseUri = new Uri(htmlPath).AbsoluteUri;
                     long bust = File.GetLastWriteTimeUtc(htmlPath).Ticks;
-                    string navUri = baseUri + "?v=" + bust;
+                    string navUri = BuildTerminalPageUri(baseUri, bust, Environment.OSVersion.Version.Build);
                     _webView.CoreWebView2.Navigate(navUri);
                 }
                 else
@@ -251,6 +277,24 @@ namespace MultiTerminal.Terminal
                 ShowError("Failed to initialize WebView2: " + ex.Message);
             }
         }
+
+        /// <summary>
+        /// The terminal page's URL: <c>?v=</c> busts WebView2's cache (the file's mtime) and
+        /// <c>&amp;winbuild=</c> is the Windows build number, which the page hands to xterm.js as
+        /// <c>windowsPty.buildNumber</c> so xterm applies its ConPTY-specific handling (GitHub #51).
+        /// The page builds the terminal on load, before any host message, so it has to arrive with the URL.
+        /// A build of 0 or less (unknown) is left out and the page falls back to xterm's defaults.
+        /// </summary>
+        internal static string BuildTerminalPageUri(string baseUri, long cacheBust, int windowsBuild)
+        {
+            string uri = baseUri + "?v=" + cacheBust.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (windowsBuild > 0)
+                uri += "&" + WindowsBuildParam + "=" + windowsBuild.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return uri;
+        }
+
+        /// <summary>The query parameter terminal.html's <c>readWindowsPty</c> reads. A string contract across files.</summary>
+        internal const string WindowsBuildParam = "winbuild";
 
         private string GetTerminalHtmlPath()
         {
@@ -343,7 +387,18 @@ namespace MultiTerminal.Terminal
                         break;
 
                     case "paste":
-                        OnPasteRequested();
+                        PasteFromClipboard();
+                        break;
+
+                    case "log":
+                        OnPageLog(message.Level, message.Message);
+                        break;
+
+                    case "dismissContextMenu":
+                        // Esc pressed while the Shift+Right-click menu was open (GH #24). The page's
+                        // path: normally OnWebViewKeyDown has already taken the Esc (11edbec4).
+                        DebugLogService?.Trace("WebViewTerminalRenderer", "dismissContextMenu from page (host-side menu flag: " + _contextMenuOpen + ")");
+                        ContextMenuDismissRequested?.Invoke(this, EventArgs.Empty);
                         break;
 
                     case "copy":
@@ -392,6 +447,18 @@ namespace MultiTerminal.Terminal
             TerminalResized?.Invoke(this, new TerminalSizeEventArgs(_cols, _rows));
         }
 
+        /// <summary>Inputs at least this long (a paste, not a keystroke) are logged with their size.</summary>
+        private const int LargeInputLogThreshold = 1024;
+
+        private static readonly byte[] BracketedPasteStart = Encoding.ASCII.GetBytes("\x1b[200~");
+        private static readonly byte[] BracketedPasteEnd = Encoding.ASCII.GetBytes("\x1b[201~");
+
+        private static bool StartsWith(byte[] data, byte[] prefix) =>
+            data.Length >= prefix.Length && data.AsSpan(0, prefix.Length).SequenceEqual(prefix);
+
+        private static bool EndsWith(byte[] data, byte[] suffix) =>
+            data.Length >= suffix.Length && data.AsSpan(data.Length - suffix.Length).SequenceEqual(suffix);
+
         private void OnTerminalInput(string base64Data)
         {
             if (string.IsNullOrEmpty(base64Data)) return;
@@ -418,6 +485,20 @@ namespace MultiTerminal.Terminal
                     // Alt+V
                     AltVKeyPressed?.Invoke(this, EventArgs.Empty);
                     return; // Don't send to terminal
+                }
+
+                bool bracketed = StartsWith(data, BracketedPasteStart);
+                if (bracketed || data.Length >= LargeInputLogThreshold)
+                {
+                    // A paste arrives as one input message. Logging its size lets a truncated
+                    // paste (GH #24.3) be told apart: was it short here, or lost after ConPTY?
+                    // For a bracketed paste, also whether the closing ESC[201~ is present — a
+                    // lost closer leaves the app stuck inside the paste. Sizes and flags only,
+                    // never content.
+                    string bracketInfo = bracketed
+                        ? $" (bracketed: starts=true, ends={EndsWith(data, BracketedPasteEnd).ToString().ToLowerInvariant()})"
+                        : string.Empty;
+                    DebugLogService?.Info("WebViewTerminalRenderer", $"Input: {data.Length} bytes forwarded to ConPTY{bracketInfo}");
                 }
 
                 DataReceived?.Invoke(data);
@@ -455,27 +536,134 @@ namespace MultiTerminal.Terminal
         private void OnContextMenuRequested(int x, int y, string selectedText)
         {
             var location = new Point(x, y);
-            ContextMenuRequested?.Invoke(this, new TerminalContextMenuEventArgs(location, selectedText));
-        }
-
-        private void OnPasteRequested()
-        {
-            // Read clipboard on UI thread and send to terminal
-            if (System.Windows.Forms.Clipboard.ContainsText())
+            try
             {
-                string text = System.Windows.Forms.Clipboard.GetText();
-                if (!string.IsNullOrEmpty(text))
+                ContextMenuRequested?.Invoke(this, new TerminalContextMenuEventArgs(location, selectedText));
+            }
+            finally
+            {
+                // The page marked its menu open when it asked (terminal.html requestContextMenu). Only
+                // a shown menu ever clears that (Closed -> contextMenu:0), so a host with no
+                // subscriber (the Oracle pane) or a handler that threw before showing would leave
+                // every later Esc swallowed. ContextMenuStrip.Show does not block, so the flag is
+                // set here only if a menu really is up. An exception still reaches the caller's
+                // catch and is logged there.
+                if (!_contextMenuOpen && _isInitialized && _webView?.CoreWebView2 != null)
                 {
-                    byte[] data = System.Text.Encoding.UTF8.GetBytes(text);
-                    DataReceived?.Invoke(data);
+                    DebugLogService?.Trace("WebViewTerminalRenderer", "Menu requested but none shown; clearing the page's menu flag");
+                    _webView.CoreWebView2.PostWebMessageAsString("contextMenu:0");
                 }
             }
+        }
+
+        /// <summary>Longest page log message written to the debug log; the text comes from the page.</summary>
+        private const int MaxPageLogLength = 500;
+
+        private void OnPageLog(string level, string text)
+        {
+            if (DebugLogService == null) return;
+            text ??= string.Empty;
+            if (text.Length > MaxPageLogLength) text = text.Substring(0, MaxPageLogLength) + "...";
+
+            switch (level)
+            {
+                case "info": DebugLogService.Info("terminal.html", text); break;
+                case "warning": DebugLogService.Warning("terminal.html", text); break;
+                case "error": DebugLogService.Error("terminal.html", text); break;
+                default: DebugLogService.Trace("terminal.html", text); break;
+            }
+        }
+
+        /// <summary>
+        /// Pastes the clipboard into the terminal (GH #24). The ONE paste path: Ctrl+V,
+        /// right-click and the context menu's Paste all end here. The text goes back to xterm.js
+        /// as <c>paste:&lt;base64&gt;</c> and through <c>term.paste()</c>, which applies bracketed
+        /// paste when the app enabled it — writing the text straight to ConPTY, as this used to,
+        /// made the app see it as typed keys. Must run on the UI thread (clipboard is STA).
+        /// </summary>
+        public void PasteFromClipboard()
+        {
+            if (!_isInitialized || _webView?.CoreWebView2 == null)
+            {
+                DebugLogService?.Info("WebViewTerminalRenderer", "Paste ignored: terminal view not ready");
+                return;
+            }
+
+            string text;
+            try
+            {
+                text = ClipboardPaste.ResolvePasteText(
+                    System.Windows.Forms.Clipboard.GetDataObject(),
+                    ClipboardPaste.DefaultImageDirectory,
+                    DateTime.Now);
+            }
+            catch (Exception ex)
+            {
+                // Clipboard locked by another process, or the bitmap could not be saved.
+                DebugLogService?.Error("WebViewTerminalRenderer", "Paste failed: " + ex.Message);
+                return;
+            }
+
+            if (string.IsNullOrEmpty(text)) return;
+
+            byte[] utf8 = Encoding.UTF8.GetBytes(text);
+            DebugLogService?.Info("WebViewTerminalRenderer", $"Paste: {text.Length} chars, {utf8.Length} UTF-8 bytes sent to xterm.js");
+            _webView.CoreWebView2.PostWebMessageAsString("paste:" + Convert.ToBase64String(utf8));
+        }
+
+        /// <summary>
+        /// Tells xterm.js whether the Shift+Right-click menu is showing, so an Esc meant for the
+        /// menu is swallowed there instead of reaching the app (GH #24).
+        /// </summary>
+        public void SetContextMenuOpen(bool open)
+        {
+            _contextMenuOpen = open;
+            DebugLogService?.Trace("WebViewTerminalRenderer", "SetContextMenuOpen(" + open + "), posted to page: " + (_isInitialized && _webView?.CoreWebView2 != null));
+            if (_isInitialized && _webView?.CoreWebView2 != null)
+            {
+                _webView.CoreWebView2.PostWebMessageAsString(open ? "contextMenu:1" : "contextMenu:0");
+            }
+        }
+
+        /// <summary>
+        /// Esc while the terminal menu is open closes it, and the page never sees the key (11edbec4).
+        /// The ContextMenuStrip cannot do this itself: keyboard focus stays in WebView2's
+        /// browser-process window, outside the WinForms message loop its menu filter watches, so
+        /// the dropdown never receives the key. Handling it here does not depend on the page
+        /// knowing the menu is open, which the page-side swallow in terminal.html does.
+        /// </summary>
+        private void OnWebViewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (_escapeLatch.OnKeyDown(e.KeyCode == Keys.Escape, _contextMenuOpen, out bool dismiss))
+            {
+                e.Handled = true;
+            }
+
+            if (dismiss)
+            {
+                DebugLogService?.Trace("WebViewTerminalRenderer", "Esc with the terminal menu open: handled host-side, dismissing");
+                ContextMenuDismissRequested?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        private void OnWebViewKeyUp(object sender, KeyEventArgs e)
+        {
+            if (_escapeLatch.OnKeyUp(e.KeyCode == Keys.Escape))
+            {
+                e.Handled = true;
+            }
+        }
+
+        // A keyup that lands elsewhere (focus moved, app deactivated) must not leave the latch set.
+        private void OnWebViewLostFocus(object sender, EventArgs e)
+        {
+            _escapeLatch.OnLostFocus();
         }
 
         private void OnCopyRequested(string text)
         {
             // Write the selection to the Windows clipboard on the UI thread.
-            // Mirrors OnPasteRequested: the WebView2 page is hosted from a file://
+            // Mirrors PasteFromClipboard: the WebView2 page is hosted from a file://
             // URL where navigator.clipboard.writeText silently fails, so Ctrl-C
             // (and right-click Copy) must route the copy through the host instead.
             if (!string.IsNullOrEmpty(text))
@@ -617,12 +805,13 @@ namespace MultiTerminal.Terminal
         /// <param name="text">Text to type (without line ending - it will be appended)</param>
         /// <param name="lineEnding">Line ending to append: "cr" (\r), "lf" (\n), "crlf" (\r\n), "none"</param>
         /// <param name="charDelayMs">Delay between characters in milliseconds (default: 15ms)</param>
-        public void TypeInputViaXterm(string text, string lineEnding = "cr", int charDelayMs = 15)
+        /// <returns>Completes when the last character has been typed (ticket f7b472c9); at once when not initialized.</returns>
+        public System.Threading.Tasks.Task TypeInputViaXterm(string text, string lineEnding = "cr", int charDelayMs = 15)
         {
             if (!_isInitialized || _webView?.CoreWebView2 == null)
             {
                 DebugLogService?.Trace("WebViewTerminalRenderer", "TypeInputViaXterm: Not initialized");
-                return;
+                return System.Threading.Tasks.Task.CompletedTask;
             }
 
             string ending = lineEnding switch
@@ -635,11 +824,31 @@ namespace MultiTerminal.Terminal
             };
 
             string fullText = text + ending;
-            string base64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(fullText));
 
             DebugLogService?.Trace("WebViewTerminalRenderer", $"TypeInputViaXterm: charDelay={charDelayMs}ms, text=\"{text}\", bytes={fullText.Length}");
 
-            _webView.CoreWebView2.PostWebMessageAsString($"typeInput:{charDelayMs}:{base64}");
+            // Paced by .NET timers, not the page's (ticket f7b472c9): see PacedTyper.
+            return _typer.TypeAsync(fullText, charDelayMs);
+        }
+
+        // Built in the constructor, not on first use, so two first callers cannot get two typers and two gates.
+        private readonly PacedTyper _typer;
+
+        /// <summary>
+        /// One typed character to <see cref="DataReceived"/>. A subscriber's failure is logged and the next character
+        /// still goes, as when each character arrived as its own page message (OnTerminalInput's catch); stopping
+        /// would leave a half-typed line, with no Enter, for the next job to type onto.
+        /// </summary>
+        private void SendTypedCharacter(byte[] bytes)
+        {
+            try
+            {
+                DataReceived?.Invoke(bytes);
+            }
+            catch (Exception ex)
+            {
+                DebugLogService?.Error("WebViewTerminalRenderer", "Typed character not delivered: " + ex.Message);
+            }
         }
 
         /// <summary>
@@ -707,6 +916,90 @@ namespace MultiTerminal.Terminal
             if (_isInitialized && _webView?.CoreWebView2 != null)
             {
                 _webView.CoreWebView2.PostWebMessageAsString("focus:");
+            }
+        }
+
+        /// <summary>
+        /// The text of the screen rows from <paramref name="rowsAbove"/> above the cursor down to the cursor
+        /// row (xterm.js buffer, trailing spaces trimmed), joined by newlines; null when the page is not
+        /// ready or the read fails (ticket 354f1efa). UI thread.
+        /// </summary>
+        public async System.Threading.Tasks.Task<string> ReadRowsNearCursorAsync(int rowsAbove)
+        {
+            if (!_isInitialized || _webView?.CoreWebView2 == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                int rows = Math.Clamp(rowsAbove, 0, 200);
+                string json = await _webView.CoreWebView2.ExecuteScriptAsync(
+                    "window.terminalReadNearCursor ? window.terminalReadNearCursor(" + rows.ToString(System.Globalization.CultureInfo.InvariantCulture) + ") : null");
+                if (string.IsNullOrEmpty(json) || json == "null")
+                {
+                    return null;
+                }
+
+                return System.Text.Json.JsonSerializer.Deserialize<string>(json);
+            }
+            catch (Exception ex)
+            {
+                DebugLogService?.Trace("WebViewTerminalRenderer", $"ReadRowsNearCursorAsync failed: {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// The page's count of keystrokes and pastes a person sent (<c>terminalInputEpoch</c>; terminal reports
+        /// and MT's own typing are not counted), or null when the page cannot be asked (ticket 354f1efa).
+        /// </summary>
+        public async System.Threading.Tasks.Task<long?> ReadInputEpochAsync()
+        {
+            if (!_isInitialized || _webView?.CoreWebView2 == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                string json = await _webView.CoreWebView2.ExecuteScriptAsync("window.terminalInputEpoch ? window.terminalInputEpoch() : null");
+                return long.TryParse(json, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long epoch) ? epoch : null;
+            }
+            catch (Exception ex)
+            {
+                DebugLogService?.Trace("WebViewTerminalRenderer", $"ReadInputEpochAsync failed: {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Sends a CR only if the page's input count still equals <paramref name="epoch"/>, checked and sent in one
+        /// step in the page (<c>terminalSendEnterIfNoInputSince</c>), so no keystroke can come between them
+        /// (ticket 354f1efa). True sent, false withheld, null when the page cannot be asked.
+        /// </summary>
+        public async System.Threading.Tasks.Task<bool?> SendEnterIfNoInputSinceAsync(long epoch)
+        {
+            if (!_isInitialized || _webView?.CoreWebView2 == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                string json = await _webView.CoreWebView2.ExecuteScriptAsync(
+                    "window.terminalSendEnterIfNoInputSince ? window.terminalSendEnterIfNoInputSince(" + epoch.ToString(System.Globalization.CultureInfo.InvariantCulture) + ") : null");
+                return json switch
+                {
+                    "true" => true,
+                    "false" => false,
+                    _ => null,
+                };
+            }
+            catch (Exception ex)
+            {
+                DebugLogService?.Trace("WebViewTerminalRenderer", $"SendEnterIfNoInputSinceAsync failed: {ex.Message}");
+                return null;
             }
         }
 
@@ -1042,6 +1335,9 @@ namespace MultiTerminal.Terminal
                     {
                         _webView.CoreWebView2.WebMessageReceived -= OnWebMessageReceived;
                     }
+                    _webView.KeyDown -= OnWebViewKeyDown;
+                    _webView.KeyUp -= OnWebViewKeyUp;
+                    _webView.LostFocus -= OnWebViewLostFocus;
                     _webView.Dispose();
                     _webView = null;
                 }
@@ -1069,6 +1365,11 @@ namespace MultiTerminal.Terminal
             /// counter would parse as garbage. A string round-trips whatever the counter produces.
             /// </summary>
             public string EnterJobId { get; set; }
+
+            /// <summary>Level and text of a <c>log</c> message from the page.</summary>
+            public string Level { get; set; }
+
+            public string Message { get; set; }
         }
 
         /// <summary>
@@ -1174,6 +1475,8 @@ namespace MultiTerminal.Terminal
                 case "title": msg.Title = value; break;
                 case "selectedtext": msg.SelectedText = value; break;
                 case "enterjobid": msg.EnterJobId = value; break;
+                case "level": msg.Level = value; break;
+                case "message": msg.Message = value; break;
             }
         }
 

@@ -2,8 +2,17 @@
 
 A multi-agent coordination system for Claude Code. WinForms desktop app (C#/.NET) with integrated REST API (port 5050), MCP server, and WebView2-based UI panels.
 
-> Agent behavioral instructions (kanban workflow, MCP tools, messaging, task terminology) are in the MultiTerminal plugin CLAUDE.md. This file is only the codebase reference for working on MT source code.
+> Agent behavioral instructions (kanban workflow, messaging, task terminology, MT events) are the MultiTerminal plugin's `agent-rules.md`, which the plugin's `agent-rules-hook.js` prints into every session (Claude Code does not load a plugin's CLAUDE.md). MT-repo-only working rules (build/deploy, this machine, license) are in `.claude/rules/mt-dev-rules.md`. This file is only the codebase reference for working on MT source code.
 > Detailed reference tables (database schema, folder map, task guides, events) are in `.claude/rules/` and load on demand.
+
+| Before changing | Read |
+|---|---|
+| Session launch/resume/restore, including launch work in `MainForm.cs` | `launch-session-choice.md` |
+| Tests and verification strategy | `verification-discipline.md` |
+| Claude profiles, including profile work in `MainForm.cs` | `claude-profiles.md` |
+| Checklist dependency graphs | `checklist-graph.md` |
+| `MessageBroker` region extraction | `broker-extraction-pattern.md` |
+| ClarionAssistant embedded-session integration | `ca-embedded-sessions.md` |
 
 ## ⛔ YOU ARE RUNNING INSIDE MULTITERMINAL — READ FIRST
 
@@ -11,8 +20,8 @@ A multi-agent coordination system for Claude Code. WinForms desktop app (C#/.NET
 
 - **NEVER end/kill the running MultiTerminal process.** No `taskkill`, no `Stop-Process MultiTerminal`, nothing that ends MT. Killing it ends your own host (and every sibling terminal). There is no scenario where you do this.
 - **NEVER launch `MultiTerminal.exe` yourself.** Don't start a second instance (from `staged`, `Deploy`, or anywhere). The human owns MT's lifecycle. If MT needs (re)starting, ask the human to do it.
-- **Build = safe, and does NOT affect the running app.** `dotnet build MultiTerminal.csproj -c Debug` compiles and the csproj `CopyToStaged` target mirrors output into the **shared staged folder** `H:\DevLaptop\ClarionPowerShell\staged` (this machine's default; env var `MULTITERMINAL_STAGED_PATH` overrides, stamped via `.build-info.json`). **Staged is NOT where MT runs from**, so building never disturbs the live app. Build freely to check for errors.
-- **The live app runs from the Deploy folder** `H:\DevLaptop\ClarionPowerShell\Deploy` (this machine's default; env var `MULTITERMINAL_DEPLOY_PATH` overrides). It is populated only by `deploy.ps1`, which copies `staged → Deploy`.
+- **Build = safe, and does NOT affect the running app.** `dotnet build MultiTerminal.csproj -c Debug` compiles and the csproj `CopyToStaged` target mirrors output into the **shared staged folder** `H:\DevLaptop\ClarionPowerShell\staged` (this machine's default; env var `MULTITERMINAL_STAGED_PATH` overrides, stamped via `.build-info.json`). **Staged is not where MT is supposed to run from**, so normally building never disturbs the live app. But the human sometimes launches MT from staged: check the running process's path and read the stamp before assuming. If MT is running from staged, point the build's mirror elsewhere with `-p:SharedStagedPath=<a scratch folder>` so it cannot collide with the running binaries. Otherwise, build freely to check for errors.
+- **The live app runs from the Deploy folder** `H:\DevLaptop\ClarionPowerShell\Deploy` (this machine's default; env var `MULTITERMINAL_DEPLOY_PATH` overrides). It is populated only by `deploy.ps1`, which copies `staged → Deploy` and then installs the MCP server the build staged (`staged\mcp-server`, stamped with its commit and tool names in `.mcp-stamp.json`) into `%APPDATA%\multiterminal\mcp`. Deploy refuses, before touching anything, when that would drop a live tool or the live server's commit is not in the staged build (`-SkipMcpSync` deploys the binaries only, `-ForceMcp` overrides); see `scripts/check-mcp-deploy.ps1`.
 - **You CANNOT deploy.** `deploy.ps1` hard-refuses while `MultiTerminal.exe` is running (locked files) — and it's always running because you're in it. **Only the human** can: exit MT → run `deploy.ps1` → relaunch from `Deploy`. So the path to make your code changes go live is: *you build (→ staged); the human deploys + restarts.*
 - **Live-testing your changes** therefore means asking the human to deploy+restart first, then exercising the new behavior. You cannot self-serve a "rebuild + restart MT" loop.
 - **⚠️ READ THE STAMP — NEVER TRUST A CLAIM ABOUT WHAT IS IN `staged` OR `Deploy`.** Both folders carry a `.build-info.json` recording the exact branch + commit + source worktree that last wrote them. **That file is the only authority.** A ticket card, a continuation note, a sibling agent, or this document telling you what is deployed is a *claim*, and claims here go stale constantly — any worktree's build silently re-clobbers `staged`, so it frequently holds a task branch rather than `main`. Before you conclude a change is or isn't live, before any deploy, and before believing a card's "not yet live" blocker: `cat` the stamp. Recorded incidents: three cards simultaneously asserting a `staged` commit that was wrong (a deploy would have *removed* a working fix that was live but not on `main`); and a card asserting `Deploy` was `fff6488` when the stamp read `5387dc0`, which had already made the ticket's standing "never executed live" blocker false.
@@ -20,12 +29,12 @@ A multi-agent coordination system for Claude Code. WinForms desktop app (C#/.NET
 ## Architecture
 
 ```
-MainForm.cs (8.4K LOC) - UI Host, 11 WebView2 panels
+MainForm.cs (8.4K LOC) - UI Host, WebView2 panels
   REST API (port 5050) - 24 controllers in API/Controllers/
   MessageBroker.cs (8.0K LOC) - Central hub, routes messages, fires events
   SQLite (TaskDatabase.cs 7.3K LOC) - 21+ tables: tasks, sessions, knowledge, profiles
   CodeGraph (Roslyn) - CodeGraphDatabase + CSharpCodeGraphIndexer, cg_ tables in same SQLite
-  MCP Server (Node.js) - 92 tools at %APPDATA%/multiterminal/mcp
+  MCP Server (Node.js) - 110 tools at %APPDATA%/multiterminal/mcp (counted 2026-10-16: `name: "` lines in mcp/index.js)
 ```
 
 ## Code Graph Auto-Indexing
@@ -74,7 +83,7 @@ Present-but-unparseable or clamped values are logged (`DebugLogService` "CodeGra
 2. Add persistence to `TaskDatabase.cs` (table + CRUD + migration)
 3. Add routing to `MessageBroker.cs` (methods + events)
 4. Add MCP tool to Node.js server if agents need access
-5. Add REST endpoint to `API/Controllers/` if HTTP needed
+5. Add REST endpoint to `API/Controllers/` if HTTP needed; add every new or changed route to `docs/html/api-reference.html` too, or `ApiReferenceRouteDriftTests` fails
 
 **Adding an MCP Tool:**
 1. Add tool definition in `%APPDATA%/multiterminal/mcp/index.js`
@@ -113,7 +122,7 @@ If a new rule starts firing across many files, the right move is usually: (1) de
 
 ### Continuous Integration (GitHub Actions)
 
-Every push to `main` / `master` / `integration/**` and every PR runs `.github/workflows/ci.yml` on a **windows-latest** runner (the app is WinForms/WebView2 on `net8.0-windows` and cannot build on Linux). One job runs, in order: verify the bundled `tools/rg.exe` matches the SHA256 in `tools/rg.provenance.txt` → `dotnet restore` + `dotnet build MultiTerminal.csproj -c Debug` (with `TreatWarningsAsErrors` this build **is** the C# lint gate) → `dotnet build -c Release` (runs the fatal Release-only `StageMcpForInstaller`, so a broken deploy/installer-staging path fails CI) → `dotnet build AgentProcessTest` (a console harness, not a test target, but it ProjectReferences the app so this catches API-break rot) → `dotnet test MultiTerminal.Tests/MultiTerminal.Tests.csproj` (the only xUnit project) → `npm ci` + `npm run lint` (ESLint over `hooks/` + `scripts/`) → `node --test mcp/test/*.test.mjs` (the MCP server's `projectId` traversal fixtures + the tool-def↔handler consistency gate). NuGet (`~/.nuget/packages`) and npm are cached; third-party actions are pinned to commit SHAs; the token is read-only.
+Every push to `main` / `master` / `integration/**` and every PR runs `.github/workflows/ci.yml` on a **windows-latest** runner (the app is WinForms/WebView2 on `net10.0-windows` and cannot build on Linux). One job runs, in order: verify the bundled `tools/rg.exe` matches the SHA256 in `tools/rg.provenance.txt` → `dotnet restore` + `dotnet build MultiTerminal.csproj -c Debug` (with `TreatWarningsAsErrors` this build **is** the C# lint gate) → `dotnet build -c Release` (runs the fatal Release-only `StageMcpForInstaller`, so a broken deploy/installer-staging path fails CI) → `dotnet build AgentProcessTest` (a console harness, not a test target, but it ProjectReferences the app so this catches API-break rot) → `dotnet test MultiTerminal.Tests/MultiTerminal.Tests.csproj` (the only xUnit project) → `npm ci` + `npm run lint` (ESLint over `hooks/` + `scripts/`) → `node --test mcp/test/*.test.mjs` (the MCP server's `projectId` traversal fixtures + the tool-def↔handler consistency gate). NuGet (`~/.nuget/packages`) and npm are cached; third-party actions are pinned to commit SHAs; the token is read-only.
 
 **Reproduce locally** (from the repo root) — these are the exact CI commands:
 
@@ -126,7 +135,7 @@ npm ci && npm run lint
 node --test mcp/test/*.test.mjs          # needs Node >= 21 for the glob
 ```
 
-**SDK note:** the runner uses whatever SDK `windows-latest` ships (currently 10.x); there is deliberately **no `global.json`** pinning .NET 8, because dev machines here run SDK 9 and a hard 8.0.x pin would break their local build. The build is SDK-tolerant by design — the framework is fixed by the `net8.0-windows` TFM and analyzers are pinned via NuGet packages — and CI logs the resolved SDK ("Log toolchain versions" step) so drift stays visible.
+**SDK note:** the app targets **.NET 10 LTS** (`net10.0-windows`, moved from .NET 8 in task 12866c92 / GH #47 before .NET 8's end of support on 10 Nov 2026), so building needs **SDK 10 or later**; `setup-dotnet` installs `10.0.x`. There is deliberately **no `global.json`**: a pin to one SDK band would break a dev machine that only has a newer one. The build is SDK-tolerant by design — the framework is fixed by the TFM and analyzers are pinned via NuGet packages (`Microsoft.CodeAnalysis.NetAnalyzers` 10.0.403) — and CI logs the resolved SDK ("Log toolchain versions" step) so drift stays visible. The **MCP Gateway** (`McpGateway.exe`) is a separate source tree that still targets `net8.0` and is published framework-dependent, so it needs its own retarget.
 
 **CI-specific build behavior:** the dev-only `AfterTargets="Build"` targets are neutralized on the runner so they neither fail nor spam the log. `CopyToStaged`'s mirror (default `H:\...\staged`) is redirected to a runner-workspace dir via the `MULTITERMINAL_STAGED_PATH` env override, and `SyncMcpServer` self-skips when `CI=true` (see `scripts/sync-mcp-server.ps1`) because there is no live `%APPDATA%` install to refresh — the **fatal** Release installer-staging path (`StageMcpForInstaller`, `-FailOnError`) is never skipped, which is exactly why the Release build step above is meaningful CI coverage. If you add a new node test file under `mcp/test/`, the glob picks it up automatically; if you add a new .NET test **project**, add its `dotnet test` invocation to the workflow. If you intentionally update `tools/rg.exe`, update `tools/rg.provenance.txt` (version + SHA256) in the same commit or the integrity step fails.
 

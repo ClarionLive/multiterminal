@@ -13,13 +13,18 @@ namespace MultiTerminal.MCPServer.Services
     {
         /// <summary>
         /// Callback to spawn a new ConPTY terminal.
-        /// Parameters: (agentName, agentType, workingDir, initialPrompt, spawnerName)
+        /// Parameters: (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel).
+        /// requestedModel is spawn_helper's optional model (ticket b0d2f090); null means the project's or
+        /// the global helper model. A name the model allow-pattern rejects is refused with an error and no pane.
+        /// spawnerDocId is the pane the caller's launch nonce PROVED, or null (ticket c8ee0eec: a helper
+        /// in a folder no project owns inherits that pane's Claude profile); spawnerName is only what
+        /// the caller said its name was.
         /// Returns: (success, docId, errorMessage, terminalName) — terminalName is the identity the
         /// broker ACTUALLY registered (task 77d1182f): a requested name that was already held comes
         /// back suffixed ("Name-2"), so callers must report and address the returned name, not the
         /// one they asked for.
         /// </summary>
-        public Func<string, string, string, string, string, Task<(bool success, string docId, string error, string terminalName)>> OnSpawnRequested { get; set; }
+        public Func<string, string, string, string, string, string, string, Task<(bool success, string docId, string error, string terminalName)>> OnSpawnRequested { get; set; }
 
         /// <summary>
         /// Callback to spawn a headless AgentProcess.
@@ -36,6 +41,43 @@ namespace MultiTerminal.MCPServer.Services
         public SpawnJobStore Jobs { get; } = new SpawnJobStore();
 
         /// <summary>
+        /// Which proven pane spawned which helper pane (task 7f389704): SpawnController records into it
+        /// and authorizes close_helper against it; MainForm forgets a pane when it leaves the dock.
+        /// </summary>
+        public SpawnedPaneRegistry Panes { get; } = new SpawnedPaneRegistry();
+
+        /// <summary>
+        /// Callback that closes a terminal pane by DocId, set by MainForm (task 7f389704). It closes the
+        /// pane exactly as clicking its tab's ✕ does, which kills the pane's process tree. Returns
+        /// whether a pane with that DocId was open. Authorization is the caller's job, not this one's.
+        /// </summary>
+        public Func<string, Task<bool>> OnCloseRequested { get; set; }
+
+        /// <summary>
+        /// Closes the helper pane <paramref name="helperDocId"/>. The caller must already have checked
+        /// that the requester spawned it. Returns (closed, error): error is set when MainForm has not
+        /// registered the callback or the close threw; closed is false with no error when no pane with
+        /// that DocId was open.
+        /// </summary>
+        public async Task<(bool closed, string error)> CloseSpawnedPaneAsync(string helperDocId)
+        {
+            if (OnCloseRequested == null)
+            {
+                return (false, "Close callback not registered. MainForm not initialized.");
+            }
+
+            try
+            {
+                return (await OnCloseRequested(helperDocId), null);
+            }
+            catch (Exception ex)
+            {
+                // MainForm closes inside Control.Invoke, which wraps what the close threw.
+                return (false, $"Close failed: {(ex.InnerException ?? ex).Message}");
+            }
+        }
+
+        /// <summary>
         /// Request to spawn a new teammate terminal (ConPTY mode).
         /// </summary>
         public async Task<(bool success, string docId, string error, string terminalName)> SpawnTeammateAsync(
@@ -43,7 +85,9 @@ namespace MultiTerminal.MCPServer.Services
             string agentType,
             string workingDir,
             string initialPrompt,
-            string spawnerName)
+            string spawnerName,
+            string spawnerDocId = null,
+            string requestedModel = null)
         {
             if (OnSpawnRequested == null)
             {
@@ -73,7 +117,7 @@ namespace MultiTerminal.MCPServer.Services
 
             try
             {
-                var result = await OnSpawnRequested(agentName, agentType, workingDir, initialPrompt, spawnerName);
+                var result = await OnSpawnRequested(agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel);
                 return result;
             }
             catch (Exception ex)

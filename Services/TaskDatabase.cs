@@ -248,6 +248,11 @@ namespace MultiTerminal.Services
             RunMigration(nameof(MigrateAddBranchMetadata), MigrateAddBranchMetadata);
             RunMigration(nameof(MigrateAddAgentToTaskWorktrees), MigrateAddAgentToTaskWorktrees);
             RunMigration(nameof(MigrateNormalizeNoteTabPaths), MigrateNormalizeNoteTabPaths);
+            RunMigration(nameof(MigrateAddNoteTabAuthorship), MigrateAddNoteTabAuthorship);
+            RunMigration(nameof(MigrateAddNoteTabReadState), MigrateAddNoteTabReadState);
+            RunMigration(nameof(MigrateAddNoteTabPinAndCategory), MigrateAddNoteTabPinAndCategory);
+            RunMigration(nameof(MigrateAddPaneLaunches), MigrateAddPaneLaunches);
+            RunMigration(nameof(MigrateAddPaneLaunchSeqAndMtRuns), MigrateAddPaneLaunchSeqAndMtRuns);
 
             // Seed default agent profiles on first run
             SeedDefaultProfiles();
@@ -591,7 +596,21 @@ namespace MultiTerminal.Services
                     is_default INTEGER NOT NULL DEFAULT 0,
                     created_at DATETIME DEFAULT (datetime('now')),
                     updated_at DATETIME DEFAULT (datetime('now')),
+                    created_by TEXT,
+                    updated_by TEXT,
+                    agent_rev INTEGER NOT NULL DEFAULT 0,
+                    owner_read_rev INTEGER NOT NULL DEFAULT 0,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    category_id INTEGER,
                     UNIQUE(project_path, tab_name)
+                );
+
+                -- Note categories (task 9a4a9d5e): one list for every project. General is built in and
+                -- never stored; a note with category_id NULL is in General. NOCASE stops near-duplicates.
+                CREATE TABLE IF NOT EXISTS note_categories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    created_at DATETIME DEFAULT (datetime('now'))
                 );
             ";
 
@@ -3469,6 +3488,33 @@ namespace MultiTerminal.Services
             command.Parameters.AddWithValue("@taskId", taskId);
             command.Parameters.AddWithValue("@response", response);
             command.Parameters.AddWithValue("@updatedAt", DateTime.UtcNow);
+
+            return command.ExecuteNonQuery() > 0;
+        }
+
+        /// <summary>
+        /// The "still relevant" answer to a stale reminder (ticket 28845a5f): clears the stale tracking like
+        /// <see cref="ClearStaleTracking"/> AND restarts the 7-day clock, so the hourly check does not flag the
+        /// task again at once. paused_at moves to <paramref name="now"/> only while the task is still paused.
+        /// TaskService.RespondToStale mirrors exactly this in its cached clone.
+        /// </summary>
+        public bool ClearStaleTrackingAndRestartClock(string taskId, DateTime now)
+        {
+            using var gate = LockConn();
+            const string sql = @"
+                UPDATE tasks
+                SET stale_level = 0,
+                    flagged_stale_at = NULL,
+                    stale_notified_at = NULL,
+                    stale_response = NULL,
+                    paused_at = CASE WHEN sub_status = 'paused' THEN @now ELSE paused_at END,
+                    updated_at = @now
+                WHERE id = @taskId
+            ";
+
+            using var command = new SQLiteCommand(sql, _connection);
+            command.Parameters.AddWithValue("@taskId", taskId);
+            command.Parameters.AddWithValue("@now", now);
 
             return command.ExecuteNonQuery() > 0;
         }
@@ -6455,13 +6501,20 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Save/upsert a single note tab.
+        /// Save/upsert a single note tab. This is the OWNER's write path (the Notes pane): an update
+        /// clears <c>updated_by</c>, recording that the Owner saved the tab last, which is what stops an
+        /// agent's later <see cref="AgentNoteWriteMode.Replace"/> from discarding the Owner's edit.
+        /// <c>created_by</c> is never touched, so an agent's tab stays marked as the agent's.
+        /// Clearing <c>updated_by</c> also marks the tab read (task c133b27d), and <c>owner_read_rev</c> is
+        /// caught up so the row says so explicitly.
         /// </summary>
-        public void SaveNoteTab(string projectPath, string tabName, string content, int? tabOrder = null, bool? isDefault = null)
+        /// <returns>True when the tab was unread before this save, so the caller can announce the change.</returns>
+        public bool SaveNoteTab(string projectPath, string tabName, string content, int? tabOrder = null, bool? isDefault = null)
         {
             using var gate = LockConn();
-            if (string.IsNullOrEmpty(projectPath) || string.IsNullOrEmpty(tabName)) return;
+            if (string.IsNullOrEmpty(projectPath) || string.IsNullOrEmpty(tabName)) return false;
             projectPath = NormalizeNoteTabPath(projectPath); // canonical key — stable across path-spelling
+            bool wasUnread = FindNoteTabExact(projectPath, tabName)?.IsUnread == true;
 
             // Get current max tab_order if not specified
             if (!tabOrder.HasValue)
@@ -6477,6 +6530,8 @@ namespace MultiTerminal.Services
                 VALUES (@id, @path, @name, @content, @order, @isDefault, datetime('now'), datetime('now'))
                 ON CONFLICT(project_path, tab_name) DO UPDATE SET
                     content = @content,
+                    updated_by = NULL,
+                    owner_read_rev = agent_rev,
                     updated_at = datetime('now')";
             using var cmd = new SQLiteCommand(sql, _connection);
             cmd.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("N").Substring(0, 8));
@@ -6486,7 +6541,319 @@ namespace MultiTerminal.Services
             cmd.Parameters.AddWithValue("@order", tabOrder.Value);
             cmd.Parameters.AddWithValue("@isDefault", (isDefault ?? false) ? 1 : 0);
             cmd.ExecuteNonQuery();
+            return wasUnread;
         }
+
+        /// <summary>
+        /// Every note tab of a project with its authorship, in tab order (task 5d94ac91). Goes through
+        /// <see cref="GetProjectNoteTabs"/> first so a project read here self-heals and migrates exactly
+        /// as it would when the Notes pane opens it.
+        /// </summary>
+        public List<ProjectNoteTab> GetProjectNoteTabDetails(string projectPath)
+        {
+            using var gate = LockConn();
+            var result = new List<ProjectNoteTab>();
+            if (string.IsNullOrEmpty(projectPath)) return result;
+            GetProjectNoteTabs(projectPath); // reentrant under the same lock
+            projectPath = NormalizeNoteTabPath(projectPath);
+
+            const string sql = NoteTabSelectSql + " WHERE t.project_path = @path ORDER BY t.tab_order";
+            using var cmd = new SQLiteCommand(sql, _connection);
+            cmd.Parameters.AddWithValue("@path", projectPath);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                result.Add(ReadNoteTab(reader));
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// The unread rule (task c133b27d), the SQL twin of <see cref="ProjectNoteTab.IsUnread"/>: an agent
+        /// wrote the tab after the Owner last saw it. Rows that predate the read-state columns have
+        /// <c>agent_rev = owner_read_rev = 0</c> and so never count.
+        /// </summary>
+        internal const string NoteTabUnreadSql = "updated_by IS NOT NULL AND agent_rev > owner_read_rev";
+
+        /// <summary>How many of a project's note tabs are unread (task c133b27d). Drives the HUD badge.</summary>
+        public int CountUnreadNoteTabs(string projectPath)
+        {
+            using var gate = LockConn();
+            if (string.IsNullOrEmpty(projectPath)) return 0;
+            projectPath = NormalizeNoteTabPath(projectPath);
+            const string sql = "SELECT COUNT(*) FROM project_note_tabs WHERE project_path = @path AND " + NoteTabUnreadSql;
+            using var cmd = new SQLiteCommand(sql, _connection);
+            cmd.Parameters.AddWithValue("@path", projectPath);
+            return Convert.ToInt32(cmd.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
+        /// The Owner saw <paramref name="tabName"/> as of agent revision <paramref name="seenRev"/>
+        /// (task c133b27d). Takes the revision the pane actually DISPLAYED, never the stored one, so an
+        /// agent write that lands between the pane rendering the tab and this call stays unread.
+        /// <c>MAX</c> keeps a late, stale call from un-reading a newer one.
+        /// </summary>
+        /// <returns>True when the tab went from unread to read.</returns>
+        public bool MarkNoteTabRead(string projectPath, string tabName, long seenRev)
+        {
+            using var gate = LockConn();
+            if (string.IsNullOrEmpty(projectPath) || string.IsNullOrEmpty(tabName) || seenRev <= 0) return false;
+            projectPath = NormalizeNoteTabPath(projectPath);
+            const string sql = @"UPDATE project_note_tabs SET owner_read_rev = MIN(agent_rev, MAX(owner_read_rev, @rev))
+                                 WHERE project_path = @path AND tab_name = @name AND " + NoteTabUnreadSql + @"
+                                   AND MIN(agent_rev, @rev) > owner_read_rev";
+            using var cmd = new SQLiteCommand(sql, _connection);
+            cmd.Parameters.AddWithValue("@path", projectPath);
+            cmd.Parameters.AddWithValue("@name", tabName);
+            cmd.Parameters.AddWithValue("@rev", seenRev);
+            if (cmd.ExecuteNonQuery() == 0) return false;
+            var after = FindNoteTabExact(projectPath, tabName);
+            return after != null && !after.IsUnread;
+        }
+
+        // Exact-name lookup for the Owner's paths (the pane addresses tabs by their stored name).
+        private ProjectNoteTab FindNoteTabExact(string canonicalPath, string tabName)
+        {
+            using var gate = LockConn();
+            const string sql = NoteTabSelectSql + " WHERE t.project_path = @path AND t.tab_name = @name";
+            using var cmd = new SQLiteCommand(sql, _connection);
+            cmd.Parameters.AddWithValue("@path", canonicalPath);
+            cmd.Parameters.AddWithValue("@name", tabName);
+            using var reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadNoteTab(reader) : null;
+        }
+
+        /// <summary>
+        /// Largest note an agent may leave in one tab, measured on the STORED text. Checked in
+        /// <see cref="WriteAgentNoteTab"/> rather than only on the incoming request, because repeated
+        /// appends would otherwise grow a tab without bound (and every write re-sends every tab to each
+        /// open Notes pane).
+        /// </summary>
+        public const int AgentNoteMaxChars = 100_000;
+
+        /// <summary>
+        /// An agent's note write (task 5d94ac91). The one rule that matters: <b>an agent never modifies a
+        /// tab the Owner created</b>. It may only add tabs, and change its OWN tabs:
+        /// <list type="bullet">
+        /// <item><see cref="AgentNoteWriteMode.New"/>: a free name is created. A name the agent already
+        /// owns is refused (so repeated calls update one note rather than piling up copies). A name held
+        /// by the Owner or another agent gets the first free "Name (n)".</item>
+        /// <item><see cref="AgentNoteWriteMode.Append"/>: adds to the agent's own tab, creating it when
+        /// missing. Allowed even after the Owner edited it, because appending removes nothing.</item>
+        /// <item><see cref="AgentNoteWriteMode.Replace"/>: rewrites the agent's own tab, creating it when
+        /// missing, but only while the agent was the last to write it; once the Owner saves it, replace
+        /// is refused and append is the remaining option.</item>
+        /// </list>
+        /// Ownership compares agent names ordinal-ignore-case, the comparison MT routes names with.
+        /// Read, decide and write all happen under one <c>LockConn</c>, which also serializes the
+        /// Notes pane's <see cref="SaveNoteTab"/>, so an Owner save cannot land between the check and
+        /// the write. Every mode is refused when the STORED text would exceed <see cref="AgentNoteMaxChars"/>.
+        /// </summary>
+        public AgentNoteWriteResult WriteAgentNoteTab(string projectPath, string tabName, string content, string agentName, AgentNoteWriteMode mode, string category = null)
+        {
+            using var gate = LockConn();
+            var outcome = WriteAgentNoteTabCore(projectPath, tabName, content, agentName, mode, category, out long? categoryId);
+            if (!outcome.Succeeded) return outcome;
+
+            // Category (task 9a4a9d5e): applied when the note is CREATED, from the shared list only. An
+            // existing note keeps its category, so an agent's append never undoes the Owner refiling it.
+            string requested = category?.Trim();
+            bool created = outcome.Outcome == AgentNoteWriteOutcome.Created;
+            string note = null;
+            if (!string.IsNullOrEmpty(requested))
+            {
+                if (created && categoryId == null && !string.Equals(requested, NoteCategory.General, StringComparison.OrdinalIgnoreCase))
+                    note = $"Unknown category '{requested}'; the note is filed under {NoteCategory.General}. Existing categories: {NoteCategoryListText()}.";
+                else if (!created)
+                    note = "The note already existed, so it keeps its category; a category is applied only when a note is created.";
+            }
+            var stored = FindNoteTabExact(NormalizeNoteTabPath(projectPath), outcome.TabName);
+            return new AgentNoteWriteResult
+            {
+                Outcome = outcome.Outcome,
+                TabName = outcome.TabName,
+                Category = stored?.Category ?? NoteCategory.General,
+                CategoryNote = note,
+            };
+        }
+
+        private AgentNoteWriteResult WriteAgentNoteTabCore(string projectPath, string tabName, string content, string agentName, AgentNoteWriteMode mode, string category, out long? categoryId)
+        {
+            using var gate = LockConn();
+            categoryId = null;
+            tabName = tabName?.Trim();
+            agentName = agentName?.Trim();
+            if (string.IsNullOrEmpty(projectPath)) return AgentNoteWriteResult.Refused(tabName, "A project is required.");
+            if (string.IsNullOrEmpty(tabName)) return AgentNoteWriteResult.Refused(tabName, "A tab name is required.");
+            if (string.IsNullOrEmpty(agentName)) return AgentNoteWriteResult.Refused(tabName, "The writing agent's name is required.");
+            content ??= "";
+            if (content.Length > AgentNoteMaxChars)
+                return AgentNoteWriteResult.Refused(tabName, $"A note is limited to {AgentNoteMaxChars} characters.");
+
+            GetProjectNoteTabs(projectPath); // heal/migrate first so ownership is read off canonical rows
+            projectPath = NormalizeNoteTabPath(projectPath);
+            categoryId = FindNoteCategory(category)?.Id;
+
+            var existing = FindNoteTab(projectPath, tabName);
+            if (existing == null)
+            {
+                InsertAgentNoteTab(projectPath, tabName, content, agentName, categoryId);
+                return new AgentNoteWriteResult { Outcome = AgentNoteWriteOutcome.Created, TabName = tabName };
+            }
+
+            bool own = string.Equals(existing.CreatedBy, agentName, StringComparison.OrdinalIgnoreCase);
+            string holder = existing.CreatedBy == null ? "the Owner" : $"agent {existing.CreatedBy}";
+
+            switch (mode)
+            {
+                case AgentNoteWriteMode.New:
+                    if (own)
+                    {
+                        return AgentNoteWriteResult.Refused(existing.Name,
+                            $"You already have a note named '{existing.Name}'. Use mode 'append' to add to it or 'replace' to rewrite it.");
+                    }
+                    string free = FreeNoteTabName(projectPath, tabName);
+                    InsertAgentNoteTab(projectPath, free, content, agentName, categoryId);
+                    return new AgentNoteWriteResult { Outcome = AgentNoteWriteOutcome.Created, TabName = free };
+
+                case AgentNoteWriteMode.Append:
+                    if (!own)
+                    {
+                        return AgentNoteWriteResult.Refused(existing.Name,
+                            $"'{existing.Name}' was written by {holder}; agents may only append to their own notes. Use mode 'new' to add a separate note.");
+                    }
+                    string current = existing.Content ?? "";
+                    string appended = current.Length == 0 ? content : current.TrimEnd() + "\n\n" + content;
+                    if (appended.Length > AgentNoteMaxChars)
+                    {
+                        return AgentNoteWriteResult.Refused(existing.Name,
+                            $"Appending would make '{existing.Name}' {appended.Length} characters, over the {AgentNoteMaxChars}-character limit. Use mode 'replace' with a shorter note, or 'new'.");
+                    }
+                    UpdateAgentNoteTab(projectPath, existing.Name, appended, agentName);
+                    return new AgentNoteWriteResult { Outcome = AgentNoteWriteOutcome.Appended, TabName = existing.Name };
+
+                case AgentNoteWriteMode.Replace:
+                    if (!own)
+                    {
+                        return AgentNoteWriteResult.Refused(existing.Name,
+                            $"'{existing.Name}' was written by {holder}; agents may only replace their own notes. Use mode 'new' to add a separate note.");
+                    }
+                    if (!string.Equals(existing.UpdatedBy, agentName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string editor = existing.UpdatedBy == null ? "the Owner" : $"agent {existing.UpdatedBy}";
+                        return AgentNoteWriteResult.Refused(existing.Name,
+                            $"'{existing.Name}' was edited by {editor} since you wrote it, so replacing it would discard their changes. Use mode 'append' instead.");
+                    }
+                    UpdateAgentNoteTab(projectPath, existing.Name, content, agentName);
+                    return new AgentNoteWriteResult { Outcome = AgentNoteWriteOutcome.Replaced, TabName = existing.Name };
+
+                default:
+                    return AgentNoteWriteResult.Refused(tabName, $"Unknown write mode '{mode}'.");
+            }
+        }
+
+        // Called only from WriteAgentNoteTab, which already holds LockConn; each re-enters the
+        // (reentrant) lock so the gate census sees every _connection method gated.
+        private ProjectNoteTab FindNoteTab(string canonicalPath, string tabName)
+        {
+            using var gate = LockConn();
+            // tab_name's UNIQUE constraint is case-sensitive (SQLite BINARY), but the Notes pane refuses
+            // a rename that differs only by case; matching NOCASE here keeps an agent from creating
+            // "todo" next to the Owner's "Todo", which the Owner would read as the same tab.
+            const string sql = NoteTabSelectSql + @" WHERE t.project_path = @path AND t.tab_name = @name COLLATE NOCASE
+                                 ORDER BY (t.tab_name = @name) DESC LIMIT 1";
+            using var cmd = new SQLiteCommand(sql, _connection);
+            cmd.Parameters.AddWithValue("@path", canonicalPath);
+            cmd.Parameters.AddWithValue("@name", tabName);
+            using var reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadNoteTab(reader) : null;
+        }
+
+        private string FreeNoteTabName(string canonicalPath, string baseName)
+        {
+            using var gate = LockConn();
+            for (int n = 2; n < 1000; n++)
+            {
+                string candidate = $"{baseName} ({n})";
+                if (FindNoteTab(canonicalPath, candidate) == null) return candidate;
+            }
+            return $"{baseName} ({Guid.NewGuid().ToString("N").Substring(0, 6)})";
+        }
+
+        private void InsertAgentNoteTab(string canonicalPath, string tabName, string content, string agentName, long? categoryId)
+        {
+            using var gate = LockConn();
+            // Never pinned: only the Owner pins (task 9a4a9d5e).
+            const string sql = @"
+                INSERT INTO project_note_tabs (id, project_path, tab_name, content, tab_order, is_default, created_at, updated_at, created_by, updated_by, agent_rev, category_id)
+                VALUES (@id, @path, @name, @content,
+                        (SELECT COALESCE(MAX(tab_order), -1) + 1 FROM project_note_tabs WHERE project_path = @path),
+                        0, datetime('now'), datetime('now'), @agent, @agent, 1, @category)";
+            using var cmd = new SQLiteCommand(sql, _connection);
+            cmd.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("N").Substring(0, 8));
+            cmd.Parameters.AddWithValue("@path", canonicalPath);
+            cmd.Parameters.AddWithValue("@name", tabName);
+            cmd.Parameters.AddWithValue("@content", content);
+            cmd.Parameters.AddWithValue("@agent", agentName);
+            cmd.Parameters.AddWithValue("@category", (object)categoryId ?? DBNull.Value);
+            cmd.ExecuteNonQuery();
+        }
+
+        private void UpdateAgentNoteTab(string canonicalPath, string tabName, string content, string agentName)
+        {
+            using var gate = LockConn();
+            const string sql = @"UPDATE project_note_tabs SET content = @content, updated_by = @agent, updated_at = datetime('now'),
+                                     agent_rev = agent_rev + 1
+                                 WHERE project_path = @path AND tab_name = @name";
+            using var cmd = new SQLiteCommand(sql, _connection);
+            cmd.Parameters.AddWithValue("@path", canonicalPath);
+            cmd.Parameters.AddWithValue("@name", tabName);
+            cmd.Parameters.AddWithValue("@content", content);
+            cmd.Parameters.AddWithValue("@agent", agentName);
+            cmd.ExecuteNonQuery();
+        }
+
+        // The columns ReadNoteTab reads, in its order. The category name is joined in (task 9a4a9d5e);
+        // a note with no category, or one whose category row is gone, reads as General.
+        private const string NoteTabSelectSql = @"SELECT t.tab_name, t.content, t.is_default, t.tab_order, t.created_by, t.updated_by,
+                                     t.updated_at, t.agent_rev, t.owner_read_rev, t.pinned, t.category_id, c.name
+                                 FROM project_note_tabs t LEFT JOIN note_categories c ON c.id = t.category_id";
+
+        private static ProjectNoteTab ReadNoteTab(SQLiteDataReader reader)
+        {
+            DateTime? updatedAt = null;
+            if (!reader.IsDBNull(6) &&
+                DateTime.TryParse(Convert.ToString(reader.GetValue(6), System.Globalization.CultureInfo.InvariantCulture),
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+                    out var parsed))
+            {
+                updatedAt = parsed;
+            }
+
+            return new ProjectNoteTab
+            {
+                Name = reader.GetString(0),
+                Content = reader.IsDBNull(1) ? "" : reader.GetString(1),
+                IsDefault = reader.GetInt32(2) == 1,
+                Order = reader.GetInt32(3),
+                CreatedBy = reader.IsDBNull(4) ? null : reader.GetString(4),
+                UpdatedBy = reader.IsDBNull(5) ? null : reader.GetString(5),
+                UpdatedAt = updatedAt,
+                AgentRev = reader.GetInt64(7),
+                OwnerReadRev = reader.GetInt64(8),
+                IsPinned = reader.GetInt64(9) != 0,
+                CategoryId = reader.IsDBNull(10) || reader.IsDBNull(11) ? null : reader.GetInt64(10),
+                Category = reader.IsDBNull(11) ? NoteCategory.General : reader.GetString(11),
+            };
+        }
+
+        /// <summary>
+        /// The canonical note-tab key for a path, the same form every project_note_tabs read and write
+        /// stores (see <see cref="NormalizeNoteTabPath"/>). Public so a listener can tell whether a
+        /// change announced for one spelling of a project is the project it is showing.
+        /// </summary>
+        public static string CanonicalNoteTabKey(string path) => NormalizeNoteTabPath(path);
 
         /// <summary>
         /// Delete a note tab (cannot delete default tab).
@@ -6520,14 +6887,16 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Reorder note tabs by setting tab_order based on the provided name sequence.
+        /// Reorder the PINNED note tabs by setting tab_order from the provided name sequence (task 9a4a9d5e):
+        /// only the pinned group has a manual order, so an unpinned name is ignored rather than given a
+        /// position that would resurface the next time it is pinned.
         /// </summary>
         public void ReorderNoteTabs(string projectPath, List<string> tabNames)
         {
             using var gate = LockConn();
             if (string.IsNullOrEmpty(projectPath) || tabNames == null) return;
             projectPath = NormalizeNoteTabPath(projectPath); // canonical key — stable across path-spelling
-            const string sql = "UPDATE project_note_tabs SET tab_order = @order WHERE project_path = @path AND tab_name = @name";
+            const string sql = "UPDATE project_note_tabs SET tab_order = @order WHERE project_path = @path AND tab_name = @name AND pinned = 1";
             for (int i = 0; i < tabNames.Count; i++)
             {
                 using var cmd = new SQLiteCommand(sql, _connection);
@@ -6536,6 +6905,162 @@ namespace MultiTerminal.Services
                 cmd.Parameters.AddWithValue("@order", i);
                 cmd.ExecuteNonQuery();
             }
+        }
+
+        /// <summary>
+        /// Pins or unpins a note (task 9a4a9d5e). Owner-only. A newly pinned note goes to the END of the
+        /// pinned group; unpinning leaves its <c>tab_order</c> alone, since unpinned notes are sorted.
+        /// </summary>
+        /// <returns>True when the pin state changed.</returns>
+        public bool SetNoteTabPinned(string projectPath, string tabName, bool pinned)
+        {
+            using var gate = LockConn();
+            if (string.IsNullOrEmpty(projectPath) || string.IsNullOrEmpty(tabName)) return false;
+            projectPath = NormalizeNoteTabPath(projectPath);
+            string sql = pinned
+                ? @"UPDATE project_note_tabs SET pinned = 1,
+                        tab_order = (SELECT COALESCE(MAX(tab_order), -1) + 1 FROM project_note_tabs WHERE project_path = @path AND pinned = 1)
+                    WHERE project_path = @path AND tab_name = @name AND pinned = 0"
+                : "UPDATE project_note_tabs SET pinned = 0 WHERE project_path = @path AND tab_name = @name AND pinned = 1";
+            using var cmd = new SQLiteCommand(sql, _connection);
+            cmd.Parameters.AddWithValue("@path", projectPath);
+            cmd.Parameters.AddWithValue("@name", tabName);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+
+        /// <summary>
+        /// Files a note under a category (task 9a4a9d5e). Owner-only. <paramref name="category"/> is a name
+        /// from the shared list, matched ignoring case; General (or null) clears it. An unknown name changes
+        /// nothing: categories are added through <see cref="AddNoteCategory"/>, never as a side effect.
+        /// </summary>
+        /// <returns>True when the note's category changed.</returns>
+        public bool SetNoteTabCategory(string projectPath, string tabName, string category)
+        {
+            using var gate = LockConn();
+            if (string.IsNullOrEmpty(projectPath) || string.IsNullOrEmpty(tabName)) return false;
+            var target = FindNoteCategory(category);
+            if (target == null) return false;
+            projectPath = NormalizeNoteTabPath(projectPath);
+            const string sql = @"UPDATE project_note_tabs SET category_id = @category
+                                 WHERE project_path = @path AND tab_name = @name AND category_id IS NOT @category";
+            using var cmd = new SQLiteCommand(sql, _connection);
+            cmd.Parameters.AddWithValue("@path", projectPath);
+            cmd.Parameters.AddWithValue("@name", tabName);
+            cmd.Parameters.AddWithValue("@category", (object)target.Id ?? DBNull.Value);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+
+        /// <summary>Longest category name the Notes pane accepts (task 9a4a9d5e).</summary>
+        public const int NoteCategoryMaxLength = 40;
+
+        /// <summary>
+        /// Every category, General first, then the stored ones alphabetically (task 9a4a9d5e). This is the
+        /// order the Notes rail groups in.
+        /// </summary>
+        public List<NoteCategory> ListNoteCategories()
+        {
+            using var gate = LockConn();
+            var result = new List<NoteCategory> { new NoteCategory { Id = null, Name = NoteCategory.General } };
+            using var cmd = new SQLiteCommand("SELECT id, name FROM note_categories ORDER BY name COLLATE NOCASE", _connection);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+                result.Add(new NoteCategory { Id = reader.GetInt64(0), Name = reader.GetString(1) });
+            return result;
+        }
+
+        private string NoteCategoryListText() => string.Join(", ", ListNoteCategories().ConvertAll(c => c.Name));
+
+        /// <summary>
+        /// The category named <paramref name="name"/>, ignoring case; General for null, empty or "General";
+        /// null when no such category exists.
+        /// </summary>
+        public NoteCategory FindNoteCategory(string name)
+        {
+            using var gate = LockConn();
+            name = name?.Trim();
+            if (string.IsNullOrEmpty(name) || string.Equals(name, NoteCategory.General, StringComparison.OrdinalIgnoreCase))
+                return new NoteCategory { Id = null, Name = NoteCategory.General };
+            using var cmd = new SQLiteCommand("SELECT id, name FROM note_categories WHERE name = @name COLLATE NOCASE", _connection);
+            cmd.Parameters.AddWithValue("@name", name);
+            using var reader = cmd.ExecuteReader();
+            return reader.Read() ? new NoteCategory { Id = reader.GetInt64(0), Name = reader.GetString(1) } : null;
+        }
+
+        /// <summary>True when <paramref name="name"/> may be stored as a category name.</summary>
+        internal static bool IsValidNoteCategoryName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name) || name.Trim().Length > NoteCategoryMaxLength) return false;
+            foreach (char c in name)
+            {
+                if (char.IsControl(c)) return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Adds a category to the shared list (task 9a4a9d5e). Owner-only. A name that already exists in any
+        /// case returns the existing category instead of a near-duplicate; "General" returns General.
+        /// </summary>
+        /// <returns>The category, or null when the name is not valid.</returns>
+        public NoteCategory AddNoteCategory(string name, out bool created)
+        {
+            using var gate = LockConn();
+            created = false;
+            if (!IsValidNoteCategoryName(name)) return null;
+            name = name.Trim();
+            var existing = FindNoteCategory(name);
+            if (existing != null) return existing;
+            using (var cmd = new SQLiteCommand("INSERT OR IGNORE INTO note_categories (name) VALUES (@name)", _connection))
+            {
+                cmd.Parameters.AddWithValue("@name", name);
+                created = cmd.ExecuteNonQuery() > 0;
+            }
+            return FindNoteCategory(name);
+        }
+
+        /// <summary>
+        /// Renames a category (task 9a4a9d5e). Owner-only. Refused for General, an invalid name, or a name
+        /// another category already has (ignoring case). A change of case only is allowed.
+        /// </summary>
+        public bool RenameNoteCategory(string oldName, string newName)
+        {
+            using var gate = LockConn();
+            if (!IsValidNoteCategoryName(newName)) return false;
+            newName = newName.Trim();
+            var current = FindNoteCategory(oldName);
+            if (current?.Id == null || string.Equals(newName, NoteCategory.General, StringComparison.OrdinalIgnoreCase)) return false;
+            var clash = FindNoteCategory(newName);
+            if (clash != null && clash.Id != current.Id) return false;
+            using var cmd = new SQLiteCommand("UPDATE note_categories SET name = @name WHERE id = @id AND name <> @name COLLATE BINARY", _connection);
+            cmd.Parameters.AddWithValue("@name", newName);
+            cmd.Parameters.AddWithValue("@id", current.Id.Value);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+
+        /// <summary>
+        /// Deletes a category (task 9a4a9d5e). Owner-only. Its notes, in every project, move to General in
+        /// the same transaction, so no note is ever left pointing at a category that no longer exists.
+        /// </summary>
+        public bool DeleteNoteCategory(string name)
+        {
+            using var writeGate = SqliteWriteGate.EnterWrite("TaskDatabase.DeleteNoteCategory");
+            using var gate = LockConn();
+            var current = FindNoteCategory(name);
+            if (current?.Id == null) return false;
+            using var tx = _connection.BeginTransaction();
+            using (var move = new SQLiteCommand("UPDATE project_note_tabs SET category_id = NULL WHERE category_id = @id", _connection, tx))
+            {
+                move.Parameters.AddWithValue("@id", current.Id.Value);
+                move.ExecuteNonQuery();
+            }
+            int deleted;
+            using (var del = new SQLiteCommand("DELETE FROM note_categories WHERE id = @id", _connection, tx))
+            {
+                del.Parameters.AddWithValue("@id", current.Id.Value);
+                deleted = del.ExecuteNonQuery();
+            }
+            tx.Commit();
+            return deleted > 0;
         }
 
         /// <summary>
@@ -6659,6 +7184,96 @@ namespace MultiTerminal.Services
         /// </summary>
         private static bool LooksLikeWorktreePath(string path)
             => WorktreeLayout.LooksLikeWorktreePath(path);
+
+        /// <summary>
+        /// Adds note-tab authorship (task 5d94ac91): <c>created_by</c> / <c>updated_by</c>, both NULL for
+        /// every existing row, because before this column existed only the Owner could write a note.
+        /// Guarded per column so a fresh database (whose CREATE TABLE already has them) is a no-op.
+        /// </summary>
+        private void MigrateAddNoteTabAuthorship()
+        {
+            var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var info = new SQLiteCommand("PRAGMA table_info(project_note_tabs)", _connection))
+            using (var reader = info.ExecuteReader())
+            {
+                while (reader.Read()) columns.Add(reader.GetString(1));
+            }
+
+            if (!columns.Contains("created_by"))
+            {
+                using var alter = new SQLiteCommand("ALTER TABLE project_note_tabs ADD COLUMN created_by TEXT", _connection);
+                alter.ExecuteNonQuery();
+            }
+            if (!columns.Contains("updated_by"))
+            {
+                using var alter = new SQLiteCommand("ALTER TABLE project_note_tabs ADD COLUMN updated_by TEXT", _connection);
+                alter.ExecuteNonQuery();
+            }
+        }
+
+        /// <summary>
+        /// Adds note-tab read state (task c133b27d): <c>agent_rev</c> / <c>owner_read_rev</c>. Both default
+        /// to 0 on every existing row, so nothing already in the database counts as unread after the
+        /// upgrade: the rule needs <c>agent_rev &gt; owner_read_rev</c>. Guarded per column.
+        /// </summary>
+        private void MigrateAddNoteTabReadState()
+        {
+            var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var info = new SQLiteCommand("PRAGMA table_info(project_note_tabs)", _connection))
+            using (var reader = info.ExecuteReader())
+            {
+                while (reader.Read()) columns.Add(reader.GetString(1));
+            }
+
+            if (!columns.Contains("agent_rev"))
+            {
+                using var alter = new SQLiteCommand("ALTER TABLE project_note_tabs ADD COLUMN agent_rev INTEGER NOT NULL DEFAULT 0", _connection);
+                alter.ExecuteNonQuery();
+            }
+            if (!columns.Contains("owner_read_rev"))
+            {
+                using var alter = new SQLiteCommand("ALTER TABLE project_note_tabs ADD COLUMN owner_read_rev INTEGER NOT NULL DEFAULT 0", _connection);
+                alter.ExecuteNonQuery();
+            }
+        }
+
+        /// <summary>
+        /// Adds the Notes rail's pin and category (task 9a4a9d5e). Guarded per column, so a fresh database
+        /// (whose CREATE TABLE already has them) is a no-op. When <c>pinned</c> is newly added, every note
+        /// the Owner wrote (<c>created_by IS NULL</c>) is pinned in its current <c>tab_order</c>: the
+        /// Owner's hand-made tab order survives as the pinned group, and agent notes drop into the sorted
+        /// part (Owner decision). Every existing note starts in General (<c>category_id</c> NULL).
+        /// The ALTERs and the seed run in ONE transaction (pipeline Run 1, cross-model adversary HIGH):
+        /// the seed is keyed on the column being NEW, so a start that died after adding <c>pinned</c> but
+        /// before seeding it would have left a column the re-run skips, and every Owner note unpinned with
+        /// nothing to say so. Rolled back together, the re-run finds the old table and does all of it.
+        /// </summary>
+        private void MigrateAddNoteTabPinAndCategory()
+        {
+            var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var info = new SQLiteCommand("PRAGMA table_info(project_note_tabs)", _connection))
+            using (var reader = info.ExecuteReader())
+            {
+                while (reader.Read()) columns.Add(reader.GetString(1));
+            }
+            if (columns.Contains("pinned") && columns.Contains("category_id")) return;
+
+            using var writeGate = SqliteWriteGate.EnterWrite("TaskDatabase.MigrateAddNoteTabPinAndCategory");
+            using var tx = _connection.BeginTransaction();
+            if (!columns.Contains("pinned"))
+            {
+                using (var alter = new SQLiteCommand("ALTER TABLE project_note_tabs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", _connection, tx))
+                    alter.ExecuteNonQuery();
+                using var seed = new SQLiteCommand("UPDATE project_note_tabs SET pinned = 1 WHERE created_by IS NULL", _connection, tx);
+                seed.ExecuteNonQuery();
+            }
+            if (!columns.Contains("category_id"))
+            {
+                using var alter = new SQLiteCommand("ALTER TABLE project_note_tabs ADD COLUMN category_id INTEGER", _connection, tx);
+                alter.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
 
         /// <summary>
         /// One-time migration: rewrite every project_note_tabs.project_path to its
@@ -7204,7 +7819,6 @@ namespace MultiTerminal.Services
 
         /// <summary>
         /// Returns sessions whose file path starts with the given Claude project folder prefix.
-        /// Used by ProjectPanel to show sessions for a specific project.
         /// </summary>
         public List<SessionLineageRecord> GetSessionsByFolder(string claudeProjectFolder, int limit = 20)
         {
@@ -7230,6 +7844,443 @@ namespace MultiTerminal.Services
                 results.Add(ReadSessionLineageFromReader(reader));
             }
             return results;
+        }
+
+        #endregion
+
+        #region Pane Launches
+
+        /// <summary>
+        /// Adds <c>pane_launches</c> (task 7d20e94c): one row per pane launch, so a PM session can find
+        /// the helper sessions it spawned after MT restarts. The name <c>helper_sessions</c> is taken by
+        /// an unrelated table. Idempotent: every statement is IF NOT EXISTS.
+        /// </summary>
+        private void MigrateAddPaneLaunches()
+        {
+            const string createSql = @"
+                CREATE TABLE IF NOT EXISTS pane_launches (
+                    id TEXT PRIMARY KEY,
+                    mt_run_id TEXT,
+                    doc_id TEXT,
+                    terminal_name TEXT,
+                    project_id TEXT,
+                    cwd TEXT,
+                    kind TEXT,
+                    session_id TEXT,
+                    resumed_from_session_id TEXT,
+                    spawner_launch_id TEXT,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT,
+                    end_reason TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_pane_launches_session ON pane_launches(session_id);
+                CREATE INDEX IF NOT EXISTS idx_pane_launches_spawner ON pane_launches(spawner_launch_id);
+                CREATE INDEX IF NOT EXISTS idx_pane_launches_run ON pane_launches(mt_run_id);
+            ";
+            using var createCmd = new SQLiteCommand(createSql, _connection);
+            createCmd.ExecuteNonQuery();
+        }
+
+        /// <summary>
+        /// Pipeline Run 1 (task 7d20e94c), two additions to the launch record:
+        /// <list type="bullet">
+        /// <item><c>pane_launches.seq</c>: a monotonic launch order. <c>started_at</c> alone ties (two
+        /// launches in one clock tick), and then "newest launch" and "closed LATER" were decided by
+        /// whatever order SQLite returned. Every insert takes <c>MAX(seq) + 1</c> in the same statement,
+        /// under the write gate. Existing rows are backfilled from <c>rowid</c>, which is their insertion
+        /// order because nothing ever deletes from this table.</item>
+        /// <item><c>mt_runs</c>: the process id and process start time of each MT run, so a launch left
+        /// open by a previous run counts as dead only when that MT process is provably gone
+        /// (<see cref="PaneLaunchRecorder.ClassifyPriorLaunch"/>).</item>
+        /// </list>
+        /// Idempotent: the column is added only when missing, everything else is IF NOT EXISTS, and the
+        /// backfill touches only rows whose seq is still NULL.
+        /// </summary>
+        private void MigrateAddPaneLaunchSeqAndMtRuns()
+        {
+            bool hasSeq = false;
+            using (var info = new SQLiteCommand("PRAGMA table_info(pane_launches)", _connection))
+            using (var reader = info.ExecuteReader())
+            {
+                while (reader.Read())
+                {
+                    if (string.Equals(reader.GetString(1), "seq", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasSeq = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!hasSeq)
+            {
+                using var alter = new SQLiteCommand("ALTER TABLE pane_launches ADD COLUMN seq INTEGER", _connection);
+                alter.ExecuteNonQuery();
+            }
+
+            const string sql = @"
+                UPDATE pane_launches SET seq = rowid WHERE seq IS NULL;
+                CREATE INDEX IF NOT EXISTS idx_pane_launches_seq ON pane_launches(seq);
+                CREATE TABLE IF NOT EXISTS mt_runs (
+                    run_id TEXT PRIMARY KEY,
+                    process_id INTEGER NOT NULL,
+                    process_started_at TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL
+                );
+            ";
+            using var cmd = new SQLiteCommand(sql, _connection);
+            cmd.ExecuteNonQuery();
+        }
+
+        private const string PaneLaunchColumns =
+            "id, mt_run_id, doc_id, terminal_name, project_id, cwd, kind, session_id, resumed_from_session_id, " +
+            "spawner_launch_id, started_at, ended_at, end_reason, seq";
+
+        // The next launch order, evaluated inside the INSERT itself (one statement, under the write gate).
+        private const string NextPaneLaunchSeqSql = "(SELECT COALESCE(MAX(seq), 0) + 1 FROM pane_launches)";
+
+        private const string InsertPaneLaunchSql = "INSERT INTO pane_launches (" + PaneLaunchColumns + @")
+                VALUES (@id, @run, @doc, @name, @project, @cwd, @kind, @session, @resumedFrom,
+                        @spawner, @started, @ended, @reason, " + NextPaneLaunchSeqSql + ")";
+
+        /// <summary>Inserts one launch row. <see cref="PaneLaunchRecord.Id"/> is required.</summary>
+        public void InsertPaneLaunch(PaneLaunchRecord launch)
+        {
+            if (launch == null) throw new ArgumentNullException(nameof(launch));
+            if (string.IsNullOrEmpty(launch.Id)) throw new ArgumentException("A launch id is required.", nameof(launch));
+
+            // GATE BEFORE LockConn — never wait for the gate while holding _dbLock (see SqliteWriteGate).
+            using var writeGate = SqliteWriteGate.EnterWrite("TaskDatabase.InsertPaneLaunch", launch.Id);
+            using var gate = LockConn();
+            using var cmd = new SQLiteCommand(InsertPaneLaunchSql, _connection);
+            AddPaneLaunchParameters(cmd, launch);
+            cmd.ExecuteNonQuery();
+        }
+
+        private static void AddPaneLaunchParameters(SQLiteCommand cmd, PaneLaunchRecord launch)
+        {
+            cmd.Parameters.AddWithValue("@id", launch.Id);
+            cmd.Parameters.AddWithValue("@run", (object)launch.MtRunId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@doc", (object)launch.DocId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@name", (object)launch.TerminalName ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@project", (object)launch.ProjectId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@cwd", (object)launch.Cwd ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@kind", (object)launch.Kind ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@session", (object)launch.SessionId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@resumedFrom", (object)launch.ResumedFromSessionId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@spawner", (object)launch.SpawnerLaunchId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@started", FormatPaneLaunchTime(launch.StartedAt));
+            cmd.Parameters.AddWithValue("@ended", launch.EndedAt.HasValue ? FormatPaneLaunchTime(launch.EndedAt.Value) : DBNull.Value);
+            cmd.Parameters.AddWithValue("@reason", (object)launch.EndReason ?? DBNull.Value);
+        }
+
+        /// <summary>
+        /// Records that a launch is running <paramref name="sessionId"/> (task 7d20e94c; the continuation
+        /// rule is pipeline Run 1). Atomic: the read and the write(s) are one transaction under the write
+        /// gate.
+        /// <list type="bullet">
+        /// <item>The row already carries this id (ordinal-ignore-case, the pane's comparison): nothing is
+        /// written; returns <paramref name="launchId"/>.</item>
+        /// <item>The row has no session, or <paramref name="sessionChangedInLaunch"/> is false (the
+        /// launch's FIRST adoption, which may replace the id a resume pre-filled): the id is set;
+        /// returns <paramref name="launchId"/>.</item>
+        /// <item>The pane moved from one session to another inside one launch (<c>/clear</c>, a fork)
+        /// and the row is open: the row is ended <paramref name="endReason"/> and a continuation row
+        /// <paramref name="continuationId"/> is inserted with the same pane, name, cwd, project, kind,
+        /// spawner link and MT run, the new session, and the next <c>seq</c>. Helpers linked to the old
+        /// row stay with the session that spawned them. Returns <paramref name="continuationId"/>.</item>
+        /// <item>The pane moved session but the row has already ended: nothing is written (the launch is
+        /// over, and re-pointing the row would move its helpers to another session); returns null.</item>
+        /// </list>
+        /// </summary>
+        /// <returns>The launch id now carrying the session, or null when none does (no such row, or the ended case).</returns>
+        public string AdoptPaneLaunchSession(string launchId, string sessionId, bool sessionChangedInLaunch, string continuationId, DateTime nowUtc, string endReason)
+        {
+            if (string.IsNullOrEmpty(launchId) || string.IsNullOrEmpty(sessionId)) return null;
+            if (sessionChangedInLaunch && (string.IsNullOrEmpty(continuationId) || string.IsNullOrEmpty(endReason)))
+                throw new ArgumentException("A continuation needs an id and an end reason.", nameof(continuationId));
+
+            // GATE BEFORE LockConn — never wait for the gate while holding _dbLock (see SqliteWriteGate).
+            using var writeGate = SqliteWriteGate.EnterWrite("TaskDatabase.AdoptPaneLaunchSession", launchId);
+            using var gate = LockConn();
+            using var tx = _connection.BeginTransaction();
+
+            PaneLaunchRecord row;
+            using (var read = new SQLiteCommand("SELECT " + PaneLaunchColumns + " FROM pane_launches WHERE id = @id", _connection, tx))
+            {
+                read.Parameters.AddWithValue("@id", launchId);
+                using var reader = read.ExecuteReader();
+                row = reader.Read() ? ReadPaneLaunch(reader) : null;
+            }
+
+            if (row == null)
+            {
+                tx.Commit();
+                return null;
+            }
+
+            if (string.Equals(row.SessionId, sessionId, StringComparison.OrdinalIgnoreCase))
+            {
+                tx.Commit();
+                return launchId;
+            }
+
+            if (row.SessionId == null || !sessionChangedInLaunch)
+            {
+                using var set = new SQLiteCommand("UPDATE pane_launches SET session_id = @session WHERE id = @id", _connection, tx);
+                set.Parameters.AddWithValue("@id", launchId);
+                set.Parameters.AddWithValue("@session", sessionId);
+                set.ExecuteNonQuery();
+                tx.Commit();
+                return launchId;
+            }
+
+            if (row.EndedAt != null)
+            {
+                tx.Commit();
+                return null;
+            }
+
+            using (var end = new SQLiteCommand(
+                "UPDATE pane_launches SET ended_at = @now, end_reason = @reason WHERE id = @id AND ended_at IS NULL", _connection, tx))
+            {
+                end.Parameters.AddWithValue("@id", launchId);
+                end.Parameters.AddWithValue("@reason", endReason);
+                end.Parameters.AddWithValue("@now", FormatPaneLaunchTime(nowUtc));
+                end.ExecuteNonQuery();
+            }
+
+            using (var insert = new SQLiteCommand(InsertPaneLaunchSql, _connection, tx))
+            {
+                AddPaneLaunchParameters(insert, new PaneLaunchRecord
+                {
+                    Id = continuationId,
+                    MtRunId = row.MtRunId,
+                    DocId = row.DocId,
+                    TerminalName = row.TerminalName,
+                    ProjectId = row.ProjectId,
+                    Cwd = row.Cwd,
+                    Kind = row.Kind,
+                    SessionId = sessionId,
+                    SpawnerLaunchId = row.SpawnerLaunchId,
+                    StartedAt = nowUtc,
+                });
+                insert.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+            return continuationId;
+        }
+
+        /// <summary>Records an MT process's id and start time under its run id (pipeline Run 1, task 7d20e94c). A repeat for the same run id replaces the row.</summary>
+        public void InsertMtRun(string runId, int processId, DateTime processStartedAtUtc, DateTime recordedAtUtc)
+        {
+            if (string.IsNullOrEmpty(runId)) throw new ArgumentException("A run id is required.", nameof(runId));
+            using var writeGate = SqliteWriteGate.EnterWrite("TaskDatabase.InsertMtRun", runId);
+            using var gate = LockConn();
+            using var cmd = new SQLiteCommand(
+                "INSERT OR REPLACE INTO mt_runs (run_id, process_id, process_started_at, recorded_at) VALUES (@run, @pid, @started, @recorded)", _connection);
+            cmd.Parameters.AddWithValue("@run", runId);
+            cmd.Parameters.AddWithValue("@pid", processId);
+            cmd.Parameters.AddWithValue("@started", FormatPaneLaunchTime(processStartedAtUtc));
+            cmd.Parameters.AddWithValue("@recorded", FormatPaneLaunchTime(recordedAtUtc));
+            cmd.ExecuteNonQuery();
+        }
+
+        /// <summary>The MT process recorded for a run, or null when that run recorded none (or wrote its rows before <c>mt_runs</c> existed).</summary>
+        public MtProcessIdentity GetMtRun(string runId)
+        {
+            if (string.IsNullOrEmpty(runId)) return null;
+            using var gate = LockConn();
+            using var cmd = new SQLiteCommand("SELECT process_id, process_started_at FROM mt_runs WHERE run_id = @run", _connection);
+            cmd.Parameters.AddWithValue("@run", runId);
+            using var reader = cmd.ExecuteReader();
+            if (!reader.Read() || reader.IsDBNull(0) || reader.IsDBNull(1)) return null;
+            return new MtProcessIdentity(reader.GetInt32(0), ParsePaneLaunchTime(reader.GetString(1)));
+        }
+
+        /// <summary>Links a launch to the launch row of the pane that spawned it. Touches only <c>spawner_launch_id</c>.</summary>
+        /// <returns>True when the row existed and the link changed.</returns>
+        public bool SetPaneLaunchSpawner(string launchId, string spawnerLaunchId)
+        {
+            if (string.IsNullOrEmpty(launchId) || string.IsNullOrEmpty(spawnerLaunchId)) return false;
+            using var writeGate = SqliteWriteGate.EnterWrite("TaskDatabase.SetPaneLaunchSpawner", launchId);
+            using var gate = LockConn();
+            using var cmd = new SQLiteCommand(
+                "UPDATE pane_launches SET spawner_launch_id = @spawner WHERE id = @id AND spawner_launch_id IS NOT @spawner", _connection);
+            cmd.Parameters.AddWithValue("@id", launchId);
+            cmd.Parameters.AddWithValue("@spawner", spawnerLaunchId);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+
+        /// <summary>
+        /// Ends a launch. An already-ended launch is left alone, so the first reason recorded wins
+        /// (a <c>close_helper</c> is not overwritten by the <c>process_exit</c> that follows it).
+        /// </summary>
+        /// <returns>True when this call ended the launch.</returns>
+        public bool EndPaneLaunch(string launchId, string reason)
+        {
+            if (string.IsNullOrEmpty(launchId) || string.IsNullOrEmpty(reason)) return false;
+            using var writeGate = SqliteWriteGate.EnterWrite("TaskDatabase.EndPaneLaunch", launchId);
+            using var gate = LockConn();
+            using var cmd = new SQLiteCommand(
+                "UPDATE pane_launches SET ended_at = @now, end_reason = @reason WHERE id = @id AND ended_at IS NULL", _connection);
+            cmd.Parameters.AddWithValue("@id", launchId);
+            cmd.Parameters.AddWithValue("@reason", reason);
+            cmd.Parameters.AddWithValue("@now", FormatPaneLaunchTime(DateTime.UtcNow));
+            return cmd.ExecuteNonQuery() > 0;
+        }
+
+        /// <summary>
+        /// Marks one launch <c>left_behind</c> (task 688ad2f6) when it is still resumable as a helper: ended
+        /// <c>mt_exit</c> or <c>closed_with_pm</c>, or open in ANOTHER run than <paramref name="currentRunId"/>
+        /// (a crashed run). A row open in the current run is a live pane and is left alone, as is any row that
+        /// ended closed. An open row gets <paramref name="utcNow"/> as its end; an ended one keeps its time.
+        /// </summary>
+        /// <returns>Whether the row was marked.</returns>
+        public bool LeavePaneLaunchBehind(string launchId, string currentRunId, DateTime utcNow)
+        {
+            if (string.IsNullOrEmpty(launchId)) return false;
+            using var writeGate = SqliteWriteGate.EnterWrite("TaskDatabase.LeavePaneLaunchBehind", launchId);
+            using var gate = LockConn();
+            using var cmd = new SQLiteCommand(
+                "UPDATE pane_launches SET end_reason = 'left_behind', ended_at = COALESCE(ended_at, @now) " +
+                "WHERE id = @id AND (" +
+                "(ended_at IS NOT NULL AND end_reason IN ('mt_exit', 'closed_with_pm')) " +
+                "OR (ended_at IS NULL AND mt_run_id <> @run))", _connection);
+            cmd.Parameters.AddWithValue("@id", launchId);
+            cmd.Parameters.AddWithValue("@run", currentRunId ?? string.Empty);
+            cmd.Parameters.AddWithValue("@now", FormatPaneLaunchTime(utcNow));
+            return cmd.ExecuteNonQuery() > 0;
+        }
+
+        /// <summary>Ends every still-open launch of one MT run (used at MT exit). Rows of other runs and ended rows are untouched.</summary>
+        /// <returns>The number of rows ended.</returns>
+        public int EndOpenPaneLaunchesForRun(string mtRunId, string reason)
+        {
+            if (string.IsNullOrEmpty(mtRunId) || string.IsNullOrEmpty(reason)) return 0;
+            using var writeGate = SqliteWriteGate.EnterWrite("TaskDatabase.EndOpenPaneLaunchesForRun", mtRunId);
+            using var gate = LockConn();
+            using var cmd = new SQLiteCommand(
+                "UPDATE pane_launches SET ended_at = @now, end_reason = @reason WHERE mt_run_id = @run AND ended_at IS NULL", _connection);
+            cmd.Parameters.AddWithValue("@run", mtRunId);
+            cmd.Parameters.AddWithValue("@reason", reason);
+            cmd.Parameters.AddWithValue("@now", FormatPaneLaunchTime(DateTime.UtcNow));
+            return cmd.ExecuteNonQuery();
+        }
+
+        /// <summary>One launch row by id, or null.</summary>
+        public PaneLaunchRecord GetPaneLaunch(string launchId)
+        {
+            if (string.IsNullOrEmpty(launchId)) return null;
+            using var gate = LockConn();
+            using var cmd = new SQLiteCommand("SELECT " + PaneLaunchColumns + " FROM pane_launches WHERE id = @id", _connection);
+            cmd.Parameters.AddWithValue("@id", launchId);
+            using var reader = cmd.ExecuteReader();
+            return reader.Read() ? ReadPaneLaunch(reader) : null;
+        }
+
+        /// <summary>Every launch that ran (or resumed) <paramref name="sessionId"/>, newest first (by <c>seq</c>).</summary>
+        public List<PaneLaunchRecord> GetPaneLaunchesBySession(string sessionId)
+        {
+            var results = new List<PaneLaunchRecord>();
+            if (string.IsNullOrEmpty(sessionId)) return results;
+            using var gate = LockConn();
+            using var cmd = new SQLiteCommand(
+                "SELECT " + PaneLaunchColumns + " FROM pane_launches WHERE session_id = @session ORDER BY seq DESC", _connection);
+            cmd.Parameters.AddWithValue("@session", sessionId);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read()) results.Add(ReadPaneLaunch(reader));
+            return results;
+        }
+
+        /// <summary>
+        /// Every launch whose <c>spawner_launch_id</c> is one of <paramref name="spawnerLaunchIds"/>, newest
+        /// first (by <c>seq</c>). One level only: children of the returned rows are not included.
+        /// </summary>
+        public List<PaneLaunchRecord> GetChildLaunches(IEnumerable<string> spawnerLaunchIds)
+        {
+            var results = new List<PaneLaunchRecord>();
+            if (spawnerLaunchIds == null) return results;
+            using var gate = LockConn();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            // One parameterized query per spawner rather than a built IN list, so the SQL text stays constant.
+            using var cmd = new SQLiteCommand(
+                "SELECT " + PaneLaunchColumns + " FROM pane_launches WHERE spawner_launch_id = @spawner", _connection);
+            var spawner = cmd.Parameters.Add("@spawner", System.Data.DbType.String);
+            foreach (var id in spawnerLaunchIds)
+            {
+                if (string.IsNullOrEmpty(id) || !seen.Add(id)) continue;
+                spawner.Value = id;
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read()) results.Add(ReadPaneLaunch(reader));
+            }
+            results.Sort((a, b) => b.Seq.CompareTo(a.Seq));
+            return results;
+        }
+
+        /// <summary>
+        /// The MT run recorded immediately before <paramref name="currentRunId"/> (task 3e1c09b8): the
+        /// newest <c>mt_runs</c> row older than the current run's own row, or, when the current run
+        /// recorded none, the newest row that is not it. Null when there is none. Deliberately the run
+        /// just before, not the newest run that launched anything, so a run that restored nothing is
+        /// itself the "previous run" the next start looks at.
+        /// </summary>
+        public string GetPreviousMtRunId(string currentRunId)
+        {
+            using var gate = LockConn();
+            using var cmd = new SQLiteCommand(@"
+                SELECT run_id FROM mt_runs
+                WHERE run_id <> @current
+                  AND (NOT EXISTS (SELECT 1 FROM mt_runs WHERE run_id = @current)
+                       OR recorded_at < (SELECT recorded_at FROM mt_runs WHERE run_id = @current))
+                ORDER BY recorded_at DESC
+                LIMIT 1", _connection);
+            cmd.Parameters.AddWithValue("@current", currentRunId ?? string.Empty);
+            return cmd.ExecuteScalar() as string;
+        }
+
+        /// <summary>Every launch row of one MT run, oldest first (by <c>seq</c>).</summary>
+        public List<PaneLaunchRecord> GetPaneLaunchesForRun(string mtRunId)
+        {
+            var results = new List<PaneLaunchRecord>();
+            if (string.IsNullOrEmpty(mtRunId)) return results;
+            using var gate = LockConn();
+            using var cmd = new SQLiteCommand(
+                "SELECT " + PaneLaunchColumns + " FROM pane_launches WHERE mt_run_id = @run ORDER BY seq", _connection);
+            cmd.Parameters.AddWithValue("@run", mtRunId);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read()) results.Add(ReadPaneLaunch(reader));
+            return results;
+        }
+
+        private static string FormatPaneLaunchTime(DateTime value)
+            => (value.Kind == DateTimeKind.Utc ? value : value.ToUniversalTime()).ToString("o", System.Globalization.CultureInfo.InvariantCulture);
+
+        private static DateTime ParsePaneLaunchTime(string value)
+            => DateTime.Parse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind);
+
+        private static PaneLaunchRecord ReadPaneLaunch(SQLiteDataReader reader)
+        {
+            string Str(int i) => reader.IsDBNull(i) ? null : reader.GetString(i);
+            string ended = Str(11);
+            return new PaneLaunchRecord
+            {
+                Id = Str(0),
+                MtRunId = Str(1),
+                DocId = Str(2),
+                TerminalName = Str(3),
+                ProjectId = Str(4),
+                Cwd = Str(5),
+                Kind = Str(6),
+                SessionId = Str(7),
+                ResumedFromSessionId = Str(8),
+                SpawnerLaunchId = Str(9),
+                StartedAt = ParsePaneLaunchTime(Str(10)),
+                EndedAt = ended == null ? (DateTime?)null : ParsePaneLaunchTime(ended),
+                EndReason = Str(12),
+                Seq = reader.IsDBNull(13) ? 0 : reader.GetInt64(13),
+            };
         }
 
         #endregion

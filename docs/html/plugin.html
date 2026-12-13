@@ -35,6 +35,7 @@
         <div class="nav-section-title">Features</div>
         <a href="features.html" class="nav-link">Features</a>
         <a href="worktrees.html" class="nav-link">Git Worktrees</a>
+        <a href="claude-profiles.html" class="nav-link">Claude Profiles</a>
         <a href="multi-connect.html" class="nav-link">Multi-Connect (Phone)</a>
         <a href="presence.html" class="nav-link">Presence Sensors</a>
         <a href="code-graph.html" class="nav-link">Code Graph</a>
@@ -169,7 +170,19 @@ claude plugin install multiterminal@multiterminal-marketplace
 
 # Later, to pull updates
 claude plugin marketplace update multiterminal-marketplace</code></pre>
-        <p>Or use the interactive <code>/plugin</code> menu inside Claude Code and pick <strong>multiterminal</strong> from the <code>multiterminal-marketplace</code> source. Requirements: a <strong>recent Claude Code version</strong> — one that supports the args-array hook form (<code>args: string[]</code>) and plugin channels, <strong>Node.js 18+</strong> on <code>PATH</code> (hooks and the channel server run under Node), and for the bundled DB binary, a <strong>win32-x64</strong> runtime (other platforms work after a one-line <code>npm rebuild</code>).</p>
+        <p>Or use the interactive <code>/plugin</code> menu inside Claude Code and pick <strong>multiterminal</strong> from the <code>multiterminal-marketplace</code> source. Requirements: a <strong>recent Claude Code version</strong> — one that supports the args-array hook form (<code>args: string[]</code>) and plugin channels, <strong>Node.js 22.13 or newer</strong> on <code>PATH</code>, 24 LTS recommended (hooks and the MCP server run under Node; the bundled DB binary the hooks use is built for Node 24, and on other versions the hooks fall back to Node's built-in SQLite, which needs 22.13 or newer; below that the activity feed, Attention clearing and session state stop working), and for that DB binary, a <strong>win32-x64</strong> runtime (other platforms work after a one-line <code>npm rebuild</code>).</p>
+
+        <h3 id="mt-update">How MultiTerminal updates its own plugin</h3>
+        <p>The MultiTerminal installer registers the marketplace as a <em>local folder</em>, so <code>claude plugin marketplace update</code> has nothing to fetch on an installed machine. MultiTerminal updates that folder itself, from the marketplace's GitHub <code>main</code>:</p>
+        <ul>
+          <li><strong>Which folder.</strong> The one MultiTerminal gives every terminal with <code>--plugin-dir</code>: the shared location the installer chose, else <code>%USERPROFILE%\.claude\plugins\marketplaces\multiterminal-marketplace</code>.</li>
+          <li><strong>What is installed.</strong> The folder's <code>.mt-plugin-source.json</code> records the GitHub commit it was made from (written by the installer and by each update). Without it the installed version shows as <em>unknown origin</em>.</li>
+          <li><strong>Settings &gt; General &gt; MultiTerminal plugin.</strong> <em>Check for update</em> asks GitHub for <code>main</code>'s newest commit. <em>Update now</em> downloads exactly that commit, checks the archive (no entry may land outside the folder; both manifests must be present), and swaps the whole folder: the old one becomes <code>&lt;folder&gt;.previous</code> (replaced by the next update), and any failure puts it back. Files the new commit no longer has are gone afterwards, which a reinstall over the old folder does not do.</li>
+          <li><strong>An interrupted update is repaired.</strong> If MultiTerminal stops between moving the old folder aside and moving the new one in, the next start (and every check or update) finishes the job before any terminal launches: it moves the new folder in if it is complete, otherwise puts the previous one back, and deletes a leftover <code>&lt;folder&gt;.incoming</code> only once the plugin folder is in place. When nothing usable is left it deletes nothing and writes a PluginUpdate warning to the debug log.</li>
+          <li><strong>A git checkout is replaced only when git vouches for it.</strong> If the folder has a <code>.git</code> and git is installed, MultiTerminal updates only when <code>git status --porcelain --ignored</code> is empty (ignored files count), there is no stash, and the checkout has no commits that GitHub <code>main</code> lacks. If any of those git commands fails or times out, it refuses and says it could not check. Without git on <code>PATH</code> the <code>.git</code> is taken for a 3.0.0 leftover (those installs carry one) and the update goes ahead. Either way a folder that had a <code>.git</code> is moved to <code>&lt;folder&gt;.previous-&lt;yyyyMMddHHmmss&gt;</code>, which MultiTerminal never deletes.</li>
+          <li><strong>Once a day at startup</strong> MultiTerminal checks quietly and posts one Inbox notice when a newer plugin exists. It never installs on its own. Set <code>MULTITERMINAL_PLUGIN_UPDATE_CHECK=0</code> to turn the startup check off; the Settings buttons still work.</li>
+          <li><strong>Running terminals keep the plugin they started with.</strong> Terminals started after an update use the new one.</li>
+        </ul>
 
         <h2 id="relationship">Plugin vs. the desktop app</h2>
         <p>MultiTerminal has two halves that work together:</p>

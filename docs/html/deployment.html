@@ -30,6 +30,7 @@
         <div class="nav-section-title">Features</div>
         <a href="features.html" class="nav-link">Features</a>
         <a href="worktrees.html" class="nav-link">Git Worktrees</a>
+        <a href="claude-profiles.html" class="nav-link">Claude Profiles</a>
         <a href="multi-connect.html" class="nav-link">Multi-Connect (Phone)</a>
         <a href="presence.html" class="nav-link">Presence Sensors</a>
         <a href="code-graph.html" class="nav-link">Code Graph</a>
@@ -75,9 +76,9 @@
           <table>
             <thead><tr><th>Software</th><th>Version</th><th>Purpose</th></tr></thead>
             <tbody>
-              <tr><td>.NET 8 SDK</td><td>8.0+</td><td>Build and run the application (self-contained deployment includes runtime)</td></tr>
+              <tr><td>.NET 10 SDK</td><td>10.0+</td><td>Build and run the application (self-contained deployment includes runtime)</td></tr>
               <tr><td>WebView2 Runtime</td><td>Evergreen</td><td>Chromium rendering for all HTML panels (pre-installed on Windows 11)</td></tr>
-              <tr><td>Node.js</td><td>18+</td><td>MCP server execution (<code>%APPDATA%\multiterminal\mcp\index.js</code>)</td></tr>
+              <tr><td>Node.js</td><td>22.13 or newer (24 LTS recommended)</td><td>MCP server and plugin hooks (the hooks' bundled database binary is built for Node 24; on other versions they fall back to Node's built-in SQLite, from 22.13) (<code>%APPDATA%\multiterminal\mcp\index.js</code>)</td></tr>
               <tr><td>Claude Code CLI</td><td>Latest</td><td>Terminal agent sessions (installed via <code>npm install -g @anthropic-ai/claude-code</code>)</td></tr>
             </tbody>
           </table>
@@ -97,7 +98,7 @@
         <h2 id="build-process">Build Process</h2>
 
         <h3>Building from Source</h3>
-        <p>MultiTerminal is built using MSBuild (via .NET SDK). The project targets <code>net8.0-windows</code> with self-contained deployment for x64.</p>
+        <p>MultiTerminal is built using MSBuild (via .NET SDK). The project targets <code>net10.0-windows</code> with self-contained deployment for x64.</p>
 
         <pre><code># Build in Release mode (self-contained, single output directory)
 dotnet publish -c Release -r win-x64 --self-contained true
@@ -107,7 +108,7 @@ msbuild MultiTerminal.csproj /p:Configuration=Release /p:RuntimeIdentifier=win-x
 
         <h3>Build Output</h3>
         <p>The build produces output in:</p>
-        <pre><code>bin\Release\net8.0-windows\win-x64\publish\</code></pre>
+        <pre><code>bin\Release\net10.0-windows\win-x64\publish\</code></pre>
         <p>This folder contains the complete self-contained deployment (~385 MB, ~1,262 files). See <a href="distribution.html">Distribution</a> for a complete file audit.</p>
 
         <h3>Build via MCP Tool</h3>
@@ -155,7 +156,7 @@ H:\DevLaptop\ClarionPowerShell\Deploy\MultiTerminal.exe</code></pre>
             <tr>
               <td><code>MultiTerminal.runtimeconfig.json</code></td>
               <td>Deploy folder</td>
-              <td>Specifies .NET 8 runtime version, GC settings, and thread pool configuration. Rarely needs modification.</td>
+              <td>Specifies .NET 10 runtime version, GC settings, and thread pool configuration. Rarely needs modification.</td>
             </tr>
             <tr>
               <td><code>MultiTerminal.deps.json</code></td>
@@ -209,7 +210,7 @@ H:\DevLaptop\ClarionPowerShell\Deploy\MultiTerminal.exe</code></pre>
             <tr>
               <td><code>settings.json</code></td>
               <td><code>~/.claude/</code></td>
-              <td>Global Claude Code settings (experimental features like agent teams).</td>
+              <td>Global Claude Code settings. Yours: MultiTerminal's installer does not write to it.</td>
             </tr>
             <tr>
               <td><code>.mcp.json</code></td>
@@ -320,7 +321,7 @@ H:\DevLaptop\ClarionPowerShell\Deploy\MultiTerminal.exe</code></pre>
             </tr>
           </tbody>
         </table>
-        <p>Backends are stored in the gateway's own SQLite database and grouped into profiles, not in <code>.mcp.json</code>. Manage them at runtime via the gateway's <code>gateway__*</code> tools or per-project from the Project Panel.</p>
+        <p>Backends are stored in the gateway's own SQLite database and grouped into profiles, not in <code>.mcp.json</code>. Manage them at runtime via the gateway's <code>gateway__*</code> tools or per-project from the <strong>MCP &amp; Skills</strong> section of the project settings form.</p>
 
         <!-- Claude Integration -->
         <h2 id="claude-integration">Claude Code Integration</h2>
@@ -420,8 +421,8 @@ H:\DevLaptop\ClarionPowerShell\Deploy\MultiTerminal.exe</code></pre>
             </tr>
             <tr>
               <td><code>CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS</code></td>
-              <td>User config</td>
-              <td>Enable native Claude Code team agent support (set to <code>1</code>)</td>
+              <td>Terminal launch</td>
+              <td>Enables native Claude Code team agent support. MultiTerminal sets it to <code>1</code> on every Claude launch it makes; the installer no longer writes it to <code>settings.json</code>, so sessions started outside MultiTerminal need it set by the user</td>
             </tr>
           </tbody>
         </table>
@@ -553,7 +554,7 @@ npm install</code></pre>
             </tr>
             <tr>
               <td>Messages not delivered</td>
-              <td>Terminal not registered or webhook failure</td>
+              <td>Terminal not registered, or delivery to it failed</td>
               <td>Ensure terminals call <code>register_terminal</code> at startup; check Debug panel for delivery errors</td>
             </tr>
             <tr>

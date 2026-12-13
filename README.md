@@ -1,6 +1,6 @@
 # MultiTerminal
 
-A Windows desktop app (.NET 8 / WinForms / WebView2) for running and coordinating multiple Claude Code terminal sessions — with a kanban task board, inter-terminal messaging, per-task git isolation, institutional memory, and phone access.
+A Windows desktop app (.NET 10 / WinForms / WebView2) for running and coordinating multiple Claude Code terminal sessions — with a kanban task board, inter-terminal messaging, per-task git isolation, institutional memory, and phone access.
 
 ## Features
 
@@ -14,6 +14,10 @@ A Windows desktop app (.NET 8 / WinForms / WebView2) for running and coordinatin
 - **Institutional Memory**: Queryable knowledge base + searchable session history/lineage
 - **Session Persistence**: Resume sessions and maintain identity across restarts
 - **Startup Context Injection**: Automatic task/plan context provided to terminals at session start
+
+## Building from source
+
+Cloned or forked the repository? **[BUILDING.md](BUILDING.md)** covers prerequisites (including the Node.js version), building, first run, installing the Claude Code plugin, and running the tests. To install MT rather than build it, see [DEPLOYMENT-GUIDE.md](DEPLOYMENT-GUIDE.md).
 
 ## Documentation
 

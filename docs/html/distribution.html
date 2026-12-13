@@ -30,6 +30,7 @@
         <div class="nav-section-title">Features</div>
         <a href="features.html" class="nav-link">Features</a>
         <a href="worktrees.html" class="nav-link">Git Worktrees</a>
+        <a href="claude-profiles.html" class="nav-link">Claude Profiles</a>
         <a href="multi-connect.html" class="nav-link">Multi-Connect (Phone)</a>
         <a href="presence.html" class="nav-link">Presence Sensors</a>
         <a href="code-graph.html" class="nav-link">Code Graph</a>
@@ -75,7 +76,7 @@
             <tbody>
               <tr><td><strong>Total Package Size</strong></td><td>~385 MB</td></tr>
               <tr><td><strong>Total File Count</strong></td><td>~1,262 files</td></tr>
-              <tr><td><strong>Runtime</strong></td><td>Self-contained .NET 8 (Windows x64)</td></tr>
+              <tr><td><strong>Runtime</strong></td><td>Self-contained .NET 10 (Windows x64)</td></tr>
               <tr><td><strong>Architecture</strong></td><td>x64 only</td></tr>
               <tr><td><strong>Target OS</strong></td><td>Windows 10/11</td></tr>
             </tbody>
@@ -88,7 +89,7 @@
           <ul>
             <li><strong>OS:</strong> Windows 10 (version 1809+) or Windows 11, x64</li>
             <li><strong>WebView2 Runtime:</strong> Required (pre-installed on Windows 11; download for Windows 10)</li>
-            <li><strong>Node.js 18+:</strong> Required for MCP server functionality</li>
+            <li><strong>Node.js 22.13 or newer (24 LTS recommended):</strong> Required for the MCP server and the plugin hooks</li>
             <li><strong>Claude Code CLI:</strong> Required for terminal agent sessions</li>
             <li><strong>Disk Space:</strong> ~400 MB for application + runtime data</li>
             <li><strong>RAM:</strong> 4 GB minimum, 8 GB recommended (WebView2 panels use Chromium)</li>
@@ -103,7 +104,7 @@
             <tr><th>File</th><th>Purpose</th><th>Required</th></tr>
           </thead>
           <tbody>
-            <tr><td><code>MultiTerminal.exe</code></td><td>Main executable (self-contained .NET 8 host)</td><td>Yes</td></tr>
+            <tr><td><code>MultiTerminal.exe</code></td><td>Main executable (self-contained .NET 10 host)</td><td>Yes</td></tr>
             <tr><td><code>MultiTerminal.dll</code></td><td>Application assembly (all C# code)</td><td>Yes</td></tr>
             <tr><td><code>MultiTerminal.deps.json</code></td><td>Dependency graph for .NET runtime</td><td>Yes</td></tr>
             <tr><td><code>MultiTerminal.runtimeconfig.json</code></td><td>Runtime configuration (framework version, GC settings)</td><td>Yes</td></tr>
@@ -117,7 +118,7 @@
 
         <!-- Category 2: .NET Runtime -->
         <h2 id="dotnet-runtime">2. .NET Runtime (384 DLLs)</h2>
-        <p>The self-contained deployment includes the entire .NET 8 runtime. This eliminates the need for users to install .NET separately.</p>
+        <p>The self-contained deployment includes the entire .NET 10 runtime. This eliminates the need for users to install .NET separately.</p>
 
         <table>
           <thead>
@@ -214,7 +215,7 @@
             <tr><td><code>InboxPanel/inbox-panel.html</code></td><td>Inbox Panel</td><td>Notification center for task updates, messages, and checklist transitions</td></tr>
             <tr><td><code>OfficePanel/panel.html</code></td><td>Office Panel</td><td>Team office view showing terminal status and agent presence</td></tr>
             <tr><td><code>ProfilePanel/panel.html</code></td><td>Profile Panel</td><td>Team member profiles with specialties, availability, and avatars</td></tr>
-            <tr><td><code>ProjectPanel/panel.html</code></td><td>Project Panel</td><td>Project management: registration, agent assignment, MCP config, paths</td></tr>
+            <tr><td><code>ProjectSettings/project-settings.html</code></td><td>Project settings form</td><td>One project's settings: launch, paths, build, git, agents, MCP servers, prompts, delete</td></tr>
             <tr><td><code>StartScreen/start-screen.html</code></td><td>Start Screen</td><td>Welcome screen with project list and quick-launch options</td></tr>
             <tr><td><code>TaskLifecycleBoard/lifecycle-board.html</code></td><td>Task Lifecycle Board</td><td>Detailed task lifecycle view with checklist progression</td></tr>
             <tr><td><code>TasksPanel/tasks-panel.html</code></td><td>Tasks Panel (Kanban)</td><td>Kanban board with columns: To Do, In Progress, Done</td></tr>
@@ -289,7 +290,7 @@
           <tbody>
             <tr>
               <td><code>MultiTerminal.runtimeconfig.json</code></td>
-              <td>Specifies .NET 8 framework version and runtime options (GC mode, thread pool)</td>
+              <td>Specifies .NET 10 framework version and runtime options (GC mode, thread pool)</td>
               <td>Advanced only</td>
             </tr>
             <tr>
@@ -337,7 +338,7 @@
             <tr><td>DockPanelSuite 3.1.0</td><td>MIT</td><td>Dockable window framework (VS-style panels)</td></tr>
             <tr><td>Microsoft.Web.WebView2</td><td>BSD-style</td><td>Chromium-based embedded browser control</td></tr>
             <tr><td>System.Data.SQLite</td><td>Public Domain</td><td>SQLite database engine for .NET</td></tr>
-            <tr><td>.NET 8 Runtime</td><td>MIT</td><td>Self-contained runtime</td></tr>
+            <tr><td>.NET 10 Runtime</td><td>MIT</td><td>Self-contained runtime</td></tr>
             <tr><td>ASP.NET Core</td><td>MIT</td><td>Web framework for REST API</td></tr>
           </tbody>
         </table>
@@ -428,7 +429,7 @@
 +-- InboxPanel/                  (notifications HTML)
 +-- OfficePanel/                 (team office HTML)
 +-- ProfilePanel/                (team profiles HTML)
-+-- ProjectPanel/                (project management HTML)
++-- ProjectSettings/             (project settings form HTML)
 +-- StartScreen/                 (welcome screen HTML)
 +-- TaskLifecycleBoard/          (task lifecycle HTML)
 +-- TasksPanel/                  (kanban board HTML)

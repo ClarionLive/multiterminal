@@ -144,7 +144,7 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
-        public void Turn_end_is_the_escape_edge_and_lands_on_idle()
+        public void Turn_end_is_the_escape_edge_and_lands_on_your_turn()
         {
             Assert.True(_watcher.Prime());
             Block();
@@ -152,9 +152,29 @@ namespace MultiTerminal.Tests
             Row("TURN_END", "Turn ended", MainThread(string.Empty));
             _watcher.Poll();
 
+            // Your turn since task 3d51315b (was Idle): still not a block.
             var e = Entry();
-            Assert.Equal(AttentionState.Idle, e.State);
+            Assert.Equal(AttentionState.YourTurn, e.State);
             Assert.False(e.IsBlocking);
+        }
+
+        /// <summary>
+        /// The live failure of task 891488b3, end to end: the pane is closed and its card evicted,
+        /// THEN the watcher polls the TURN_END its Stop hook wrote in the pane's last instant. The
+        /// watcher finds no card, falls back to the bare name, and before the fix that row minted a
+        /// nameless card the rail showed as "(unnamed)" until MT restarted.
+        /// </summary>
+        [Fact]
+        public void A_turn_end_polled_after_the_pane_closed_leaves_no_card()
+        {
+            Assert.True(_watcher.Prime());
+            Block();
+            Row("TURN_END", "Turn ended", MainThread(string.Empty));
+
+            _attention.NoteTerminalClosed(Agent, _attention.GetStartToken(Agent));
+            _watcher.Poll();
+
+            Assert.Empty(_attention.Snapshot());
         }
 
         /// <summary>

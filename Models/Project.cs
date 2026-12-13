@@ -142,6 +142,103 @@ namespace MultiTerminal.Models
         /// </summary>
         public string DefaultTerminal { get; set; } = TerminalKindHelper.ClaudeCodeValue;
 
+        /// <summary>
+        /// "Quiet start" (GitHub #34, task e0fa9d90): when true, a terminal opened on this project
+        /// only gets into its folder and registers its identity. MT does not type "initializing...",
+        /// and the SessionStart hook does not ask for /multiterminal:session-start, so the user gets
+        /// an idle prompt instead of the recap and menu.
+        /// <para>Claude Code only: a Codex launch always passes its startup prompt, and the setting
+        /// does not change that (labelled as such in the UI).</para>
+        /// <para>Nullable for the same reason as <see cref="Status"/>: it is a SQLite-only column
+        /// that project.json does not carry, and the SaveRichProject UPSERT COALESCEs it, so a
+        /// re-save from project.json leaves null and must not reset a project the user turned
+        /// quiet. Null reads as OFF (the Owner's default for existing projects); use
+        /// <see cref="IsQuietStart"/>. Written deliberately via
+        /// ProjectDatabase.SetQuietStart / UpdateProjectField.</para>
+        /// </summary>
+        public bool? QuietStart { get; set; }
+
+        /// <summary><see cref="QuietStart"/> with null read as off.</summary>
+        public bool IsQuietStart => QuietStart == true;
+
+        /// <summary>
+        /// What a project launch does about the previous session (task ec2ed636): ask
+        /// (new / continue last / pick one), always start new, or always resume the newest.
+        /// <para>SQLite-only (<c>projects.launch_mode</c>), NOT carried by project.json, and NOT in
+        /// the SaveRichProject UPSERT at all, so a project.json re-save can neither reset nor write
+        /// it. Read via <see cref="ParseLaunchMode"/> (NULL / unknown read as
+        /// <see cref="ProjectLaunchMode.Ask"/>); written only by ProjectDatabase.SetLaunchMode.</para>
+        /// </summary>
+        public ProjectLaunchMode LaunchMode { get; set; } = ProjectLaunchMode.Ask;
+
+        /// <summary>
+        /// What MT does with new issues and PRs in this project's GitHub repository (task 92eeeb47).
+        /// SQLite-only (<c>projects.github_watch_mode</c>, with <see cref="GitHubCheckOnStart"/> and
+        /// <see cref="GitHubCheckInterval"/>), not carried by project.json and not in the
+        /// SaveRichProject UPSERT, like <see cref="LaunchMode"/>. NULL reads as Off, so no existing
+        /// project starts calling GitHub. Written through UpdateProjectField.
+        /// </summary>
+        public GitHubWatchMode GitHubWatchMode { get; set; } = GitHubWatchMode.Off;
+
+        /// <summary>Check the repository when a terminal starts in this project (task 92eeeb47).</summary>
+        public bool GitHubCheckOnStart { get; set; }
+
+        /// <summary>How often MT checks the repository on its own (task 92eeeb47).</summary>
+        public GitHubCheckInterval GitHubCheckInterval { get; set; } = GitHubCheckInterval.Off;
+
+        /// <summary>
+        /// Extra GitHub repositories to watch besides <see cref="GitRepoUrl"/> (ticket a923589f): one per
+        /// line (commas also split), anything <c>GitHubRepoRef.TryParse</c> accepts. SQLite-only
+        /// (<c>projects.github_extra_repos</c>), not carried by project.json and not in the SaveRichProject
+        /// UPSERT. NULL = none. Read through <c>GitHubWatchList.Of</c>, the one rule for a project's list.
+        /// </summary>
+        public string GitHubExtraRepos { get; set; }
+
+        /// <summary>
+        /// This project's Claude model for its own panes (ticket b0d2f090), or null to use the global
+        /// Project model. SQLite-only (<c>projects.claude_model</c>), not carried by project.json and not in
+        /// the SaveRichProject UPSERT. Written through UpdateProjectField. Read only by
+        /// <see cref="MultiTerminal.Services.ClaudeModelLaunchPolicy"/>.
+        /// </summary>
+        public string ClaudeModel { get; set; }
+
+        /// <summary>This project's Claude model for helpers, or null to use the global Helper model (<c>projects.claude_helper_model</c>).</summary>
+        public string ClaudeHelperModel { get; set; }
+
+        /// <summary>
+        /// Extra Claude Code flags for every Claude terminal of this project (ticket 5380b6fb), or null for
+        /// none. SQLite-only (<c>projects.claude_extra_args</c>) like <see cref="ClaudeModel"/>; written through
+        /// UpdateProjectField and read only by <see cref="MultiTerminal.Services.ClaudeExtraArgsPolicy"/>.
+        /// </summary>
+        public string ClaudeExtraArgs { get; set; }
+
+        /// <summary>
+        /// Parses a stored <c>launch_mode</c> value, case-insensitively and ignoring surrounding
+        /// whitespace. Null, blank and unrecognized values read as <see cref="ProjectLaunchMode.Ask"/>,
+        /// so a bad DB value can never make a launch skip the prompt.
+        /// </summary>
+        public static ProjectLaunchMode ParseLaunchMode(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return ProjectLaunchMode.Ask;
+            switch (value.Trim().ToLowerInvariant())
+            {
+                case "new": return ProjectLaunchMode.New;
+                case "continue": return ProjectLaunchMode.Continue;
+                default: return ProjectLaunchMode.Ask;
+            }
+        }
+
+        /// <summary>The lowercase storage string for a launch mode: "ask", "new" or "continue".</summary>
+        public static string LaunchModeToStorage(ProjectLaunchMode mode)
+        {
+            switch (mode)
+            {
+                case ProjectLaunchMode.New: return "new";
+                case ProjectLaunchMode.Continue: return "continue";
+                default: return "ask";
+            }
+        }
+
         // ── Git configuration ─────────────────────────────────────────────────
 
         /// <summary>
@@ -164,6 +261,16 @@ namespace MultiTerminal.Models
         /// resolve credentials + identity for push/publish operations. Null = no account assigned.
         /// </summary>
         public string SourceControlAccountId { get; set; }
+
+        /// <summary>
+        /// Name of the Claude Code config profile this project's terminals launch under (ticket c8ee0eec,
+        /// GitHub #21). The profile NAME, never a path, so a machine with the profile in a different
+        /// folder still matches. Null or blank = the implicit Default profile. Resolve it with
+        /// <see cref="ClaudeProfileResolver.Resolve(string, string)"/>, which BLOCKS the launch when this
+        /// machine has no profile of that name (it never falls back to Default). At launch the value is
+        /// read from the database row, not from this object: see <c>ClaudeProfileLaunchPolicy</c>.
+        /// </summary>
+        public string ClaudeProfile { get; set; }
 
         // ── Legacy collections (loaded from .claude/project.json) ─────────────
 
@@ -217,5 +324,20 @@ namespace MultiTerminal.Models
                 Prompts = new List<Prompt>()
             };
         }
+    }
+
+    /// <summary>
+    /// Per-project launch behaviour (task ec2ed636), stored in <c>projects.launch_mode</c>.
+    /// </summary>
+    public enum ProjectLaunchMode
+    {
+        /// <summary>Show the "new session / continue last / pick a session" prompt. The default.</summary>
+        Ask = 0,
+
+        /// <summary>Always start a new session.</summary>
+        New = 1,
+
+        /// <summary>Always resume the newest session.</summary>
+        Continue = 2,
     }
 }
