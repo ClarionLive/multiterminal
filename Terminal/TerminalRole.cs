@@ -102,7 +102,7 @@ namespace MultiTerminal.Terminal
         /// True when this launch gets <c>MULTITERMINAL_PROJECT_PM='true'</c>. The env variable and the
         /// tab label are then two renderings of one decision rather than two rules.
         /// </summary>
-                internal static bool IsProjectManager(string projectId, string spawnerName, TerminalLaunchKind kind = TerminalLaunchKind.Normal) =>
+        internal static bool IsProjectManager(string projectId, string spawnerName, TerminalLaunchKind kind = TerminalLaunchKind.Normal) =>
             Resolve(projectId, spawnerName, kind) == TerminalRole.ProjectManager;
 
         /// <summary>
