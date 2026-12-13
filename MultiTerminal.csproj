@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <RootNamespace>MultiTerminal</RootNamespace>
     <AssemblyName>MultiTerminal</AssemblyName>
     <UseWindowsForms>true</UseWindowsForms>
@@ -21,7 +21,15 @@
     <!-- Suppress CA1416: This is a Windows-only WinForms app -->
     <!-- Suppress CS0067/CS0414: Unused events/fields (reserved for future use or designer artifacts) -->
     <NoWarn>$(NoWarn);MSB3277;CA1416;CS0067;CS0414</NoWarn>
+    <!-- Win32 icon resource in the apphost exe, so pins/shortcuts/Explorer show it while MT is closed (GH #36).
+         Regenerate with scripts\generate-app-icon.ps1. -->
+    <ApplicationIcon>Assets\MultiTerminal.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <!-- The same .ico, for the window icon at runtime (AppIcon.cs). -->
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\MultiTerminal.ico" LogicalName="MultiTerminal.AppIcon.ico" />
+  </ItemGroup>
 
   <!-- Exclude the test project folders -->
   <ItemGroup>
@@ -52,7 +60,8 @@
     <PackageReference Include="SmartComponents.LocalEmbeddings" Version="0.1.0-preview10148" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.12.0" />
     <PackageReference Include="System.Data.SQLite.Core" Version="1.0.119" />
-    <PackageReference Include="System.Text.Json" Version="8.0.5" />
+    <!-- System.Text.Json is not referenced: net10 ships it in the shared framework and the SDK
+         refuses a redundant reference (NU1510). Task 12866c92. -->
     <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="8.0.0" />
     <PackageReference Include="LibGit2Sharp" Version="0.30.0" />
     <!-- Presence-aware notification routing (task 9f9c3141): MQTT client for the MT Presence
@@ -63,15 +72,20 @@
          VAPID key gen + RFC8291 payload encryption for Apple/Web Push. Same version
          the standalone MultiRemote shipped, so existing push-config.json keys load as-is. -->
     <PackageReference Include="WebPush" Version="1.0.12" />
+    <!-- WebPush depends on Newtonsoft.Json >= 10.0.3, which has a high-severity advisory
+         (GHSA-5crp-9r3c-p9vr, deep-nesting DoS). The .NET 10 SDK audits transitive packages by
+         default and fails restore on it, so the fixed version is pinned directly. Task 12866c92. -->
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
     <!-- DPAPI (ProtectedData, CurrentUser scope) for at-rest encryption of the three
          Multi-Connect secrets in settings.txt (phone password, relay ApiKey, push
-         NotificationSecret). Not in the shared framework even on net8.0-windows. Task 642c14e3. -->
-    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+         NotificationSecret), task 642c14e3. It needed a package on net8.0-windows; on net10 the
+         Windows Desktop shared framework carries it, and the SDK refuses the redundant package
+         reference (NU1510). Task 12866c92. -->
   </ItemGroup>
 
   <!-- Analyzers: build-time only, not a runtime dependency. -->
   <ItemGroup>
-    <PackageReference Include="Microsoft.CodeAnalysis.NetAnalyzers" Version="9.0.0">
+    <PackageReference Include="Microsoft.CodeAnalysis.NetAnalyzers" Version="10.0.403">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
@@ -85,7 +99,7 @@
     <Content Include="Terminal\terminal.html">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
-    <Content Include="ProjectPanel\panel.html">
+    <Content Include="ProjectSettings\project-settings.html">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="ChatPanel\chat-panel.html">
@@ -131,6 +145,9 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="DashboardHeader\dashboard.html">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="DashboardHeader\header-popup.html">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="Controls\HudDashboardPanel\hud-dashboard.html">
@@ -298,6 +315,23 @@
   <Target Name="WriteBuildInfo" AfterTargets="CopyToStaged">
     <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)scripts\write-build-info.ps1&quot;"
           EnvironmentVariables="WBI_STAGED_PATH=$(SharedStagedPath);WBI_CONFIGURATION=$(Configuration)"
+          IgnoreExitCode="true"
+          WorkingDirectory="$(ProjectDir)" />
+  </Target>
+
+  <!--
+    Stage the MCP server that matches these binaries into <staged>\mcp-server,
+    with a .mcp-stamp.json (commit, tool names), so deploy.ps1 installs exactly
+    this server into %APPDATA%\multiterminal\mcp alongside the binaries (ticket
+    9ce606e0). Before this, a deploy of a worktree or trial build left agents on
+    whatever server the last root build had synced, because SyncMcpServer below
+    skips worktree sources. Runs after CopyToStaged: its robocopy /MIR removes
+    anything the build output lacks, this folder included. Non-fatal, like the
+    other dev-only staging targets; deploy.ps1 says so loudly if it is missing.
+  -->
+  <Target Name="StageMcpServer" AfterTargets="WriteBuildInfo">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(ProjectDir)scripts\sync-mcp-server.ps1&quot;"
+          EnvironmentVariables="SMS_SOURCE_DIR=$(ProjectDir)mcp;SMS_DEST_DIR=$(SharedStagedPath.TrimEnd('\'))\mcp-server;SMS_STAGE_ONLY=true"
           IgnoreExitCode="true"
           WorkingDirectory="$(ProjectDir)" />
   </Target>

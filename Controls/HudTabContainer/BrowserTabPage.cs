@@ -36,6 +36,7 @@ namespace MultiTerminal.Controls
         /// <summary>
         /// Display title for the tab strip.
         /// </summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public string Title { get; set; }
 
         /// <summary>
@@ -52,6 +53,17 @@ namespace MultiTerminal.Controls
         /// setting nothing ever writes to.
         /// </remarks>
         public event EventHandler<double> ZoomChanged;
+
+        /// <summary>
+        /// Called after every page load (task 2be35d18: a WebView2 can take keyboard focus as it creates
+        /// and loads, so MainForm checks where focus went). A property, not an event, so the open and
+        /// update paths can set it on every call without stacking handlers.
+        /// </summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public Action<BrowserTabPage> AfterPageLoad { get; set; }
+
+        /// <summary>Whether keyboard focus is inside this tab's web view.</summary>
+        public bool HasKeyboardFocus => _webView.Focused || ContainsFocus;
 
         public BrowserTabPage(string tabId, string title)
         {
@@ -151,6 +163,7 @@ namespace MultiTerminal.Controls
                     TitleChanged?.Invoke(this, EventArgs.Empty);
                 }
             }
+            AfterPageLoad?.Invoke(this);
         }
 
         /// <summary>

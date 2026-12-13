@@ -111,6 +111,10 @@ namespace MultiTerminal.Services
         }
 
         private const string LastDirectoryKey = "LastDirectory";
+        private const string LastNewProjectQuietStartKey = "LastNewProjectQuietStart";
+        private const string ClaudeProjectModelKey = "ClaudeProjectModel";
+        private const string ClaudeHelperModelKey = "ClaudeHelperModel";
+        private const string ClaudeSubagentModelKey = "ClaudeSubagentModel";
         private const string DefaultWorkingDirectoryKey = "DefaultWorkingDirectory";
         private const string RecentDirectoriesKey = "RecentDirectories";
         private const int MaxRecentDirectories = 10;
@@ -131,10 +135,6 @@ namespace MultiTerminal.Services
         private const float MinTerminalFontSize = 6f;
         private const float MaxTerminalFontSize = 32f;
 
-        // Prompts panel font size settings
-        private const string PromptsFontSizeKey = "PromptsFontSize";
-        private const float DefaultPromptsFontSize = 9f;
-
         // Chat panel font size settings
         private const string ChatFontSizeKey = "ChatFontSize";
         private const float DefaultChatFontSize = 13f;
@@ -151,6 +151,7 @@ namespace MultiTerminal.Services
         private const string TasksPanelZoomKey = "TasksPanelZoom";
         private const string ChatPanelZoomKey = "ChatPanelZoom";
         private const string OfficePanelZoomKey = "OfficePanelZoom";
+        private const string AttentionPanelZoomKey = "AttentionPanelZoom";
         private const double DefaultPanelZoom = 1.0;
         private const double MinPanelZoom = 0.25;
         private const double MaxPanelZoom = 5.0;
@@ -164,8 +165,12 @@ namespace MultiTerminal.Services
         private const string DefaultAgentPanelLayout = "SplitRight";
 
         // Agent panel close mode settings
-        private const string AgentPanelCloseModeKey = "AgentPanelCloseMode";
-        private const string DefaultAgentPanelCloseMode = "ManualClose";
+        // GH #89: the setting was saved but never read, and the dialog wrote its old default
+        // (ManualClose) on every OK, so a stored "AgentPanelCloseMode" says nothing about what anyone
+        // chose. Honouring it now would switch those installs to Keep open unasked; a new key starts
+        // everyone on AutoClose, which is what MT has always done.
+        private const string AgentPanelCloseModeKey = "AgentPanelOnComplete";
+        private const string DefaultAgentPanelCloseMode = "AutoClose";
 
         // Status bar height setting
         private const string StatusBarHeightKey = "StatusBarHeight";
@@ -188,6 +193,14 @@ namespace MultiTerminal.Services
         // registration and ordering (__tasks__, __graph__, __git__, ...), so the persistence
         // vocabulary and the registration vocabulary cannot drift apart.
         private const string HudTabZoomKeyPrefix = "HudTabZoom:";
+
+        // The HUD Notes rail (task 9a4a9d5e): one setting for every pane (Owner decision), not per pane.
+        private const string HudNotesRailWidthKey = "HudNotesRailWidth";
+        private const string HudNotesRailCollapsedKey = "HudNotesRailCollapsed";
+        private const string HudNotesFoldedCategoriesKey = "HudNotesFoldedCategories";
+        public const int HudNotesRailMinWidth = 140;
+        public const int HudNotesRailMaxWidth = 420;
+        public const int HudNotesRailDefaultWidth = 215;
         private const double DefaultAgentPanelZoom = 1.0;
         private const double DefaultTaskHudZoom = 1.0;
         private const double DefaultAgentPanelSplitRatio = 0.75;
@@ -235,6 +248,46 @@ namespace MultiTerminal.Services
         public const string WorktreeModeOff = "off";
 
         /// <summary>
+        /// The Notes rail's width (clamped), whether it is collapsed, and which category groups are folded
+        /// (task 9a4a9d5e). A missing or unreadable value falls back to the default rather than failing.
+        /// </summary>
+        public (int Width, bool Collapsed, string[] Folded) GetHudNotesRail()
+        {
+            int width = int.TryParse(Get(HudNotesRailWidthKey), System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out int w) ? w : HudNotesRailDefaultWidth;
+            bool collapsed = string.Equals(Get(HudNotesRailCollapsedKey), "true", StringComparison.OrdinalIgnoreCase);
+            string[] folded = Array.Empty<string>();
+            try
+            {
+                string json = Get(HudNotesFoldedCategoriesKey);
+                if (!string.IsNullOrEmpty(json))
+                    folded = System.Text.Json.JsonSerializer.Deserialize<string[]>(json) ?? Array.Empty<string>();
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                // A hand-edited or truncated value: nothing folded is the safe reading.
+            }
+            return (ClampNotesRailWidth(width), collapsed, folded);
+        }
+
+        /// <summary>Saves the Notes rail state (task 9a4a9d5e). The width is clamped.</summary>
+        public void SetHudNotesRail(int width, bool collapsed, IEnumerable<string> folded)
+        {
+            lock (_sync)
+            {
+                bool wasBatch = _batchMode;
+                _batchMode = true;
+                Set(HudNotesRailWidthKey, ClampNotesRailWidth(width).ToString(System.Globalization.CultureInfo.InvariantCulture));
+                Set(HudNotesRailCollapsedKey, collapsed ? "true" : "false");
+                Set(HudNotesFoldedCategoriesKey, System.Text.Json.JsonSerializer.Serialize(folded ?? Array.Empty<string>()));
+                _batchMode = wasBatch;
+                if (!_batchMode) Save();
+            }
+        }
+
+        internal static int ClampNotesRailWidth(int width) => Math.Clamp(width, HudNotesRailMinWidth, HudNotesRailMaxWidth);
+
+        /// <summary>
         /// Returns "on" or "off". Default is "on" — the gate has graduated from spike.
         /// </summary>
         public string GetWorktreeMode()
@@ -256,6 +309,175 @@ namespace MultiTerminal.Services
                 ? WorktreeModeOn
                 : WorktreeModeOff;
             Set(WorktreeModeKey, normalized);
+        }
+
+        // ── Exit confirmation (GitHub #19) ─────────────────────────────────────────
+        private const string ConfirmExitKey = "ConfirmExit";
+
+        /// <summary>Whether closing the main window asks "Are you sure you want to exit". On unless turned off.</summary>
+        public bool GetConfirmExit() => ParseConfirmExit(Get(ConfirmExitKey));
+
+        public void SetConfirmExit(bool confirm) => Set(ConfirmExitKey, confirm ? "true" : "false");
+
+        /// <summary>
+        /// Only a stored "false" (any case, trimmed) turns the question off; blank or anything else keeps it,
+        /// so a damaged value can never make MT quit on one click.
+        /// </summary>
+        internal static bool ParseConfirmExit(string raw) =>
+            !string.Equals(raw?.Trim(), "false", StringComparison.OrdinalIgnoreCase);
+
+        // ── Remote Control for every Claude terminal (ticket d096464f) ─────────────
+        private const string RemoteControlAllTerminalsKey = "RemoteControlAllTerminals";
+
+        /// <summary>
+        /// Whether MT launches every Claude Code terminal with <c>--remote-control</c>, so each is reachable,
+        /// under its terminal name, from claude.ai/code and the Claude app. Off unless turned on. Read at each
+        /// launch: panes already running keep what they started with.
+        /// </summary>
+        public bool GetRemoteControlAllTerminals() => ParseRemoteControlAllTerminals(Get(RemoteControlAllTerminalsKey));
+
+        public void SetRemoteControlAllTerminals(bool on) => Set(RemoteControlAllTerminalsKey, on ? "true" : "false");
+
+        /// <summary>Only a stored "true" (any case, trimmed) turns it on; blank or anything else is off.</summary>
+        internal static bool ParseRemoteControlAllTerminals(string raw) =>
+            string.Equals(raw?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+
+        // ── Start screen (Home) preferences (ticket e20e2ce0 item 8) ──────────────
+        private const string StartScreenHomeViewKey = "StartScreenHomeView";
+        private const string StartScreenSortKey = "StartScreenSort";
+
+        public const string StartScreenHomeViewList = "list";
+        public const string StartScreenHomeViewCards = "cards";
+
+        /// <summary>The Browse All sort when nothing (or nothing valid) is stored: pinned first, then by name.</summary>
+        public const string DefaultStartScreenSort = "pin:asc,name:asc";
+
+        /// <summary>The Browse All columns a stored sort may name (the page's sortable headers).</summary>
+        internal static readonly HashSet<string> StartScreenSortColumns = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "pin", "name", "type", "version", "status", "lead", "created", "opened",
+        };
+
+        /// <summary>At most this many sort keys are kept (primary plus Shift-click additions).</summary>
+        internal const int MaxStartScreenSortKeys = 3;
+
+        /// <summary>Which view the start screen opens on: "list" (Browse All, the default) or "cards".</summary>
+        public string GetStartScreenHomeView() => NormalizeStartScreenHomeView(Get(StartScreenHomeViewKey));
+
+        public void SetStartScreenHomeView(string view) => Set(StartScreenHomeViewKey, NormalizeStartScreenHomeView(view));
+
+        /// <summary>"cards" only when asked for exactly (any case); everything else, blank included, is "list".</summary>
+        internal static string NormalizeStartScreenHomeView(string raw) =>
+            string.Equals(raw?.Trim(), StartScreenHomeViewCards, StringComparison.OrdinalIgnoreCase)
+                ? StartScreenHomeViewCards
+                : StartScreenHomeViewList;
+
+        /// <summary>The remembered Browse All sort, as "column:dir" keys joined by commas, primary first.</summary>
+        public string GetStartScreenSort() => NormalizeStartScreenSort(Get(StartScreenSortKey));
+
+        public void SetStartScreenSort(string spec) => Set(StartScreenSortKey, NormalizeStartScreenSort(spec));
+
+        /// <summary>
+        /// Cleans a sort spec sent by the page: keeps known columns only, the first occurrence of each,
+        /// direction "asc" or "desc" (anything else is "asc"), at most <see cref="MaxStartScreenSortKeys"/>
+        /// keys. A spec with nothing valid left is <see cref="DefaultStartScreenSort"/>.
+        /// </summary>
+        internal static string NormalizeStartScreenSort(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return DefaultStartScreenSort;
+            var keys = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var part in raw.Split(','))
+            {
+                var pieces = part.Split(':');
+                string column = pieces[0].Trim().ToLowerInvariant();
+                if (!StartScreenSortColumns.Contains(column) || !seen.Add(column)) continue;
+                string dir = pieces.Length > 1 && string.Equals(pieces[1].Trim(), "desc", StringComparison.OrdinalIgnoreCase) ? "desc" : "asc";
+                keys.Add(column + ":" + dir);
+                if (keys.Count == MaxStartScreenSortKeys) break;
+            }
+            return keys.Count == 0 ? DefaultStartScreenSort : string.Join(",", keys);
+        }
+
+        // Claude Code config profiles (ticket c8ee0eec, GitHub #21). One line of JSON:
+        // [{"name":"Work","configDir":"C:\\Users\\me\\.claude-work"}, ...]. The implicit Default profile
+        // is never stored (ClaudeProfileResolver supplies it).
+        private const string ClaudeProfilesKey = "ClaudeProfiles";
+
+        private static readonly System.Text.Json.JsonSerializerOptions ClaudeProfilesJsonOptions = new System.Text.Json.JsonSerializerOptions
+        {
+            PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
+            PropertyNameCaseInsensitive = true,
+            WriteIndented = false, // settings.txt is one key=value per line
+        };
+
+        /// <summary>
+        /// The stored Claude Code config profiles (never includes Default), in stored order. Entries that
+        /// break the structural rules (blank or reserved name, later duplicate name, non-absolute folder)
+        /// are skipped; unreadable JSON reads as no profiles. Does not check that folders exist.
+        /// </summary>
+        public List<ClaudeProfile> GetClaudeProfiles() => ParseClaudeProfiles(Get(ClaudeProfilesKey));
+
+        /// <summary>
+        /// Replaces the stored profile list. Run <see cref="ClaudeProfileResolver.Validate(IReadOnlyList{ClaudeProfile})"/>
+        /// first to show the user what is wrong; this method only refuses entries that could never be read
+        /// back (blank or reserved name, duplicate name, non-absolute folder). Null or empty clears the list.
+        /// </summary>
+        /// <exception cref="ArgumentException">An entry breaks a structural rule; nothing is written.</exception>
+        public void SetClaudeProfiles(IEnumerable<ClaudeProfile> profiles)
+        {
+            string json = SerializeClaudeProfiles(profiles);
+            if (json == null)
+                Remove(ClaudeProfilesKey);
+            else
+                Set(ClaudeProfilesKey, json);
+        }
+
+        /// <summary>Pure: settings value → profiles. See <see cref="GetClaudeProfiles"/>.</summary>
+        internal static List<ClaudeProfile> ParseClaudeProfiles(string json)
+        {
+            var result = new List<ClaudeProfile>();
+            if (string.IsNullOrWhiteSpace(json))
+                return result;
+
+            List<ClaudeProfile> parsed;
+            try
+            {
+                parsed = System.Text.Json.JsonSerializer.Deserialize<List<ClaudeProfile>>(json, ClaudeProfilesJsonOptions);
+            }
+            catch (System.Text.Json.JsonException ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[MultiTerminal] Unreadable {ClaudeProfilesKey} setting: {ex.Message}");
+                return result;
+            }
+
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in parsed ?? new List<ClaudeProfile>())
+            {
+                if (!ClaudeProfileResolver.IsStorable(p) || !names.Add(p.Name.Trim()))
+                    continue;
+                result.Add(new ClaudeProfile(p.Name.Trim(), p.ConfigDir.Trim()));
+            }
+
+            return result;
+        }
+
+        /// <summary>Pure: profiles → settings value (null for an empty list). See <see cref="SetClaudeProfiles"/>.</summary>
+        internal static string SerializeClaudeProfiles(IEnumerable<ClaudeProfile> profiles)
+        {
+            var list = new List<ClaudeProfile>();
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in profiles ?? Array.Empty<ClaudeProfile>())
+            {
+                if (!ClaudeProfileResolver.IsStorable(p))
+                    throw new ArgumentException($"Claude profile '{p?.Name}' needs a name other than '{ClaudeProfile.DefaultName}' and an absolute folder.", nameof(profiles));
+                if (!names.Add(p.Name.Trim()))
+                    throw new ArgumentException($"More than one Claude profile is named '{p.Name.Trim()}'.", nameof(profiles));
+                // The canonical folder, which is what Validate judged. IsStorable guarantees it is not null.
+                list.Add(new ClaudeProfile(p.Name.Trim(), ClaudeProfileResolver.Canonicalize(p.ConfigDir)));
+            }
+
+            return list.Count == 0 ? null : System.Text.Json.JsonSerializer.Serialize(list, ClaudeProfilesJsonOptions);
         }
 
         // Codex CLI settings (Phase 1 Codex integration).
@@ -299,8 +521,9 @@ namespace MultiTerminal.Services
 
         /// <summary>
         /// Default agent name used when launching a Codex terminal without an explicit
-        /// identity (e.g. from a project card launch with no team lead). Null/empty
-        /// falls back to the Claude Code behavior ("Unassigned").
+        /// identity (e.g. from a project card launch with no team lead). Null/empty (or
+        /// "Unassigned") falls back to the Claude Code behavior: the project name, made unique
+        /// (task 6a8d029f, <see cref="ProjectLaunchIdentity"/>).
         /// </summary>
         public string GetCodexDefaultAgentName() => Get(CodexDefaultAgentNameKey);
         public void SetCodexDefaultAgentName(string name) => Set(CodexDefaultAgentNameKey, name);
@@ -405,8 +628,12 @@ namespace MultiTerminal.Services
         /// blocking agent in any mode — the panel ranks blocking first and then applies the mode to
         /// what is left, so the one thing the rail exists to surface can never be filed away under
         /// a heading.
+        /// <para>
+        /// <c>team</c> (task d71bb221) lists each PM with its helpers underneath. Same rule: a team
+        /// with anyone blocked moves to the top as a whole.
+        /// </para>
         /// </remarks>
-        private static readonly string[] AttentionOrders = { "attention", "fixed", "project" };
+        private static readonly string[] AttentionOrders = { "attention", "fixed", "project", "team" };
 
         /// <summary>
         /// Ambient treatments — the "is it working?" channel, running on every card at once.
@@ -467,28 +694,6 @@ namespace MultiTerminal.Services
         /// <summary>Sets the attention panel's alarm treatment. Unknown values store the default.</summary>
         public void SetAttentionPanelAlarm(string alarm)
             => Set(AttentionPanelAlarmKey, NormalizeFrom(AttentionAlarms, alarm));
-
-        /// <summary>
-        /// Gets the prompts panel font size (8-14pt range).
-        /// </summary>
-        public float GetPromptsFontSize()
-        {
-            string value = Get(PromptsFontSizeKey);
-            if (!string.IsNullOrEmpty(value) && float.TryParse(value, out float size))
-            {
-                return Math.Max(MinUIFontSize, Math.Min(MaxUIFontSize, size));
-            }
-            return DefaultPromptsFontSize;
-        }
-
-        /// <summary>
-        /// Sets the prompts panel font size.
-        /// </summary>
-        public void SetPromptsFontSize(float size)
-        {
-            size = Math.Max(MinUIFontSize, Math.Min(MaxUIFontSize, size));
-            Set(PromptsFontSizeKey, size.ToString("F1"));
-        }
 
         /// <summary>
         /// Gets the chat panel font size (8-14pt range).
@@ -623,6 +828,29 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
+        /// Gets the Attention panel WebView2 zoom level (0.25-5.0 range), task d71bb221. Same
+        /// storage, clamp and default as the chat panel's.
+        /// </summary>
+        public double GetAttentionPanelZoom()
+        {
+            string value = Get(AttentionPanelZoomKey);
+            if (!string.IsNullOrEmpty(value) && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double zoom))
+            {
+                return Math.Max(MinPanelZoom, Math.Min(MaxPanelZoom, zoom));
+            }
+            return DefaultPanelZoom;
+        }
+
+        /// <summary>
+        /// Sets the Attention panel WebView2 zoom level.
+        /// </summary>
+        public void SetAttentionPanelZoom(double zoom)
+        {
+            zoom = Math.Max(MinPanelZoom, Math.Min(MaxPanelZoom, zoom));
+            Set(AttentionPanelZoomKey, zoom.ToString("F2", CultureInfo.InvariantCulture));
+        }
+
+        /// <summary>
         /// Gets the maximum number of grid panes (1-9).
         /// </summary>
         public int GetMaxGridPanes()
@@ -668,8 +896,8 @@ namespace MultiTerminal.Services
         public string GetAgentPanelCloseMode()
         {
             string value = Get(AgentPanelCloseModeKey);
-            if (value == "AutoClose")
-                return "AutoClose";
+            if (value == "AutoClose" || value == "ManualClose")
+                return value;
             return DefaultAgentPanelCloseMode;
         }
 
@@ -1096,39 +1324,32 @@ namespace MultiTerminal.Services
 
         /// <summary>
         /// Gets the saved terminal sessions from the last run.
-        /// Format: "dir1|size1|title1;dir2|size2|title2;..."
         /// </summary>
+        /// <remarks>
+        /// Stored as versioned JSON since task d71bb221 (pipeline Run 1); the legacy
+        /// "dir|size|title[|paneKey|helper|spawnerPaneKey];..." form is still read. Both formats, the
+        /// rule for when a legacy column can be trusted, and the pane-key checks are documented on
+        /// <see cref="SessionTerminalsFormat"/>.
+        /// </remarks>
         public List<TerminalSessionInfo> GetSessionTerminals()
         {
             string data = Get(SessionTerminalsKey);
             if (string.IsNullOrEmpty(data))
                 return null;
 
-            var result = new List<TerminalSessionInfo>();
+            List<TerminalSessionInfo> result;
             try
             {
-                foreach (string entry in data.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
-                {
-                    string[] parts = entry.Split('|');
-                    if (parts.Length >= 2 &&
-                        float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float size))
-                    {
-                        var info = new TerminalSessionInfo
-                        {
-                            WorkingDirectory = parts[0],
-                            FontSize = size
-                        };
-                        // Custom title is optional (third part)
-                        if (parts.Length >= 3 && !string.IsNullOrEmpty(parts[2]))
-                        {
-                            info.CustomTitle = parts[2];
-                        }
-                        result.Add(info);
-                    }
-                }
+                result = SessionTerminalsFormat.Read(data);
             }
             catch
             {
+                return null;
+            }
+
+            if (result == null)
+            {
+                System.Diagnostics.Trace.WriteLine("[SettingsService.GetSessionTerminals] Unrecognised SessionTerminals value; restoring no panes.");
                 return null;
             }
 
@@ -1138,6 +1359,11 @@ namespace MultiTerminal.Services
             // TerminalDocument / statusline renderer on restore. Empty/null titles are left
             // untouched — distinct unnamed terminals are legitimately distinct.
             result = DedupByCustomTitle(result, "GetSessionTerminals");
+
+            // Every restored pane key is a well-formed GUID no other restored pane holds, and no link
+            // points at an ambiguous one (pipeline Run 1). After the dedup, so a dropped duplicate
+            // terminal's key does not count.
+            SessionTerminalsFormat.NormalizePaneKeys(result);
 
             return result.Count > 0 ? result : null;
         }
@@ -1171,8 +1397,9 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Saves the terminal sessions for the next run.
-        /// Format: "dir1|size1|title1;dir2|size2|title2;..."
+        /// Saves the terminal sessions for the next run, as one line of versioned JSON (task
+        /// d71bb221, pipeline Run 1): every field — directory, title, pane key, helper link — is
+        /// escaped, so no value can reach another field. See <see cref="SessionTerminalsFormat"/>.
         /// </summary>
         public void SetSessionTerminals(List<TerminalSessionInfo> terminals)
         {
@@ -1187,15 +1414,7 @@ namespace MultiTerminal.Services
             // duplicate that a later restore could re-materialize (task d14048ef).
             terminals = DedupByCustomTitle(terminals, "SetSessionTerminals");
 
-            var entries = new List<string>();
-            foreach (var t in terminals)
-            {
-                string dir = t.WorkingDirectory ?? "";
-                string size = t.FontSize.ToString("F1", CultureInfo.InvariantCulture);
-                string title = t.CustomTitle ?? "";
-                entries.Add($"{dir}|{size}|{title}");
-            }
-            Set(SessionTerminalsKey, string.Join(";", entries));
+            Set(SessionTerminalsKey, SessionTerminalsFormat.Write(terminals));
         }
 
         /// <summary>
@@ -1236,6 +1455,50 @@ namespace MultiTerminal.Services
         {
             Set(DefaultWorkingDirectoryKey, path ?? "");
         }
+
+        /// <summary>
+        /// The three Claude model settings (ticket b0d2f090): Project model, Helper model, Subagent model.
+        /// A key never stored reads as null, which <see cref="ClaudeModelLaunchPolicy"/> turns into its
+        /// built-in default (opus, sonnet, sonnet), so a fresh install and an existing machine agree. The
+        /// value "default" means Claude Code's own default (no flag). This is the only reader of the keys;
+        /// launch sites ask the policy, not these.
+        /// </summary>
+        public ClaudeModelSettingsValues GetClaudeModelSettings() => new ClaudeModelSettingsValues
+        {
+            GlobalProjectModel = ClaudeModelLaunchPolicy.Normalize(Get(ClaudeProjectModelKey)),
+            GlobalHelperModel = ClaudeModelLaunchPolicy.Normalize(Get(ClaudeHelperModelKey)),
+            GlobalSubagentModel = ClaudeModelLaunchPolicy.Normalize(Get(ClaudeSubagentModelKey)),
+        };
+
+        /// <summary>
+        /// Stores the three model settings. A blank value removes the key (back to the built-in default).
+        /// The caller validates names first (<see cref="ClaudeModelLaunchPolicy.IsValidModelName"/>); a
+        /// stored invalid name is still harmless, because the launch policy re-checks it.
+        /// </summary>
+        public void SetClaudeModelSettings(string projectModel, string helperModel, string subagentModel)
+        {
+            SetOrRemoveModel(ClaudeProjectModelKey, projectModel);
+            SetOrRemoveModel(ClaudeHelperModelKey, helperModel);
+            SetOrRemoveModel(ClaudeSubagentModelKey, subagentModel);
+        }
+
+        private void SetOrRemoveModel(string key, string value)
+        {
+            string name = ClaudeModelLaunchPolicy.Normalize(value);
+            if (name == null) Remove(key); else Set(key, name);
+        }
+
+        /// <summary>
+        /// The Quiet start value chosen for the last project created in the New Project dialog,
+        /// which pre-fills the next one (Owner decision, GitHub #34 / task e0fa9d90). False until
+        /// a project has been created with it, so the dialog starts at today's behaviour.
+        /// </summary>
+        public bool GetLastNewProjectQuietStart() =>
+            string.Equals(Get(LastNewProjectQuietStartKey), "true", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>Records the Quiet start value of the project the dialog just created.</summary>
+        public void SetLastNewProjectQuietStart(bool quietStart) =>
+            Set(LastNewProjectQuietStartKey, quietStart ? "true" : "false");
 
         /// <summary>
         /// Gets the last working directory.

@@ -41,7 +41,8 @@ namespace MultiTerminal.API.Controllers
         /// POST /api/projects — Create a new project.
         /// Body: { name (required), path (required), description, teamLead, defaultTerminal,
         ///         projectType, currentVersion, createdBy }
-        /// Returns: { projectId, name, path } on success, 400 on duplicate path / missing required.
+        /// Returns: { projectId, name, path } on success, 409 when the folder already holds a project
+        /// (.claude/project.json or a database row; the detail names its id), 400 on missing required.
         /// Same shared creation path as the UI "New Project" dialog (MessageBroker.CreateProject).
         /// </summary>
         [HttpPost]
@@ -63,6 +64,9 @@ namespace MultiTerminal.API.Controllers
                 return Problem(detail: $"Failed to create project folder: {ex.Message}", statusCode: 400);
             }
 
+            if (!MultiTerminal.Services.ExistingProjectChoice.IsValid(request.ExistingProject))
+                return Problem(detail: "existingProject must be \"restore\" or \"new\"", statusCode: 400);
+
             var result = _broker.CreateProject(
                 name: request.Name,
                 description: request.Description,
@@ -71,8 +75,13 @@ namespace MultiTerminal.API.Controllers
                 teamLead: request.TeamLead,
                 defaultTerminal: request.DefaultTerminal,
                 projectType: request.ProjectType,
-                currentVersion: request.CurrentVersion);
+                currentVersion: request.CurrentVersion,
+                existingProject: request.ExistingProject);
 
+            // An occupied folder is a conflict, not a malformed request (task 9f95ab0c). The detail
+            // names the existing id (or says the project.json is unreadable); nothing is reused or overwritten.
+            if (!result.Success && result.FolderOccupied)
+                return Problem(detail: result.Error, statusCode: 409);
             if (!result.Success)
                 return Problem(detail: result.Error ?? "Failed to create project", statusCode: 400);
 
@@ -113,15 +122,81 @@ namespace MultiTerminal.API.Controllers
             var updated = new List<string>();
             var rejected = new List<string>();
 
+            bool claudeProfileWritten = false;
             foreach (var kvp in request.Fields)
             {
-                if (_projectDb.UpdateProjectField(projectId, kvp.Key, kvp.Value))
-                    updated.Add(kvp.Key);
-                else
+                // Extra Claude flags (ticket 5380b6fb) go onto other terminals' command lines (a --plugin-dir
+                // loads hooks into every terminal of the project), so only the Owner sets them, in the project
+                // settings form. This endpoint is what agents reach through update_project.
+                if (IsClaudeExtraArgsField(kvp.Key))
+                {
                     rejected.Add(kvp.Key);
+                    continue;
+                }
+
+                // Icon and Icon colour get the settings form's check (GitHub #77), with the reason.
+                string iconError = IconFieldError(kvp.Key, kvp.Value);
+                if (iconError != null)
+                {
+                    rejected.Add($"{kvp.Key} ({iconError})");
+                    continue;
+                }
+
+                if (_projectDb.UpdateProjectField(projectId, kvp.Key, kvp.Value))
+                {
+                    updated.Add(kvp.Key);
+                    claudeProfileWritten |= IsClaudeProfileField(kvp.Key);
+                }
+                else
+                {
+                    rejected.Add(kvp.Key);
+                }
             }
 
+            // The database row is the authority and is already written. Bring the project.json copy
+            // along so it does not go stale (ticket c8ee0eec); a failure is logged and never fails the
+            // request, because the edit DID happen.
+            if (claudeProfileWritten)
+                SyncProjectJsonClaudeProfile(projectId);
+
             return Ok(new { updated, rejected });
+        }
+
+        private static string IconFieldError(string field, string value)
+        {
+            if (string.Equals(field, "icon", System.StringComparison.OrdinalIgnoreCase))
+                return MultiTerminal.Services.ProjectIcon.ValidateIcon(value);
+            if (string.Equals(field, "iconColor", System.StringComparison.OrdinalIgnoreCase)
+                || string.Equals(field, "icon_color", System.StringComparison.OrdinalIgnoreCase))
+                return MultiTerminal.Services.ProjectIcon.ValidateColor(value);
+            return null;
+        }
+
+        private static bool IsClaudeProfileField(string field) =>
+            string.Equals(field, "claudeProfile", System.StringComparison.OrdinalIgnoreCase)
+            || string.Equals(field, "claude_profile", System.StringComparison.OrdinalIgnoreCase);
+
+        internal static bool IsClaudeExtraArgsField(string field) =>
+            string.Equals(field, "claudeExtraArgs", System.StringComparison.OrdinalIgnoreCase)
+            || string.Equals(field, "claude_extra_args", System.StringComparison.OrdinalIgnoreCase);
+
+        private void SyncProjectJsonClaudeProfile(string projectId)
+        {
+            try
+            {
+                var row = _projectDb.GetRichProject(projectId);
+                var projectService = _broker?.ProjectService;
+                if (row == null || projectService == null)
+                    return;
+
+                string staleReason = projectService.SyncProjectJsonClaudeProfile(row.Path, row.Id, row.ClaudeProfile);
+                if (staleReason != null)
+                    _broker.DebugLogService?.Warning("ProjectContextController", $"Project '{row.Name}' ({row.Id}): the Claude profile was saved in the database, but its project.json copy is stale: {staleReason}.");
+            }
+            catch (System.Exception ex)
+            {
+                _broker?.DebugLogService?.Warning("ProjectContextController", $"Project {projectId}: the Claude profile was saved in the database, but syncing its project.json copy failed: {ex.Message}");
+            }
         }
 
         /// <summary>
@@ -187,7 +262,7 @@ namespace MultiTerminal.API.Controllers
                 AgentName = request.AgentName,
                 Role = request.Role,
                 PreferredModel = request.PreferredModel
-            });
+            }, writeExtraArgs: false); // Owner-only (ticket 5380b6fb): an existing row keeps its extra flags.
             return Ok();
         }
 
@@ -386,6 +461,12 @@ namespace MultiTerminal.API.Controllers
             public string ProjectType { get; set; }
             public string CurrentVersion { get; set; }
             public string CreatedBy { get; set; }
+
+            /// <summary>
+            /// For a folder holding an unregistered project's .claude/project.json (GitHub #102): "restore" brings
+            /// that project back, "new" sets the file aside and creates a new project. Null refuses with a 409.
+            /// </summary>
+            public string ExistingProject { get; set; }
         }
 
         public class UpdateProjectRequest

@@ -1,11 +1,16 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Globalization;
+using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Threading;
 using Microsoft.Win32;
 
 using MultiTerminal.API.Gateway;
@@ -41,6 +46,10 @@ namespace MultiTerminal.Dialogs
         private bool _mcRelayApiKeyDirty;           // user edited the relay ApiKey box this session
         private bool _mcRestartNeeded;              // a restart-required field changed during this save
 
+        // Secret boxes emptied on focus because they showed the placeholder; restored on leave if untouched.
+        private readonly HashSet<PasswordBox> _mcPlaceholderClearedBoxes = new HashSet<PasswordBox>();
+        private bool _mcSecretFocusSwap;              // true while focus handling swaps placeholder text (not a user edit)
+
         // Effective values captured at load, so save only writes a field the user actually changed
         // (leaving an unchanged appsettings/default value as a fallback rather than shadowing it).
         private string _mcOrigGatewayPort = "";
@@ -50,6 +59,13 @@ namespace MultiTerminal.Dialogs
         private string _mcOrigUsername = "";
         private string _mcOrigVapidSubject = "";
         private string _mcOrigRelayBaseUrl = "";
+
+        // -------- Claude Profiles tab state (ticket c8ee0eec, GitHub #21) --------
+        private readonly ObservableCollection<ClaudeProfileRow> _claudeProfileRows = new ObservableCollection<ClaudeProfileRow>();
+        private List<ClaudeProfile> _claudeProfilesStored = new List<ClaudeProfile>();
+        // Set by ValidateClaudeProfiles when the grid differs from what is stored; null = leave the setting alone.
+        private IReadOnlyList<ClaudeProfile> _claudeProfilesToSave;
+        private DispatcherTimer _claudeProfileStatusTimer;
 
         /// <summary>
         /// True if the user edited their owner profile during this settings session.
@@ -67,7 +83,6 @@ namespace MultiTerminal.Dialogs
         // Public properties for MainForm to read after dialog closes
         public float ToolbarFontSize => GetSelectedFontSize(ToolbarFontCombo);
         public float TerminalFontSize => GetSelectedFontSize(TerminalFontCombo);
-        public float ProjectPanelFontSize => GetSelectedFontSize(ProjectPanelFontCombo);
         public float ChatPanelFontSize => GetSelectedFontSize(ChatPanelFontCombo);
         public float TasksPanelFontSize => GetSelectedFontSize(TasksPanelFontCombo);
         public float ActivityPanelFontSize => GetSelectedFontSize(ActivityPanelFontCombo);
@@ -96,9 +111,91 @@ namespace MultiTerminal.Dialogs
             LoadSettings();
             LoadProfileSummary();
             LoadMultiConnect();
+            LoadClaudeProfiles();
+            LoadPluginVersion();
 
             // Source control accounts manager is only available when its service is injected.
             ManageSourceControlAccountsButton.IsEnabled = _sourceControlAccountService != null;
+        }
+
+        // -------- MultiTerminal plugin (task 4dc459e4) --------
+        // The last check's result: "Update now" installs exactly the commit it reported.
+        private PluginCheckResult _pluginCheck;
+        private bool _pluginBusy;
+
+        private void LoadPluginVersion()
+        {
+            using var updater = new PluginUpdateService();
+            string root = updater.ResolveMarketplaceRoot();
+            PluginVersionText.Text = root == null
+                ? "MultiTerminal plugin: not found"
+                : "MultiTerminal plugin: " + PluginUpdateService.DescribeInstalled(PluginUpdateService.ReadStamp(root));
+            PluginVersionText.ToolTip = root;
+            SetPluginButtons();
+        }
+
+        private void SetPluginButtons()
+        {
+            PluginCheckButton.IsEnabled = !_pluginBusy;
+            PluginUpdateButton.IsEnabled = !_pluginBusy && _pluginCheck?.CanUpdate == true;
+            // SmallActionButton's template does not grey a disabled button.
+            PluginCheckButton.Opacity = PluginCheckButton.IsEnabled ? 1.0 : 0.5;
+            PluginUpdateButton.Opacity = PluginUpdateButton.IsEnabled ? 1.0 : 0.5;
+        }
+
+        private async void PluginCheckButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_pluginBusy) return;
+            _pluginBusy = true;
+            _pluginCheck = null;
+            PluginStatusText.Text = "Checking GitHub…";
+            SetPluginButtons();
+            try
+            {
+                _pluginCheck = await Task.Run(async () =>
+                {
+                    using var updater = new PluginUpdateService();
+                    return await updater.CheckAsync().ConfigureAwait(false);
+                });
+                PluginStatusText.Text = PluginUpdateService.DescribeCheck(_pluginCheck);
+            }
+            catch (Exception ex)
+            {
+                PluginStatusText.Text = "Check failed: " + ex.Message;
+            }
+            finally
+            {
+                _pluginBusy = false;
+                LoadPluginVersion();
+            }
+        }
+
+        private async void PluginUpdateButton_Click(object sender, RoutedEventArgs e)
+        {
+            var check = _pluginCheck;
+            if (_pluginBusy || check?.CanUpdate != true) return;
+            _pluginBusy = true;
+            PluginStatusText.Text = "Downloading and installing " + check.Latest.Sha.Substring(0, 7) + "…";
+            SetPluginButtons();
+            try
+            {
+                var result = await Task.Run(async () =>
+                {
+                    using var updater = new PluginUpdateService();
+                    return await updater.UpdateAsync(check).ConfigureAwait(false);
+                });
+                PluginStatusText.Text = result.Message;
+                if (result.Success) _pluginCheck = null;
+            }
+            catch (Exception ex)
+            {
+                PluginStatusText.Text = "The update failed: " + ex.Message;
+            }
+            finally
+            {
+                _pluginBusy = false;
+                LoadPluginVersion();
+            }
         }
 
         private void PopulateComboBoxes()
@@ -108,7 +205,6 @@ namespace MultiTerminal.Dialogs
             {
                 string item = $"{size}pt";
                 ToolbarFontCombo.Items.Add(item);
-                ProjectPanelFontCombo.Items.Add(item);
                 ChatPanelFontCombo.Items.Add(item);
                 TasksPanelFontCombo.Items.Add(item);
                 ActivityPanelFontCombo.Items.Add(item);
@@ -138,14 +234,64 @@ namespace MultiTerminal.Dialogs
             CodexEffortCombo.Items.Add(SettingsService.CodexEffortMedium);
             CodexEffortCombo.Items.Add(SettingsService.CodexEffortLow);
             CodexEffortCombo.SelectedIndex = 0;
+
+            // Home view: index 0 = list (the default), 1 = cards. HomeViewChoice maps them.
+            HomeViewCombo.Items.Add("Project list (Browse All)");
+            HomeViewCombo.Items.Add("Project cards");
+            HomeViewCombo.SelectedIndex = 0;
+
+            // Claude models (ticket b0d2f090): the aliases, Claude Code's default, and a typed name.
+            foreach (var combo in new[] { ProjectModelCombo, HelperModelCombo, SubagentModelCombo })
+            {
+                foreach (var item in ClaudeModelChoices.BuildSettingsPick(null, "opus").Items)
+                    combo.Items.Add(item);
+                combo.SelectedIndex = 0;
+            }
         }
+
+        private void ModelCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (sender == ProjectModelCombo) ShowModelText(ProjectModelCombo, ProjectModelText);
+            else if (sender == HelperModelCombo) ShowModelText(HelperModelCombo, HelperModelText);
+            else if (sender == SubagentModelCombo) ShowModelText(SubagentModelCombo, SubagentModelText);
+        }
+
+        private static void ShowModelText(ComboBox combo, TextBox text) =>
+            text.Visibility = ClaudeModelChoices.IsOtherIndex(combo.SelectedIndex) ? Visibility.Visible : Visibility.Collapsed;
+
+        private static void LoadModelPick(ComboBox combo, TextBox text, string stored, string builtIn)
+        {
+            var pick = ClaudeModelChoices.BuildSettingsPick(stored, builtIn);
+            combo.SelectedIndex = pick.SelectedIndex;
+            text.Text = pick.CustomText;
+            ShowModelText(combo, text);
+        }
+
+        // Validates the three model picks; on success returns the values to store. A message and false otherwise.
+        private bool TryReadModelSettings(out string project, out string helper, out string subagent)
+        {
+            project = helper = subagent = null;
+            return TryReadModelPick("Project model", ProjectModelCombo, ProjectModelText, out project)
+                && TryReadModelPick("Helper model", HelperModelCombo, HelperModelText, out helper)
+                && TryReadModelPick("Subagent model", SubagentModelCombo, SubagentModelText, out subagent);
+        }
+
+        private bool TryReadModelPick(string label, ComboBox combo, TextBox text, out string value)
+        {
+            if (ClaudeModelChoices.TryResolveSettingsPick(combo.SelectedIndex, text.Text, out value, out string error))
+                return true;
+            MessageBox.Show(this, $"{label}: {error}", "Claude models", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
+
+        // The Home view combo's items in index order (ticket e20e2ce0 item 8).
+        private static readonly string[] HomeViewChoice = { SettingsService.StartScreenHomeViewList, SettingsService.StartScreenHomeViewCards };
 
         private void LoadSettings()
         {
             // Font sizes
             SelectFontSize(ToolbarFontCombo, _settings.GetToolbarFontSize());
             SelectFontSize(TerminalFontCombo, _settings.GetTerminalFontSize());
-            SelectFontSize(ProjectPanelFontCombo, _settings.GetPromptsFontSize());
             SelectFontSize(ChatPanelFontCombo, _settings.GetChatFontSize());
             SelectFontSize(TasksPanelFontCombo, _settings.GetTasksFontSize());
             SelectFontSize(ActivityPanelFontCombo, _settings.GetActivityFontSize());
@@ -175,6 +321,14 @@ namespace MultiTerminal.Dialogs
 
             // Default working directory
             DefaultWorkingDirText.Text = _settings.GetDefaultWorkingDirectory() ?? "";
+            HomeViewCombo.SelectedIndex = Math.Max(0, Array.IndexOf(HomeViewChoice, _settings.GetStartScreenHomeView()));
+            ConfirmExitCheck.IsChecked = _settings.GetConfirmExit();
+            RemoteControlAllCheck.IsChecked = _settings.GetRemoteControlAllTerminals();
+
+            var models = _settings.GetClaudeModelSettings();
+            LoadModelPick(ProjectModelCombo, ProjectModelText, models.GlobalProjectModel, ClaudeModelLaunchPolicy.BuiltInProjectModel);
+            LoadModelPick(HelperModelCombo, HelperModelText, models.GlobalHelperModel, ClaudeModelLaunchPolicy.BuiltInHelperModel);
+            LoadModelPick(SubagentModelCombo, SubagentModelText, models.GlobalSubagentModel, ClaudeModelLaunchPolicy.BuiltInSubagentModel);
 
             // Git: per-task worktree isolation
             WorktreeModeCheck.IsChecked = string.Equals(
@@ -207,6 +361,10 @@ namespace MultiTerminal.Dialogs
                 CodexEffortCombo.SelectedIndex = 0;
         }
 
+        private string _modelsToSaveProject;
+        private string _modelsToSaveHelper;
+        private string _modelsToSaveSubagent;
+
         private void SaveSettings()
         {
             _settings.BeginBatch();
@@ -214,7 +372,6 @@ namespace MultiTerminal.Dialogs
             {
                 _settings.SetToolbarFontSize(GetSelectedFontSize(ToolbarFontCombo));
                 _settings.SetTerminalFontSize(GetSelectedFontSize(TerminalFontCombo));
-                _settings.SetPromptsFontSize(GetSelectedFontSize(ProjectPanelFontCombo));
                 _settings.SetChatFontSize(GetSelectedFontSize(ChatPanelFontCombo));
                 _settings.SetTasksFontSize(GetSelectedFontSize(TasksPanelFontCombo));
                 _settings.SetActivityFontSize(GetSelectedFontSize(ActivityPanelFontCombo));
@@ -225,6 +382,10 @@ namespace MultiTerminal.Dialogs
                 _settings.SetAgentPanelCloseMode(AgentPanelCloseMode);
 
                 _settings.SetDefaultWorkingDirectory(DefaultWorkingDirText.Text?.Trim());
+                _settings.SetStartScreenHomeView(HomeViewChoice[Math.Max(0, HomeViewCombo.SelectedIndex)]);
+                _settings.SetConfirmExit(ConfirmExitCheck.IsChecked == true);
+                _settings.SetRemoteControlAllTerminals(RemoteControlAllCheck.IsChecked == true);
+                _settings.SetClaudeModelSettings(_modelsToSaveProject, _modelsToSaveHelper, _modelsToSaveSubagent);
 
                 _settings.SetWorktreeMode(
                     WorktreeModeCheck.IsChecked == true
@@ -252,6 +413,9 @@ namespace MultiTerminal.Dialogs
                 });
 
                 SaveMultiConnect();
+
+                if (_claudeProfilesToSave != null)
+                    _settings.SetClaudeProfiles(_claudeProfilesToSave);
             }
             finally
             {
@@ -590,6 +754,13 @@ namespace MultiTerminal.Dialogs
                 return;
             }
 
+            if (!ValidateClaudeProfiles())
+                return;
+
+            // Validated before anything is written, like the checks above, and kept for SaveSettings.
+            if (!TryReadModelSettings(out _modelsToSaveProject, out _modelsToSaveHelper, out _modelsToSaveSubagent))
+                return;
+
             SaveSettings();
 
             // If a restart-required Multi-Connect field changed, re-apply the gateway in-process so
@@ -636,6 +807,183 @@ namespace MultiTerminal.Dialogs
         private void CancelBtn_Click(object sender, RoutedEventArgs e)
         {
             DialogResult = false;
+        }
+
+        // =================================================================
+        // Claude Profiles tab (ticket c8ee0eec, GitHub #21)
+        // Rows are edited freely and checked once, on OK. The decisions (which rows count, which
+        // row an error belongs to, what a save removes) live in ClaudeProfileEditorRules.
+        // =================================================================
+
+        private void LoadClaudeProfiles()
+        {
+            ClaudeDefaultProfileText.Text = ClaudeProfileEditorRules.DescribeDefault(
+                ClaudeProfileResolver.DefaultProfile.ConfigDir,
+                ClaudeProfileResolver.InheritedConfigDir);
+
+            _claudeProfilesStored = _settings.GetClaudeProfiles();
+            foreach (var profile in _claudeProfilesStored)
+                _claudeProfileRows.Add(new ClaudeProfileRow { Name = profile.Name, ConfigDir = profile.ConfigDir });
+
+            _claudeProfileRows.CollectionChanged += (s, e) => UpdateClaudeProfilesEmptyText();
+            ClaudeProfilesList.ItemsSource = _claudeProfileRows;
+            UpdateClaudeProfilesEmptyText();
+            RefreshClaudeProfileStatuses();
+
+            // The Sign in window runs on its own, so the dialog looks again every couple of seconds and
+            // a row turns to "Signed in" without the user doing anything. A File.Exists per row is cheap.
+            _claudeProfileStatusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+            _claudeProfileStatusTimer.Tick += (s, e) => RefreshClaudeProfileStatuses();
+            _claudeProfileStatusTimer.Start();
+            Closed += (s, e) => _claudeProfileStatusTimer.Stop();
+        }
+
+        private void RefreshClaudeProfileStatuses()
+        {
+            foreach (var row in _claudeProfileRows)
+                row.RefreshStatus(ClaudeProfileResolver.IsSignedIn);
+        }
+
+        private static string SuggestClaudeProfileFolder(string name) =>
+            ClaudeProfileEditorRules.SuggestFolder(name, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+
+        private void UpdateClaudeProfilesEmptyText()
+        {
+            ClaudeProfilesEmptyText.Visibility = _claudeProfileRows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void ClaudeProfileAddButton_Click(object sender, RoutedEventArgs e)
+        {
+            var row = new ClaudeProfileRow(SuggestClaudeProfileFolder);
+            row.PropertyChanged += (s, args) =>
+            {
+                if (args.PropertyName == nameof(ClaudeProfileRow.ConfigDir))
+                    row.RefreshStatus(ClaudeProfileResolver.IsSignedIn);
+            };
+            _claudeProfileRows.Add(row);
+        }
+
+        /// <summary>
+        /// Opens a console window signed in to nothing yet, running claude under this row's folder
+        /// (<see cref="ClaudeProfileSignIn"/>). Nothing is saved: the row is checked like OK would check
+        /// it, its folder is created, and the window opens. The row turns to "Signed in" by itself.
+        /// </summary>
+        private void ClaudeProfileSignInButton_Click(object sender, RoutedEventArgs e)
+        {
+            if ((sender as FrameworkElement)?.DataContext is not ClaudeProfileRow row) return;
+
+            int index = _claudeProfileRows.IndexOf(row);
+            var rows = _claudeProfileRows.Select(r => (r.Name, r.ConfigDir)).ToList();
+            var result = ClaudeProfileEditorRules.Evaluate(rows, ClaudeProfileResolver.ValidateAllowingMissingFolders);
+            if (result.RowErrors.TryGetValue(index, out string error))
+            {
+                row.Error = error;
+                return;
+            }
+
+            row.Error = null;
+            try
+            {
+                ClaudeProfileSignIn.Start(row.Name, row.ConfigDir);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException
+                || ex is ArgumentException || ex is InvalidOperationException || ex is System.ComponentModel.Win32Exception)
+            {
+                row.Error = "Could not open the sign-in window: " + ex.Message;
+                return;
+            }
+
+            row.RefreshStatus(ClaudeProfileResolver.IsSignedIn);
+        }
+
+        private void ClaudeProfileRemoveButton_Click(object sender, RoutedEventArgs e)
+        {
+            // Nothing is stored until OK, and OK asks before dropping a stored name.
+            if ((sender as FrameworkElement)?.DataContext is ClaudeProfileRow row)
+                _claudeProfileRows.Remove(row);
+        }
+
+        private void ClaudeProfileBrowseButton_Click(object sender, RoutedEventArgs e)
+        {
+            if ((sender as FrameworkElement)?.DataContext is not ClaudeProfileRow row) return;
+
+            using var dlg = new System.Windows.Forms.FolderBrowserDialog
+            {
+                Description = "Select the Claude Code config folder for this profile",
+                ShowNewFolderButton = true
+            };
+
+            string current = row.ConfigDir?.Trim();
+            if (!string.IsNullOrEmpty(current) && System.IO.Directory.Exists(current))
+                dlg.SelectedPath = current;
+
+            if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                row.ConfigDir = dlg.SelectedPath;
+        }
+
+        /// <summary>
+        /// Checks the grid and decides what OK will store. False means stay in the dialog: either a row
+        /// is wrong (its error line is set and the tab is shown) or the user declined to remove a
+        /// stored profile. Writes nothing; SaveSettings stores <see cref="_claudeProfilesToSave"/>.
+        /// </summary>
+        private bool ValidateClaudeProfiles()
+        {
+            _claudeProfilesToSave = null;
+
+            var rows = _claudeProfileRows.Select(r => (r.Name, r.ConfigDir)).ToList();
+            // A missing folder is not an error: it is created below, after every other check has passed.
+            var result = ClaudeProfileEditorRules.Evaluate(rows, ClaudeProfileResolver.ValidateAllowingMissingFolders);
+
+            // Untouched grid: nothing to check or write, so a stored profile whose folder is missing
+            // right now does not block OK for an unrelated setting.
+            if (ClaudeProfileEditorRules.IsUnchanged(_claudeProfilesStored, result.ToSave))
+            {
+                foreach (var row in _claudeProfileRows)
+                    row.Error = null;
+                return true;
+            }
+
+            for (int i = 0; i < _claudeProfileRows.Count; i++)
+                _claudeProfileRows[i].Error = result.RowErrors.TryGetValue(i, out string error) ? error : null;
+
+            if (!result.IsValid)
+            {
+                SettingsTabs.SelectedItem = ClaudeProfilesTab;
+                MessageBox.Show(this,
+                    "Fix these before saving:\n\n" + string.Join("\n", result.Messages),
+                    "Claude Profiles", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
+
+            var removed = ClaudeProfileEditorRules.RemovedNames(_claudeProfilesStored, result.ToSave);
+            if (removed.Count > 0)
+            {
+                SettingsTabs.SelectedItem = ClaudeProfilesTab;
+                var answer = MessageBox.Show(this,
+                    ClaudeProfileEditorRules.RemovalWarning(removed),
+                    "Claude Profiles", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+                if (answer != MessageBoxResult.Yes)
+                    return false;
+            }
+
+            foreach (string dir in ClaudeProfileEditorRules.FoldersToCreate(result.ToSave, Directory.Exists))
+            {
+                try
+                {
+                    Directory.CreateDirectory(dir);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException)
+                {
+                    SettingsTabs.SelectedItem = ClaudeProfilesTab;
+                    MessageBox.Show(this,
+                        $"Could not create the folder {dir}:\n\n{ex.Message}",
+                        "Claude Profiles", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return false;
+                }
+            }
+
+            _claudeProfilesToSave = result.ToSave;
+            return true;
         }
 
         // =================================================================
@@ -740,19 +1088,20 @@ namespace MultiTerminal.Dialogs
             SaveStringIfChanged(MC_VapidSubjectText, _mcOrigVapidSubject, _settings.SetMultiConnectVapidSubject, restartRequired: true);
             SaveStringIfChanged(MC_RelayBaseUrlText, _mcOrigRelayBaseUrl, _settings.SetMultiConnectRelayBaseUrl, restartRequired: true);
 
-            // Secrets: write ONLY when the box was edited this session. An untouched masked
-            // placeholder is skipped entirely, so the stored DPAPI secret is never clobbered.
-            // An explicit clear (dirty + blank) routes through the setter's Remove() path.
-            if (_mcPhonePasswordDirty)
+            // Secrets: write ONLY when the box was edited this session, and never a value that
+            // still carries the masked placeholder (SecretBoxRules). An untouched placeholder is
+            // skipped entirely, so the stored DPAPI secret is never clobbered. An explicit clear
+            // (dirty + blank) routes through the setter's Remove() path.
+            if (SecretBoxRules.ShouldWrite(_mcPhonePasswordDirty, MC_PhoneAuthPasswordBox.Password, SecretPlaceholder))
                 _settings.SetMultiConnectPhoneAuthPassword(MC_PhoneAuthPasswordBox.Password); // auth, not restart-required
 
-            if (_mcNotificationSecretDirty)
+            if (SecretBoxRules.ShouldWrite(_mcNotificationSecretDirty, MC_NotificationSecretBox.Password, SecretPlaceholder))
             {
                 _settings.SetMultiConnectNotificationSecret(MC_NotificationSecretBox.Password);
                 _mcRestartNeeded = true; // NotificationSecret is restart-required
             }
 
-            if (_mcRelayApiKeyDirty)
+            if (SecretBoxRules.ShouldWrite(_mcRelayApiKeyDirty, MC_RelayApiKeyBox.Password, SecretPlaceholder))
                 _settings.SetMultiConnectRelayApiKey(MC_RelayApiKeyBox.Password); // relay ApiKey read per-forward, not restart-required
         }
 
@@ -828,17 +1177,49 @@ namespace MultiTerminal.Dialogs
 
         private void MC_Secret_PasswordChanged(object sender, RoutedEventArgs e)
         {
-            if (_mcLoading) return; // programmatic load, not a user edit
+            if (_mcLoading || _mcSecretFocusSwap) return; // programmatic change, not a user edit
+            _mcPlaceholderClearedBoxes.Remove(sender as PasswordBox);
             if (sender == MC_PhoneAuthPasswordBox) _mcPhonePasswordDirty = true;
             else if (sender == MC_NotificationSecretBox) _mcNotificationSecretDirty = true;
             else if (sender == MC_RelayApiKeyBox) _mcRelayApiKeyDirty = true;
         }
 
-        // Select the whole (placeholder) contents on focus so the first keystroke replaces it —
-        // the user never edits "into" the dots and produces a garbage secret.
+        // On focus, a box showing the stored-secret placeholder is EMPTIED rather than merely
+        // selected: a selection can be lost (arrow key, End, a second click) and the user then
+        // types or pastes next to the dots. The swap is programmatic (_mcSecretFocusSwap), so
+        // focusing alone marks nothing dirty and saves nothing. If the user leaves without
+        // typing, the placeholder comes back. SecretBoxRules is the backstop at save time.
         private void MC_Secret_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
         {
-            (sender as PasswordBox)?.SelectAll();
+            if (sender is not PasswordBox pb) return;
+            if (pb.Password == SecretPlaceholder)
+            {
+                SwapSecretText(pb, "");
+                _mcPlaceholderClearedBoxes.Add(pb);
+            }
+            else
+            {
+                pb.SelectAll();
+            }
+        }
+
+        private void MC_Secret_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+        {
+            if (sender is PasswordBox pb && _mcPlaceholderClearedBoxes.Remove(pb) && pb.Password.Length == 0)
+                SwapSecretText(pb, SecretPlaceholder); // untouched: the stored secret is still there
+        }
+
+        private void SwapSecretText(PasswordBox pb, string text)
+        {
+            _mcSecretFocusSwap = true;
+            try
+            {
+                pb.Password = text;
+            }
+            finally
+            {
+                _mcSecretFocusSwap = false;
+            }
         }
 
         private void MC_Secret_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -846,7 +1227,7 @@ namespace MultiTerminal.Dialogs
             if (sender is PasswordBox pb && !pb.IsKeyboardFocusWithin)
             {
                 e.Handled = true;
-                pb.Focus(); // routes to GotKeyboardFocus → SelectAll
+                pb.Focus(); // routes to GotKeyboardFocus (empties a placeholder, else SelectAll)
             }
         }
 
@@ -959,6 +1340,128 @@ namespace MultiTerminal.Dialogs
             {
                 MC_TailscaleStatusText.Text = "Copy failed: " + ex.Message;
             }
+        }
+    }
+
+    // =====================================================================
+    // One editable row of the Claude Profiles tab
+    // =====================================================================
+
+    /// <summary>
+    /// A row in the Settings dialog's Claude Profiles tab. Public because WPF data binding only reads
+    /// public types; it is the dialog's view state, not a stored model (that is <see cref="ClaudeProfile"/>).
+    /// </summary>
+    public sealed class ClaudeProfileRow : INotifyPropertyChanged
+    {
+        private readonly Func<string, string> _suggestFolder;
+        private string _name = "";
+        private string _configDir = "";
+        private string _error;
+        private string _status = "";
+        private bool _isSignedIn;
+        private bool _canSignIn;
+
+        // The folder this row last filled in from its name. While the folder box still holds exactly
+        // that (or is empty), typing in the name keeps it in step; once the user edits or browses to
+        // another folder, the name stops touching it.
+        private string _lastSuggestedFolder;
+
+        public event PropertyChangedEventHandler PropertyChanged;
+
+        public ClaudeProfileRow()
+        {
+        }
+
+        /// <param name="suggestFolder">Name → suggested folder (<see cref="ClaudeProfileEditorRules.SuggestFolder"/>),
+        /// or null for a row whose folder never follows its name.</param>
+        internal ClaudeProfileRow(Func<string, string> suggestFolder)
+        {
+            _suggestFolder = suggestFolder;
+        }
+
+        public string Name
+        {
+            get => _name;
+            set
+            {
+                if (!Set(ref _name, value ?? "", nameof(Name)) || _suggestFolder == null)
+                    return;
+
+                if (_configDir.Length == 0 || string.Equals(_configDir, _lastSuggestedFolder, StringComparison.Ordinal))
+                {
+                    _lastSuggestedFolder = _suggestFolder(_name) ?? "";
+                    ConfigDir = _lastSuggestedFolder;
+                }
+            }
+        }
+
+        public string ConfigDir
+        {
+            get => _configDir;
+            set => Set(ref _configDir, value ?? "", nameof(ConfigDir));
+        }
+
+        /// <summary>The row's validation error from the last OK, or null. Shown under the row.</summary>
+        public string Error
+        {
+            get => _error;
+            set => Set(ref _error, value, nameof(Error));
+        }
+
+        /// <summary>"Signed in", "Needs sign-in", or empty while the folder is not a usable path.</summary>
+        public string Status
+        {
+            get => _status;
+            private set => Set(ref _status, value ?? "", nameof(Status));
+        }
+
+        public bool IsSignedIn
+        {
+            get => _isSignedIn;
+            private set => SetBool(ref _isSignedIn, value, nameof(IsSignedIn));
+        }
+
+        /// <summary>True when the Sign in button is shown: the folder is a full path and Claude has not run there.</summary>
+        public bool CanSignIn
+        {
+            get => _canSignIn;
+            private set => SetBool(ref _canSignIn, value, nameof(CanSignIn));
+        }
+
+        /// <summary>
+        /// Recomputes <see cref="Status"/>, <see cref="IsSignedIn"/> and <see cref="CanSignIn"/> from the
+        /// folder as it is now. <paramref name="isSignedIn"/> is
+        /// <see cref="ClaudeProfileResolver.IsSignedIn(string)"/> outside tests.
+        /// </summary>
+        internal void RefreshStatus(Func<string, bool> isSignedIn)
+        {
+            if (ClaudeProfileResolver.Canonicalize(_configDir) == null)
+            {
+                Status = "";
+                IsSignedIn = false;
+                CanSignIn = false;
+                return;
+            }
+
+            bool signedIn = isSignedIn?.Invoke(_configDir) == true;
+            Status = signedIn ? "✓ Signed in" : "Needs sign-in";
+            IsSignedIn = signedIn;
+            CanSignIn = !signedIn;
+        }
+
+        private bool Set(ref string field, string value, string propertyName)
+        {
+            if (string.Equals(field, value, StringComparison.Ordinal)) return false;
+            field = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+            return true;
+        }
+
+        private void SetBool(ref bool field, bool value, string propertyName)
+        {
+            if (field == value) return;
+            field = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
         }
     }
 

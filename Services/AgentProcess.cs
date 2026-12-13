@@ -44,6 +44,13 @@ namespace MultiTerminal.Services
         public string SessionId { get; private set; }
 
         /// <summary>
+        /// When the process was started (UTC), or null before <see cref="SpawnAsync"/>. The launch
+        /// prompt (task ec2ed636) needs it while <see cref="SessionId"/> is still null: only a session
+        /// written since this time can be the one this helper holds.
+        /// </summary>
+        public DateTime? StartedUtc { get; private set; }
+
+        /// <summary>
         /// Whether the underlying process is still running.
         /// </summary>
         public bool IsRunning => _process != null && !_process.HasExited;
@@ -97,6 +104,9 @@ namespace MultiTerminal.Services
         /// <param name="permissionMode">Optional permission mode (--permission-mode flag). Defaults to bypass for headless agents.</param>
         /// <param name="extraArgs">Optional additional CLI arguments (e.g. --bare, --disallowedTools).</param>
         /// <param name="environmentVars">Optional environment variables to set on the spawned process.</param>
+        /// <param name="claudeProfile">The Claude Code config profile to run under (ticket c8ee0eec), already resolved with <see cref="ClaudeProfileResolver"/>. Null means Default.</param>
+        /// <param name="model">The model for <c>--model</c> (ticket b0d2f090), decided by <see cref="ClaudeModelLaunchPolicy"/>; null adds no flag. A name the allow-pattern rejects throws before any process exists, because the argument line goes through cmd.exe.</param>
+        /// <param name="subagentModel">The value for CLAUDE_CODE_SUBAGENT_MODEL (ticket b0d2f090); null sets none. The gloss writer passes neither, so it stays on its own <c>--model haiku</c>.</param>
         public async Task SpawnAsync(
             string prompt = null,
             string workingDir = null,
@@ -104,10 +114,16 @@ namespace MultiTerminal.Services
             string sessionId = null,
             string permissionMode = "bypassPermissions",
             string[] extraArgs = null,
-            Dictionary<string, string> environmentVars = null)
+            Dictionary<string, string> environmentVars = null,
+            ClaudeProfile claudeProfile = null,
+            string model = null,
+            string subagentModel = null)
         {
             if (_process != null)
                 throw new InvalidOperationException("AgentProcess is already running. Call StopAsync() first.");
+
+            if (model != null && !ClaudeModelLaunchPolicy.IsValidModelName(model))
+                throw new ArgumentException($"Model name is not valid for a command line: '{model}'.", nameof(model));
 
             _cts = new CancellationTokenSource();
 
@@ -132,6 +148,15 @@ namespace MultiTerminal.Services
             {
                 args.Add("--resume");
                 args.Add(sessionId);
+                // Count the resumed session as held from spawn, not from the first stream
+                // message, so the launch prompt never offers it in between (task ec2ed636).
+                SessionId ??= sessionId;
+            }
+
+            if (model != null)
+            {
+                args.Add("--model");
+                args.Add(model);
             }
 
             if (!string.IsNullOrEmpty(permissionMode))
@@ -170,15 +195,13 @@ namespace MultiTerminal.Services
             // Enable flicker-free alternate-screen renderer for Claude Code
             psi.Environment["CLAUDE_CODE_NO_FLICKER"] = "1";
 
-            // Set any custom environment variables (e.g. MULTITERMINAL_NAME for channel identity)
-            if (environmentVars != null)
-            {
-                foreach (var kvp in environmentVars)
-                    psi.Environment[kvp.Key] = kvp.Value;
-            }
+            // Custom variables (e.g. MULTITERMINAL_NAME for channel identity), then the Claude profile.
+            // Throws for a profile with no absolute folder, before any process exists.
+            ApplyEnvironment(psi.Environment, environmentVars, ClaudeProfileResolver.GetEnvironment(claudeProfile), subagentModel);
 
             _process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             _process.Exited += OnProcessExited;
+            StartedUtc = DateTime.UtcNow;
             _process.Start();
 
             _stdinWriter = _process.StandardInput;
@@ -194,6 +217,49 @@ namespace MultiTerminal.Services
                 await SendMessageAsync(prompt);
             }
         }
+
+        /// <summary>
+        /// Writes the caller's variables and then the Claude profile's into a child environment.
+        /// A profile entry with a null value REMOVES the variable (ticket c8ee0eec: the Default profile
+        /// must not leave a CLAUDE_CONFIG_DIR behind). The profile is applied last, so a caller's
+        /// variables cannot move the process onto another profile.
+        /// </summary>
+        internal static void ApplyEnvironment(
+            IDictionary<string, string> environment,
+            IEnumerable<KeyValuePair<string, string>> environmentVars,
+            IEnumerable<KeyValuePair<string, string>> profileEnvironment,
+            string subagentModel = null)
+        {
+            if (environmentVars != null)
+            {
+                foreach (var kvp in environmentVars)
+                    environment[kvp.Key] = kvp.Value;
+            }
+
+            if (profileEnvironment != null)
+            {
+                foreach (var kvp in profileEnvironment)
+                {
+                    if (kvp.Value == null)
+                        environment.Remove(kvp.Key);
+                    else
+                        environment[kvp.Key] = kvp.Value;
+                }
+            }
+
+            // The model subagents use when they name none (ticket b0d2f090). Applied last, like the profile,
+            // so a caller's variables cannot move it. No decided model (null, or a name the allow-pattern
+            // rejects) REMOVES the variable: the child inherits MT's own environment, so one the Owner set
+            // at User scope would otherwise leak into a launch that decided on none. The gloss writer passes
+            // none and spawns no subagents, so clearing it there changes nothing it does.
+            if (ClaudeModelLaunchPolicy.IsValidModelName(subagentModel))
+                environment[SubagentModelVariable] = subagentModel;
+            else
+                environment.Remove(SubagentModelVariable);
+        }
+
+        /// <summary>The environment variable Claude Code reads for the model of subagents that name none.</summary>
+        internal const string SubagentModelVariable = "CLAUDE_CODE_SUBAGENT_MODEL";
 
         /// <summary>
         /// Send a user message to the Claude process via stdin.

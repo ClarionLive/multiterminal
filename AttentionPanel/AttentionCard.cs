@@ -37,9 +37,19 @@ namespace MultiTerminal.AttentionPanel
         [JsonPropertyName("color")]
         public string Color { get; set; }
 
-        /// <summary>Project name, learned from the notification payload.</summary>
+        /// <summary>
+        /// The project the session runs in: the agent's terminal header when it has a pane, else
+        /// the notification payload, else the claimed task's project (task 19a26090).
+        /// </summary>
         [JsonPropertyName("project")]
         public string Project { get; set; }
+
+        /// <summary>
+        /// The active task's project when it differs from <see cref="Project"/>, else null
+        /// (task 19a26090). Rendered as "working on X".
+        /// </summary>
+        [JsonPropertyName("workingOn")]
+        public string WorkingOn { get; set; }
 
         /// <summary>
         /// <see cref="MCPServer.Services.AttentionState"/> as a string. The view keys its stripe,
@@ -180,6 +190,30 @@ namespace MultiTerminal.AttentionPanel
         /// </remarks>
         [JsonPropertyName("contextStale")]
         public bool ContextStale { get; set; }
+
+        /// <summary>
+        /// <c>"pm"</c>, <c>"helper"</c>, or null for an agent with no team role (task d71bb221).
+        /// </summary>
+        /// <remarks>
+        /// Null is the common case and must stay harmless: a card with no role renders exactly as it
+        /// did before this field existed, in every order.
+        /// </remarks>
+        [JsonPropertyName("role")]
+        public string Role { get; set; }
+
+        /// <summary>
+        /// For a helper, the agent name of the PM whose pane spawned it; null when that is unknown,
+        /// and for every non-helper. Never guessed — see <see cref="AttentionTeamResolver"/>.
+        /// </summary>
+        [JsonPropertyName("pm")]
+        public string Pm { get; set; }
+
+        /// <summary>
+        /// True when <see cref="Pm"/> is only the recorded spawner name, not a pane on the rail
+        /// (pipeline Run 1). Host-side only: it decides the By team grouping, so it is internal and
+        /// never serialised to the view.
+        /// </summary>
+        internal bool PmRecordedOnly { get; set; }
     }
 
     /// <summary>What the board says an agent is working on. A claim, not an observation.</summary>

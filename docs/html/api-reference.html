@@ -31,6 +31,7 @@
         <div class="nav-section-title">Features</div>
         <a href="features.html" class="nav-link">Features</a>
         <a href="worktrees.html" class="nav-link">Git Worktrees</a>
+        <a href="claude-profiles.html" class="nav-link">Claude Profiles</a>
         <a href="multi-connect.html" class="nav-link">Multi-Connect (Phone)</a>
         <a href="presence.html" class="nav-link">Presence Sensors</a>
         <a href="code-graph.html" class="nav-link">Code Graph</a>
@@ -388,6 +389,11 @@
 
   <div class="endpoint-block">
     <span class="method patch">PATCH</span> <code>/api/tasks/{taskId}/status</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/tasks/{taskId}/stale-response</code>
+    <p>Answers a stale-task reminder (ticket 28845a5f; the <code>respond_to_stale</code> MCP tool). Body: <code>{"response": "still_relevant" | "reprioritize" | "will_close", "respondedBy": "Alice"}</code>. <code>still_relevant</code> clears the flag and restarts the 7-day clock, <code>reprioritize</code> moves the task back to To Do, <code>will_close</code> records the answer and keeps the flag. Any other response is a 400; an unknown task is a 404.</p>
   </div>
   <p>Update a task's status.</p>
   <h4>Request Body</h4>
@@ -957,7 +963,7 @@
   -d '{"title":"Use parameterized queries","content":"Never interpolate...","category":"pattern","confidence":"confirmed"}'</code></pre>
 
   <div class="endpoint-block">
-    <span class="method put">PUT</span> <code>/api/knowledge/{id}</code>
+    <span class="method put">PUT</span> <code>/api/knowledge/{id:int}</code>
   </div>
   <p>Update an existing knowledge entry. Accepts a dictionary of field names to values.</p>
   <h4>Request Body</h4>
@@ -1288,6 +1294,47 @@ curl "http://localhost:5050/api/session-lineage/latest?projectPath=H%3A%5CDevLap
   <h4>curl</h4>
   <pre><code>curl http://localhost:5050/api/projects/contexts</code></pre>
 
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/projects/{projectId}/open</code>
+  </div>
+  <p>Bring a project forward in MultiTerminal, for an outside dashboard such as MT Conductor. If a
+  Project Manager pane has the project open, MT brings that pane to the front and answers
+  <code>200</code>. If not, MT launches the project on a Home tab, as the header's Launch Project
+  does, and answers <code>202</code> at once, without waiting for any question the launch asks.
+  <code>404</code> means an unknown project. <code>503</code> means MT's window is not ready or the
+  open failed. This route is not available through the phone gateway.</p>
+  <p>Windows only lets the foreground app hand focus to another one. A caller outside MT should call
+  <code>AllowSetForegroundWindow</code> with MT's process id (from <code>GET /api/health</code>)
+  first, or MT may only flash in the taskbar.</p>
+  <p>An MT that has this route lists <code>project-open-v1</code> in the <code>capabilities</code>
+  array of <code>GET /api/health</code>. Check for it before calling, so an older MT is not mistaken
+  for an unknown project.</p>
+  <h4>Response</h4>
+  <pre><code>// 200: the project was open, and its pane is now in front
+{ "result": "focused", "projectId": "02629766", "projectName": "MultiTerminal",
+  "paneTitle": "Bob", "floating": false, "otherPanes": 0 }
+
+// 202: the project was not open, and its launch has started
+{ "result": "launching", "projectId": "02629766", "projectName": "MultiTerminal" }</code></pre>
+  <h4>curl</h4>
+  <pre><code>curl -X POST http://localhost:5050/api/projects/02629766/open</code></pre>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/projects/open-state</code>
+  </div>
+  <p>Which projects are open in MultiTerminal right now, so a dashboard can label a project
+  "Switch to" or "Open" before calling the route above. A project is open when a running Project
+  Manager pane has it, by the same rule the open and the "already open" question use. Helper panes
+  and panes back on their Home screen do not count. A project that is not listed has no pane open.
+  <code>503</code> means MT's window is not ready. This route is not available through the phone
+  gateway.</p>
+  <p>An MT that has this route lists <code>project-open-state-v1</code> in the
+  <code>capabilities</code> array of <code>GET /api/health</code>.</p>
+  <h4>Response</h4>
+  <pre><code>{ "projects": [ { "projectId": "02629766", "openPanes": 1 } ] }</code></pre>
+  <h4>curl</h4>
+  <pre><code>curl http://localhost:5050/api/projects/open-state</code></pre>
+
   <!-- ================================================================== -->
   <h2 id="team">Team</h2>
   <!-- ================================================================== -->
@@ -1295,7 +1342,7 @@ curl "http://localhost:5050/api/session-lineage/latest?projectPath=H%3A%5CDevLap
   <div class="endpoint-block">
     <span class="method get">GET</span> <code>/api/team/roster</code>
   </div>
-  <p>Get the team roster for a project, merged with profile data. Returns each agent's name, preferred model, instructions, role, and skills.</p>
+  <p>Get the team roster for a project, merged with profile data. Returns each agent's name, instructions, role, and skills. It carries no model: launches take their model from the project's and MultiTerminal's settings.</p>
   <h4>Query Parameters</h4>
   <table>
     <thead><tr><th>Param</th><th>Type</th><th>Required</th><th>Description</th></tr></thead>
@@ -1311,7 +1358,6 @@ curl "http://localhost:5050/api/session-lineage/latest?projectPath=H%3A%5CDevLap
     {
       "name": "Alice",
       "hasProfile": true,
-      "preferredModel": "sonnet",
       "agentInstructions": "Backend systems architect specializing in C# and SQLite",
       "role": "backend",
       "skills": ["database", "api-design", "c-sharp"],
@@ -1599,26 +1645,6 @@ curl "http://localhost:5050/api/session-lineage/latest?projectPath=H%3A%5CDevLap
   <pre><code>curl -X POST http://localhost:5050/api/tasks/c0ce8037/files/unlink \
   -H "Content-Type: application/json" \
   -d '{"filePath":"H:\\\\path\\\\to\\\\file.cs"}'</code></pre>
-
-  <div class="endpoint-block">
-    <span class="method get">GET</span> <code>/api/tasks/{taskId}/code-review</code>
-  </div>
-  <p>Get code review diff data for all linked files in a task. Returns file list with git diff output for each.</p>
-  <h4>Response</h4>
-  <pre><code>{
-  "taskId": "c0ce8037",
-  "fileCount": 2,
-  "files": [
-    {
-      "filePath": "H:\\DevLaptop\\...\\TaskDatabase.cs",
-      "description": "Core persistence layer",
-      "hasDiff": true,
-      "diff": "--- a/Services/TaskDatabase.cs\n+++ b/Services/TaskDatabase.cs\n..."
-    }
-  ]
-}</code></pre>
-  <h4>curl</h4>
-  <pre><code>curl http://localhost:5050/api/tasks/c0ce8037/code-review</code></pre>
 
   <!-- ================================================================== -->
   <h2 id="task-reports">Task Reports</h2>
@@ -1952,7 +1978,7 @@ curl "http://localhost:5050/api/session-lineage/latest?projectPath=H%3A%5CDevLap
   <pre><code>curl "http://localhost:5050/api/gateway/tools?server=sqlite"</code></pre>
 
   <div class="endpoint-block">
-    <span class="method get">GET</span> <code>/api/gateway/tools/{server__toolname}</code>
+    <span class="method get">GET</span> <code>/api/gateway/tools/{namespacedName}</code>
   </div>
   <p>Get a specific tool's full schema by namespaced name (format: <code>server__toolname</code>).</p>
   <h4>Response</h4>
@@ -2344,6 +2370,402 @@ ws.onmessage = (e) => { /* handle terminal output */ };</code></pre>
 }</code></pre>
   <h4>curl</h4>
   <pre><code>curl http://localhost:5050/api/branch-metadata/proj-123/outcomes</code></pre>
+
+  <!-- ================================================================== -->
+  <h2 id="route-inventory">Additional Route Inventory</h2>
+  <!-- ================================================================== -->
+  <p>
+    Controller routes without expanded request/response examples are listed here so the reference
+    remains a complete method-and-path contract. The route drift test keeps this inventory and the
+    compiled controller attributes synchronized.
+  </p>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/ask-owner</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/code-graph/dead-code</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/code-graph/file-symbols</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/code-graph/index</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/code-graph/stats</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/debug/cache-coherency</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/debug/files</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/debug/files/{fileName}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/digest/dates</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/digest/latest</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/digest/regenerate</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/digest/{date}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/elicitations</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/elicitations/{id}/respond</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/elicitations/{id}/response</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/github/app/callback</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/github/app/installation</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/github/app/installations</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/github/app/register</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/github/app/setup</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/github/app/status</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/github/token</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/health</code>
+  </div>
+  <p>Its <code>capabilities</code> array lists features a client can check for before calling them:
+  <code>ca-embedded-v1</code> (ClarionAssistant tabs may register), <code>project-open-v1</code>
+  (<code>POST /api/projects/{projectId}/open</code>) and <code>project-open-state-v1</code>
+  (<code>GET /api/projects/open-state</code>). Tokens are compared verbatim.</p>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/knowledge/bump</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/knowledge/inject</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/knowledge/research-cache</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/knowledge/research-cache</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/messaging/channel-identity</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/messaging/credentials</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/messaging/images</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/messaging/images/{batchId}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/multi-connect/config</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/multi-connect/config</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/multi-connect/tailscale-status</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/notifications/read-all</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/project-notes</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/project-notes</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/project-notes/tab</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/projects</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/projects</code>
+  
+    <p>A folder holding the <code>.claude/project.json</code> of a project MT does not have (deleted in MT, or copied) is refused with 409 and a description of that project (GitHub #102). Call again with <code>"existingProject": "restore"</code> to bring that project back (its id, settings and tasks), or <code>"new"</code> to start a new project there with a new id (the old file is kept as <code>.claude/project.json.old</code>).</p>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method delete">DELETE</span> <code>/api/projects/{projectId}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/projects/{projectId}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method patch">PATCH</span> <code>/api/projects/{projectId}</code>
+    <p>Updates individual fields: <code>{"fields": {"deployPath": "..."}}</code>. The response lists <code>updated</code> and <code>rejected</code> field names. <code>path</code>, the project's own folder, is always rejected: it changes only through Move Project in Project Settings, which also moves the notes, sessions, worktrees and Claude Code history filed under it (ticket 6f879683).</p>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/projects/{projectId}/agents</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method delete">DELETE</span> <code>/api/projects/{projectId}/agents/{agentName}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/projects/{projectId}/mcp-servers</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method delete">DELETE</span> <code>/api/projects/{projectId}/mcp-servers/{serverName}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/projects/{projectId}/paths</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method delete">DELETE</span> <code>/api/projects/{projectId}/paths/{pathId:int}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/projects/{projectId}/prompts</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method delete">DELETE</span> <code>/api/projects/{projectId}/prompts/{promptId:int}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/projects/{projectId}/skills</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method delete">DELETE</span> <code>/api/projects/{projectId}/skills/{skillName}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/projects/{projectId}/source-account</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/projects/{projectId}/specialists</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method delete">DELETE</span> <code>/api/projects/{projectId}/specialists/{agentType}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/remote-mode</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/remote-mode</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/session-lineage/backfill-summaries</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/session-lineage/register</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/session-lineage/sync-project</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/session-lineage/unsummarized</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/session-lineage/{sessionId}/ensure-ready</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/session-memory/index</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/session-memory/index-project</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/session-memory/search</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/session-memory/stats</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/session-memory/unindexed</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/settings/pipeline-topology</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/source-accounts</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/spawn/job/{docId}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/spawn/job/{docId}/collect</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/spawn/terminal</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/spawn/terminal/close</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/tasks/active/{agentName}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/tasks/pickable/{agentName}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/tasks/quick</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method put">PUT</span> <code>/api/tasks/{taskId}/checklist/{itemIndex}/gloss</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/tasks/{taskId}/graph</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method patch">PATCH</span> <code>/api/tasks/{taskId}/order</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method patch">PATCH</span> <code>/api/tasks/{taskId}/title</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/team/profiles</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/terminals/compact-finished</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/terminals/compact-starting</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/terminals/inject</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/terminals/streams</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/terminals/{id}/stream</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/terminals/{name}/stats</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/terminals/{name}/submit</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/wiki/articles</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/wiki/articles/{id}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method post">POST</span> <code>/api/wiki/generate</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/worktrees/active/{agentName}</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/worktrees/pending-merges</code>
+  </div>
+
+  <div class="endpoint-block">
+    <span class="method get">GET</span> <code>/api/worktrees/stranded</code>
+  </div>
 
 </div>
 </main>

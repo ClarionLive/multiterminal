@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Text.Json;
 using System.Windows.Forms;
@@ -29,6 +30,7 @@ namespace MultiTerminal.Controls
         private string _lastStatusLineJson;
         private string _lastTokenMeterJson;
         private bool? _lastRemoteMode;
+        private bool _lastProjectSettingsAvailable;
         // Set true when JS confirms (acks) it actually rendered the statusline rows. Lets the poll keep
         // re-pushing until confirmed, so a raced/dropped delivery self-heals. NOT a bounded retry — it
         // converges on the ack; absent an ack it costs one idempotent 2s re-push (cheap). The ack is
@@ -65,6 +67,11 @@ namespace MultiTerminal.Controls
         /// Event fired when the user clicks the Home button on the status bar.
         /// </summary>
         public event EventHandler HomeRequested;
+
+        /// <summary>
+        /// Event fired when the user clicks the project settings gear next to Home (ticket e20e2ce0).
+        /// </summary>
+        public event EventHandler ProjectSettingsRequested;
 
         /// <summary>
         /// Event fired when the user clicks the Open Folder button on the status bar.
@@ -285,6 +292,11 @@ namespace MultiTerminal.Controls
                             SendMessage($"tokenmeter:{_lastTokenMeterJson}");
                         if (_lastRemoteMode.HasValue)
                             SendMessage($"remoteMode:{(_lastRemoteMode.Value ? "true" : "false")}");
+                        SendMessage($"projectSettings:{(_lastProjectSettingsAvailable ? "true" : "false")}");
+                        SendMessage($"attention:{_lastAttention}");
+                        SendMessage($"claudeProfile:{_lastClaudeProfileJson}");
+                        SendMessage($"subagents:{_lastSubagentsJson}");
+                        SendMessage($"github:{_lastGitHubJson}");
 
                         Ready?.Invoke(this, EventArgs.Empty);
                     }
@@ -316,10 +328,36 @@ namespace MultiTerminal.Controls
                         _debugLogService?.Trace("TerminalStatusBar", "Home button clicked");
                         HomeRequested?.Invoke(this, EventArgs.Empty);
                     }
+                    else if (type == "projectSettings")
+                    {
+                        _debugLogService?.Trace("TerminalStatusBar", "Project settings gear clicked");
+                        ProjectSettingsRequested?.Invoke(this, EventArgs.Empty);
+                    }
                     else if (type == "hudToggle")
                     {
                         _debugLogService?.Trace("TerminalStatusBar", "HUD toggle clicked");
                         HudToggleRequested?.Invoke(this, EventArgs.Empty);
+                    }
+                    else if (type == "openGitHub")
+                    {
+                        // Only the target's NAME crosses from the page; MainForm builds the URL from the
+                        // project's own repo (GitHubRepoRef.WebUrl), so the page cannot open anything else.
+                        // The failure link's two targets (task 81d0e597) open MT's own forms, never a URL.
+                        string target = root.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.String ? tEl.GetString() : null;
+                        // The repository the link belongs to (ticket a923589f). Untrusted text: MainForm accepts it
+                        // only if it is on the project's watch list, and builds the URL from its own parsed copy.
+                        string repo = root.TryGetProperty("repo", out var rEl) && rEl.ValueKind == JsonValueKind.String ? rEl.GetString() : null;
+                        // owner (39) + "/" + name (100) is at most 140 characters; 160 leaves room, anything longer is not a repo.
+                        if (repo != null && repo.Length > 160) repo = null;
+                        if (target == "repo" || target == "issues" || target == "pulls"
+                            || target == Services.GitHubBandModel.AccountsTarget || target == Services.GitHubBandModel.ProjectTarget)
+                            GitHubOpenRequested?.Invoke(this, (target, repo));
+                    }
+                    else if (type == "neededHeight")
+                    {
+                        // Ticket c72ec2af: the device pixels the shown rows need, while the GitHub row shows.
+                        if (root.TryGetProperty("px", out var pxEl) && pxEl.ValueKind == JsonValueKind.Number && pxEl.TryGetInt32(out int px))
+                            NeededHeightReported?.Invoke(this, px);
                     }
                     else if (type == "openFolder")
                     {
@@ -349,7 +387,8 @@ namespace MultiTerminal.Controls
         /// <param name="status">Activity status (active, idle, offline)</param>
         /// <param name="projectName">Project name (or null if no project matched)</param>
         /// <param name="projectDescription">Project description (or null)</param>
-        public void UpdateStatus(string name, string avatarUrl, string activityDescription, string taskTitle, string taskId, string status, string projectName = null, string projectDescription = null)
+        /// <param name="workingOnProject">The active task's project when it differs from <paramref name="projectName"/>, else null (task 19a26090)</param>
+        public void UpdateStatus(string name, string avatarUrl, string activityDescription, string taskTitle, string taskId, string status, string projectName = null, string projectDescription = null, string workingOnProject = null)
         {
             _debugLogService?.Trace("TerminalStatusBar", $"UpdateStatus called:");
             _debugLogService?.Trace("TerminalStatusBar", $"  - name: '{name}'");
@@ -370,7 +409,8 @@ namespace MultiTerminal.Controls
                 taskId = taskId ?? "",
                 status = status ?? "idle",
                 projectName = projectName ?? "",
-                projectDescription = projectDescription ?? ""
+                projectDescription = projectDescription ?? "",
+                workingOnProject = workingOnProject ?? ""
             };
 
             string json = JsonSerializer.Serialize(data);
@@ -485,6 +525,112 @@ namespace MultiTerminal.Controls
             {
                 SendMessage($"remoteMode:{(enabled ? "true" : "false")}");
             }
+        }
+
+        /// <summary>
+        /// Enables the project settings gear when this pane belongs to a registered project (ticket
+        /// e20e2ce0). Remembered and replayed on 'ready', like <see cref="SetRemoteMode"/>.
+        /// </summary>
+        public void SetProjectSettingsAvailable(bool available)
+        {
+            _lastProjectSettingsAvailable = available;
+            if (_isInitialized)
+                SendMessage($"projectSettings:{(available ? "true" : "false")}");
+        }
+
+        private string _lastGitHubJson = "null";
+
+        /// <summary>
+        /// A GitHub band link was clicked: "repo", "issues" or "pulls" (task e4924065), or the failure
+        /// link's "accounts" or "project" (task 81d0e597).
+        /// </summary>
+        public event EventHandler<(string Target, string Repo)> GitHubOpenRequested;
+
+        /// <summary>
+        /// The page reports the height, in device pixels, its shown rows need, while the GitHub row is
+        /// shown (ticket c72ec2af). Sent only when the value changes.
+        /// </summary>
+        public event EventHandler<int> NeededHeightReported;
+
+        /// <summary>
+        /// Shows the project's GitHub band (task e4924065): the repo as <c>owner/name</c>, with its open
+        /// issue and PR counts when both are known. A null band or repo hides it. When the last check
+        /// failed (task 81d0e597) it also carries MT's failure sentence and the fixed target its link
+        /// sends, and the counts are marked stale. Remembered and replayed on 'ready'.
+        /// </summary>
+        public void SetGitHub(Services.GitHubHeader header)
+        {
+            string json = header == null || header.IsHidden
+                ? "null"
+                : JsonSerializer.Serialize(new
+                {
+                    // One entry per watched repository (ticket a923589f): the link's text, the repository it
+                    // opens, its counts, and its own failure sentence (MT's, never GitHub's).
+                    repos = header.Entries.Select(e => new
+                    {
+                        label = e.Label,
+                        repo = e.Band.Repo,
+                        issues = e.Band.OpenIssues,
+                        prs = e.Band.OpenPullRequests,
+                        failure = e.Band.FailureText,
+                        failureTarget = e.Band.FailureTarget,
+                        stale = e.Band.CountsStale,
+                    }).ToList(),
+                    warning = header.Warning,
+                    warningTarget = header.WarningTarget,
+                });
+            // MainForm refreshes every band once a minute; only a change is sent to the page.
+            if (json == _lastGitHubJson) return;
+            _lastGitHubJson = json;
+            if (_isInitialized)
+                SendMessage($"github:{_lastGitHubJson}");
+        }
+
+        // Ticket 37edc158: the pane's Claude profile badge as wire JSON ("null" = show nothing), text and
+        // tooltip together. Last-known and replayed on 'ready', like the values around it, so a value set
+        // before the page loads is not lost and a reload keeps the tooltip too.
+        private string _lastClaudeProfileJson = "null";
+
+        /// <summary>
+        /// Shows the pane's Claude profile as a pill in the identity row; null clears it. The caller decides
+        /// what is worth showing (<see cref="Services.PaneProfileBadge"/>). Text and tooltip are free text, so
+        /// they travel as JSON and the page sets them with textContent and the title property.
+        /// </summary>
+        internal void SetClaudeProfile(Services.PaneProfileBadgeInfo badge)
+        {
+            _lastClaudeProfileJson = Services.PaneProfileBadge.ToWire(badge);
+            if (_isInitialized)
+                SendMessage($"claudeProfile:{_lastClaudeProfileJson}");
+        }
+
+        // Ticket b3590495: the open-subagents pill as wire JSON ("null" = hidden). Last-known and replayed on 'ready'.
+        private string _lastSubagentsJson = "null";
+
+        /// <summary>
+        /// Shows how many subagents the pane's session still has open, and how many are idle
+        /// (<see cref="Services.IdleSubagents.ToWire"/>); "null" hides the pill.
+        /// </summary>
+        internal void SetSubagents(string wireJson)
+        {
+            wireJson = string.IsNullOrEmpty(wireJson) ? "null" : wireJson;
+            if (string.Equals(wireJson, _lastSubagentsJson, StringComparison.Ordinal))
+                return;
+            _lastSubagentsJson = wireJson;
+            if (_isInitialized)
+                SendMessage($"subagents:{_lastSubagentsJson}");
+        }
+
+        private string _lastAttention = "none";
+
+        /// <summary>
+        /// Tints the header while this pane's agent needs the Owner (task 51a8a17b): "none",
+        /// "yourturn", "permission" or "question". Remembered and replayed on 'ready'.
+        /// </summary>
+        public void SetAttention(string level)
+        {
+            _lastAttention = level ?? "none";
+            if (_isInitialized)
+                SendMessage($"attention:{_lastAttention}");
         }
 
         /// <summary>

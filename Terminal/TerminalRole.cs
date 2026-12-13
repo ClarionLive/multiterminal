@@ -71,6 +71,24 @@ namespace MultiTerminal.Terminal
             Resolve(projectId, spawnerName) == TerminalRole.ProjectManager;
 
         /// <summary>
+        /// Whether this launch is a quiet start (GitHub #34, task e0fa9d90): the project has Quiet start
+        /// on AND the terminal is not a spawned helper. A helper is never quiet: it must get its first
+        /// turn to collect its job (get_my_spawn_job), and nobody is waiting to type into it.
+        ///
+        /// <para>The one decision behind <c>MULTITERMINAL_QUIET_START</c> (the SessionStart hook's
+        /// signal), MT's "initializing..." kick, and the post-/clear kick. If those disagreed, a
+        /// terminal would get the menu despite the setting, or sit idle with the hook still asking
+        /// for session-start.</para>
+        ///
+        /// <para><paramref name="launchQuietStart"/> is a launch that is quiet whatever its project says:
+        /// "Just Claude", which has no project to carry the setting (Owner request 2026-10-04, ticket
+        /// ae3d0193), and the Claude pane New Project opens, which MT types /new-project into
+        /// (GitHub #91, <c>Services.NewProjectLaunch</c>). The helper rule still wins.</para>
+        /// </summary>
+        internal static bool IsQuietStart(bool projectQuietStart, string spawnerName, bool launchQuietStart = false) =>
+            (projectQuietStart || launchQuietStart) && Resolve(null, spawnerName) != TerminalRole.Helper;
+
+        /// <summary>
         /// The role a tab may actually SHOW, given the project it is currently naming.
         ///
         /// <para><see cref="Resolve"/> answers "what was this terminal granted at launch", and that answer

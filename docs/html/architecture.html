@@ -31,6 +31,7 @@
         <div class="nav-section-title">Features</div>
         <a href="features.html" class="nav-link">Features</a>
         <a href="worktrees.html" class="nav-link">Git Worktrees</a>
+        <a href="claude-profiles.html" class="nav-link">Claude Profiles</a>
         <a href="multi-connect.html" class="nav-link">Multi-Connect (Phone)</a>
         <a href="presence.html" class="nav-link">Presence Sensors</a>
         <a href="code-graph.html" class="nav-link">Code Graph</a>
@@ -101,7 +102,6 @@
         <div class="arch-row"><span class="arch-key">ActivityPanel</span><span class="arch-val">Live activity feed of tool use, builds, and task changes across all terminals.</span></div>
         <div class="arch-row"><span class="arch-key">ProfilePanel</span><span class="arch-val">Team-member profiles &mdash; avatar, role, skills, and online/availability state.</span></div>
         <div class="arch-row"><span class="arch-key">InboxPanel</span><span class="arch-val">Notification center for checklist transitions, help requests, and alerts (unread badge).</span></div>
-        <div class="arch-row"><span class="arch-key">ProjectPanel</span><span class="arch-val">Browse and edit registered projects: agents, MCP servers, named paths, prompts.</span></div>
         <div class="arch-row"><span class="arch-key">LauncherPanel</span><span class="arch-val">Launch app/agent processes and companion tools.</span></div>
         <div class="arch-row"><span class="arch-key">OfficePanel</span><span class="arch-val">Animated &ldquo;office&rdquo; visualization of spawned agents&rsquo; presence and activity.</span></div>
         <div class="arch-row"><span class="arch-key">AgentPanel</span><span class="arch-val">Read-only live transcript stream of a spawned team agent.</span></div>
@@ -145,7 +145,7 @@
         <span class="arch-layer-title">MessageBroker</span>
         <span class="arch-layer-sub">MessageBroker.cs &middot; ~5.5K LOC</span>
       </div>
-      <p class="arch-desc">The central hub. Routes messages, caches tasks/terminals/profiles in <code>ConcurrentDictionary</code> stores, delivers webhooks, and fires ~19 events to the UI panels &mdash; everything flows through here. It owns these services:</p>
+      <p class="arch-desc">The central hub. Routes messages, caches tasks/terminals/profiles in <code>ConcurrentDictionary</code> stores, and fires ~19 events to the UI panels &mdash; everything flows through here. It owns these services:</p>
       <div class="arch-rows">
         <div class="arch-row"><span class="arch-key">ActivityService</span><span class="arch-val">Records workflow events to the activity feed.</span></div>
         <div class="arch-row"><span class="arch-key">PoolCoordinator</span><span class="arch-val">Shared pool memory and cross-agent learnings.</span></div>
@@ -154,7 +154,6 @@
         <div class="arch-row"><span class="arch-key">StaleTaskService</span><span class="arch-val">Flags paused tasks at 7 and 14 days.</span></div>
         <div class="arch-row"><span class="arch-key">SpawnService</span><span class="arch-val">Orchestrates agent spawning and registration.</span></div>
         <div class="arch-row"><span class="arch-key">SummaryService</span><span class="arch-val">Auto-summarizes task progress on status transitions.</span></div>
-        <div class="arch-row"><span class="arch-key">HttpWebhookService</span><span class="arch-val">At-least-once webhook / message delivery with retries.</span></div>
       </div>
     </div>
 
@@ -210,7 +209,7 @@
       <tr>
         <td><code>MCPServer/Services/MessageBroker.cs</code></td>
         <td>~5,512</td>
-        <td><strong>Central hub.</strong> Routes all messages, caches tasks/terminals/profiles in ConcurrentDictionaries, delivers webhooks, fires 19 events. Everything flows through here.</td>
+        <td><strong>Central hub.</strong> Routes all messages, caches tasks/terminals/profiles in ConcurrentDictionaries, fires 19 events. Everything flows through here.</td>
       </tr>
       <tr>
         <td><code>Services/TaskDatabase.cs</code></td>
@@ -469,8 +468,7 @@
       <div class="flow-label">3. Claude launched with the standard MT flags</div>
       <div class="flow-detail"><code>--plugin-dir '{mt plugin}'</code> &mdash; hooks, skills, agents, CLAUDE.md<br>
       <code>--mcp-config '{%APPDATA%\multiterminal\.mcp.json}'</code> &mdash; MCP servers<br>
-      <code>--dangerously-load-development-channels plugin:multiterminal@inline</code> &mdash; the messaging channel<br>
-      <code>--settings</code> / <code>--setting-sources user --setting-sources project</code> &mdash; MT's forced statusline (see <code>BuildForcedStatuslineFlag</code>)</div>
+      <code>--settings</code> / <code>--setting-sources 'user,project'</code> &mdash; MT's forced statusline (see <code>BuildForcedStatuslineFlag</code>)</div>
     </div>
     <div class="flow-arrow">&darr;</div>
     <div class="flow-step">
@@ -486,7 +484,7 @@
       <tr><td><code>API/Controllers/SpawnController.cs</code></td><td><code>POST /api/spawn/terminal</code>; <code>SpawnTerminalRequest</code> (agentName, workingDir, projectId, spawnerName, initialPrompt)</td></tr>
       <tr><td><code>MainForm.cs</code> &mdash; <code>OnSpawnRequested</code>, <code>QueueInitialPromptDelivery</code></td><td>Routes through the builder; delivers the prompt on the first question notification (120s fallback)</td></tr>
       <tr><td><code>Services/LaunchCommandBuilder.cs</code></td><td>The one place launch flags are built, for docked and spawned terminals alike</td></tr>
-      <tr><td><code>MultiTerminal.Tests/ChannelFlagContractTests.cs</code></td><td>Method-granular census: every launch method must emit both flags or be a declared (file, method, ticket) defect</td></tr>
+      <tr><td><code>MultiTerminal.Tests/LaunchFlagContractTests.cs</code></td><td>Method-granular census: every launch method must load the plugin and none may authorize a development channel, or it is a declared (file, method, ticket) defect</td></tr>
     </tbody>
   </table>
 
@@ -1210,7 +1208,7 @@
     </thead>
     <tbody>
       <tr><td><code>Services/</code></td><td>Business logic &amp; SQLite persistence</td><td>TaskDatabase, ProjectService, ProjectDatabase, ProjectContextService, ProjectJsonMigrationService, SettingsService, KnowledgeDatabase, DebugLogService, TeamWatcherService, CompanionProcessManager, GatewayIntegrationService, OwnerProfileService, RipgrepService, TerminalStreamService</td></tr>
-      <tr><td><code>MCPServer/Services/</code></td><td>MCP server services</td><td><strong>MessageBroker</strong>, PoolCoordinator, ActivityService, StaleTaskService, SpawnService, HttpWebhookService, SessionDiscovery, ComplexityDetector, SummaryService</td></tr>
+      <tr><td><code>MCPServer/Services/</code></td><td>MCP server services</td><td><strong>MessageBroker</strong>, PoolCoordinator, ActivityService, StaleTaskService, SpawnService, SessionDiscovery, ComplexityDetector, SummaryService</td></tr>
       <tr><td><code>MCPServer/Models/</code></td><td>Data models (19 files)</td><td>KanbanTask, Plan, Message, InboxMessage, TeamMemberProfile, TaskSummary, HelperSession, CodeDigest, KnowledgeEntry, ActivityEvent, TerminalInfo, TaskAttachment, ComplexityStats</td></tr>
       <tr><td><code>Models/</code></td><td>App-level models (8+ files)</td><td>TerminalSessionInfo, SpawnedTeammate, Project, ProjectAgent, ProjectMcpServer, ProjectSpecialistAgent, ProjectPath, ProjectPromptEntry, ProjectSkill, DebugLogEntry</td></tr>
       <tr><td><code>API/Controllers/</code></td><td>REST endpoints (~25 controllers)</td><td>TasksController, MessagingController, OfficeController, SpawnController, KnowledgeController, SessionLineageController, ProjectContextController, TeamController, DebugController, ToolsController, AgentPanelsController, AgentStatsController, BrowserTabsController, CompanionController, GatewayController, NotificationsController, OwnerProfileController, TaskReportsController, TerminalStreamController, XamlPreviewController, RipgrepController, CodeGraphController, SettingsController, WorktreesController, MultiConnectController, BranchMetadataController, WikiController, SessionMemoryController, RemoteModeController</td></tr>
@@ -1223,7 +1221,7 @@
       <tr><td><code>FilePreviewPanel/</code></td><td>File preview</td><td>FilePreviewPanelDocument (file content preview)</td></tr>
       <tr><td><code>Terminal/</code></td><td>Terminal hosting</td><td>ConPtyTerminal, WebViewTerminalRenderer</td></tr>
       <tr><td><code>Docking/</code></td><td>Window layout</td><td>GridLayoutManager</td></tr>
-      <tr><td><code>Dialogs/</code></td><td>Modal dialogs (11)</td><td>ProjectManager, Settings, ChatHistory, OwnerProfile, NewProject, etc.</td></tr>
+      <tr><td><code>Dialogs/</code></td><td>Modal dialogs</td><td>Settings, ChatHistory, OwnerProfile, NewProject, etc.</td></tr>
       <tr><td><code>Controls/</code></td><td>Custom UI controls</td><td>TerminalStatusBar (3-row status display)</td></tr>
       <tr><td><code>docs/</code></td><td>Documentation (this site + architecture docs)</td><td>16+ design specs &amp; workflow guides</td></tr>
     </tbody>

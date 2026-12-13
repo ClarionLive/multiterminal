@@ -46,6 +46,19 @@ namespace MultiTerminal.StartScreen
         // ── WebView2 state ────────────────────────────────────────────────────
         private WebView2 _webView;
         private bool _isInitialized;
+
+        // _isInitialized is set when navigation STARTS; the page can only receive messages once it
+        // has posted "ready". Browse All requested before then waits here (task 4cac608c).
+        private bool _pageReady;
+        private bool _browseAllPending;
+
+        private const string ShowBrowseAllMessage = "{\"type\":\"show_browse_all\"}";
+        private const string ShowHomeMessage = "{\"type\":\"show_home\"}";
+
+        /// <summary>Where the Home view and Browse All sort preferences live (ticket e20e2ce0 item 8).</summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        internal SettingsService Settings { get; set; } = SettingsService.Default;
+
         private bool _isInitializing;
         private bool _initializePending;
         private bool _isDarkTheme = true;
@@ -57,6 +70,7 @@ namespace MultiTerminal.StartScreen
         private ProjectService _projectService;
 
         // ── Logging sink ──────────────────────────────────────────────────────
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public DebugLogService DebugLogService { get; set; }
 
         // ── Public events ─────────────────────────────────────────────────────
@@ -85,6 +99,9 @@ namespace MultiTerminal.StartScreen
         /// the canonical <c>MessageBroker.DeleteProject</c>, then refreshes the start screen.
         /// </summary>
         public event EventHandler<string> ProjectDeleteRequested;
+
+        /// <summary>The settings gear on a Home card or Browse All row was clicked (ticket e20e2ce0). Carries the project id.</summary>
+        public event EventHandler<string> ProjectSettingsRequested;
 
         // ── Constructor ───────────────────────────────────────────────────────
 
@@ -163,6 +180,41 @@ namespace MultiTerminal.StartScreen
                 return;
             }
             SendProjectsToWebView();
+        }
+
+        /// <summary>
+        /// Switches the page to its Browse All view, as its own Browse All Projects button does
+        /// (the header's button, task 4cac608c). Waits for the page if it is still loading.
+        /// </summary>
+        public void ShowBrowseAll()
+        {
+            if (InvokeRequired)
+            {
+                Invoke(new Action(ShowBrowseAll));
+                return;
+            }
+            if (!_pageReady)
+            {
+                _browseAllPending = true;
+                return;
+            }
+            PostMessage(ShowBrowseAllMessage);
+        }
+
+        /// <summary>
+        /// Puts the page on the Home view the preference names (cards or the Browse All list), as when the
+        /// start screen is shown again. Before the page is ready this does nothing: its first load opens on
+        /// that view anyway.
+        /// </summary>
+        public void ShowHome()
+        {
+            if (InvokeRequired)
+            {
+                Invoke(new Action(ShowHome));
+                return;
+            }
+            if (_pageReady)
+                PostMessage(ShowHomeMessage);
         }
 
         /// <summary>
@@ -284,6 +336,12 @@ namespace MultiTerminal.StartScreen
                         // JS has finished loading — push initial data
                         ApplyTheme(_isDarkTheme);
                         SendProjectsToWebView();
+                        _pageReady = true;
+                        if (_browseAllPending)
+                        {
+                            _browseAllPending = false;
+                            PostMessage(ShowBrowseAllMessage);
+                        }
                         break;
 
                     case "launch_project":
@@ -356,6 +414,16 @@ namespace MultiTerminal.StartScreen
                         }
                         break;
 
+                    case "open_project_settings":
+                        if (root.TryGetProperty("projectId", out var setIdEl) && setIdEl.ValueKind == JsonValueKind.String)
+                        {
+                            var setId = setIdEl.GetString();
+                            // Same validation as delete_project: non-empty, GUID-length at most.
+                            if (!string.IsNullOrEmpty(setId) && setId.Length <= 36)
+                                ProjectSettingsRequested?.Invoke(this, setId);
+                        }
+                        break;
+
                     case "just_claude":
                         JustClaudeRequested?.Invoke(this, EventArgs.Empty);
                         break;
@@ -366,6 +434,13 @@ namespace MultiTerminal.StartScreen
 
                     case "new_project":
                         NewProjectRequested?.Invoke(this, EventArgs.Empty);
+                        break;
+
+                    case "save_sort":
+                        // The Browse All sort changed (a header click). Stored normalized, so a page can
+                        // never write a column or direction the list does not have.
+                        if (root.TryGetProperty("sort", out var sortEl) && sortEl.ValueKind == JsonValueKind.String)
+                            Settings.SetStartScreenSort(sortEl.GetString());
                         break;
 
                     case "browse_all":
@@ -418,7 +493,8 @@ namespace MultiTerminal.StartScreen
                         isPinned = p.IsPinned,
                         status = Project.NormalizeStatus(p.Status),
                         icon = p.Icon,
-                        iconColor = p.IconColor,
+                        iconGlyph = Services.ProjectIcon.Glyph(p.Icon),
+                        iconColor = Services.ProjectIcon.SafeColor(p.IconColor),
                         projectType = p.ProjectType,
                         createdAt = p.CreatedAt == default
                             ? null
@@ -434,10 +510,15 @@ namespace MultiTerminal.StartScreen
                     });
                 }
 
+                // The Home view and Browse All sort preferences ride along (ticket e20e2ce0 item 8). The page
+                // adopts the sort every time but switches views only on first load and on show_home, so a
+                // refresh after a pin or a launch never moves the user between views.
                 var payload = JsonSerializer.Serialize(new
                 {
                     type = "projects",
-                    projects = projectDtos
+                    projects = projectDtos,
+                    homeView = Settings.GetStartScreenHomeView(),
+                    sort = Settings.GetStartScreenSort(),
                 }, JsonOptions.Unicode);
 
                 PostMessage(payload);

@@ -94,8 +94,16 @@ namespace MultiTerminal.Services
             if (File.Exists(installed))
                 return installed;
 
-            string devBuild = Path.Combine(GatewayProjectPath, "bin", "Release", "net8.0", "McpGateway.exe");
-            return File.Exists(devBuild) ? devBuild : null;
+            // The gateway is a separate source tree with its own TFM: accept its current net8.0 build
+            // and the net10.0 one it moves to (task 12866c92), newest first.
+            foreach (string tfm in new[] { "net10.0", "net8.0" })
+            {
+                string devBuild = Path.Combine(GatewayProjectPath, "bin", "Release", tfm, "McpGateway.exe");
+                if (File.Exists(devBuild))
+                    return devBuild;
+            }
+
+            return null;
         }
 
         /// <summary>
@@ -243,8 +251,8 @@ namespace MultiTerminal.Services
         /// Ensures %APPDATA%\multiterminal\.mcp.json exists and works, so every launch can pass it via
         /// --mcp-config (LaunchCommandBuilder). Heals a missing or broken file and never rewrites a
         /// healthy one; see <see cref="CentralMcpConfig"/> for why (task cb4883b6, GitHub #8).
-        /// Called once at startup; <see cref="LaunchCommandBuilder.GetMcpConfigPath"/> heals again at
-        /// launch if the file has gone missing since.
+        /// Called once at startup; <see cref="LaunchCommandBuilder.GetMcpConfigPath"/> runs the same heal
+        /// before every launch, so a file that goes missing or breaks later is repaired too (task a796e5f9).
         /// </summary>
         public void EnsureGatewayRegistered()
         {

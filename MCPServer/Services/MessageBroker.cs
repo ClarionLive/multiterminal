@@ -79,7 +79,7 @@ namespace MultiTerminal.MCPServer.Services
         // Message queue persistence for reliable delivery
         private readonly MessageQueueDatabase _messageQueueDb;
 
-        // HTTP client for webhook delivery
+        // HTTP client for the gateway notification forward (ForwardMessagePushAsync)
         private static readonly HttpClient _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
 
         // Terminal colors for chat UI
@@ -308,6 +308,99 @@ namespace MultiTerminal.MCPServer.Services
         /// Returns: Task<bool> indicating whether delivery actually completed successfully
         /// </summary>
         public Func<string, string, string, string, Task<bool>> OnMessageDelivery { get; set; }
+
+        /// <summary>
+        /// Terminals' Claude Code cross-session messaging ingress (ticket 0ff1b520, items 3 and 4).
+        /// </summary>
+        /// <remarks>
+        /// Owned here because two unrelated consumers need the SAME instance and the broker is the
+        /// object they already share: the REST layer WRITES it (the SessionStart hook posts a
+        /// terminal's credentials to <c>MessagingController</c>) while <c>MainForm</c>'s delivery
+        /// callback READS it. Registering the type with the REST container instead would hand the
+        /// controller its own empty store, and every native delivery would silently miss — a failure
+        /// that looks exactly like "no credentials yet", which is the normal state.
+        /// Contents are in memory only and never persisted; see <see cref="MessagingCredentialStore"/>.
+        /// </remarks>
+        public MessagingCredentialStore MessagingCredentials { get; } = new MessagingCredentialStore();
+
+        /// <summary>
+        /// Raised after a terminal's native messaging ingress is stored (ticket 0ff1b520, item 15). The
+        /// argument is the terminal NAME and nothing else: a <c>string</c> cannot carry the socket or the
+        /// token, so no subscriber can log a credential it was never handed.
+        /// </summary>
+        /// <remarks>
+        /// Exists so MainForm's Oracle bootstrap has a trigger that does not depend on the channel
+        /// server reporting a port, which stops happening once the channel is retired.
+        /// </remarks>
+        public event EventHandler<string> MessagingCredentialsStored;
+
+        /// <summary>Raises <see cref="MessagingCredentialsStored"/>. Called by <c>POST /api/messaging/credentials</c> after a successful store.</summary>
+        public void NotifyMessagingCredentialsStored(string terminalName)
+            => RaiseSafe(MessagingCredentialsStored, terminalName);
+
+        /// <summary>
+        /// An agent wrote a project note (task 5d94ac91). Raised only after a successful
+        /// <see cref="WriteAgentProjectNote"/>, so an open Notes pane can show the note live. Not raised
+        /// for the Owner's own saves in the pane, which already shows them.
+        /// </summary>
+        public event EventHandler<ProjectNotesChangedEventArgs> ProjectNotesChanged;
+
+        /// <summary>
+        /// The one write path for agent-authored project notes: applies the ownership rules in
+        /// <see cref="TaskDatabase.WriteAgentNoteTab"/> and announces a successful write on
+        /// <see cref="ProjectNotesChanged"/>. <paramref name="projectKey"/> is a note-tab key as resolved by
+        /// <see cref="ProjectNoteKeys.TryResolve"/>. <paramref name="category"/> is optional: a name from the
+        /// shared category list, used only when the note is created; an unknown one files it under General
+        /// (task 9a4a9d5e).
+        /// </summary>
+        public AgentNoteWriteResult WriteAgentProjectNote(string projectKey, string tabName, string content, string agentName, AgentNoteWriteMode mode, string category = null)
+        {
+            var result = _taskDb.WriteAgentNoteTab(projectKey, tabName, content, agentName, mode, category);
+            if (result.Succeeded)
+            {
+                RaiseSafe(ProjectNotesChanged, new ProjectNotesChangedEventArgs(
+                    TaskDatabase.CanonicalNoteTabKey(projectKey), result.TabName, agentName?.Trim(), result.Outcome));
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// A project's unread-note count may have changed because the Owner read, edited, renamed or
+        /// deleted a note in one pane (task c133b27d). Every Notes pane showing that project recounts, so
+        /// all terminals on it show the same badge. Agent writes are announced on
+        /// <see cref="ProjectNotesChanged"/> instead, which listeners also recount on.
+        /// </summary>
+        public event EventHandler<ProjectNoteReadStateChangedEventArgs> ProjectNoteReadStateChanged;
+
+        /// <summary>Raises <see cref="ProjectNoteReadStateChanged"/> for <paramref name="projectPath"/>, in its canonical key.</summary>
+        public void NotifyProjectNoteReadStateChanged(string projectPath)
+        {
+            if (string.IsNullOrEmpty(projectPath)) return;
+            RaiseSafe(ProjectNoteReadStateChanged, new ProjectNoteReadStateChangedEventArgs(TaskDatabase.CanonicalNoteTabKey(projectPath)));
+        }
+
+        /// <summary>
+        /// Raises <see cref="ProjectNoteReadStateChanged"/> for a tab the Owner renamed or deleted in one pane,
+        /// marked <see cref="ProjectNoteReadStateChangedEventArgs.TabsChanged"/> so the other panes refresh
+        /// their tab list too. Without it a pane kept the old name, and opening the note there marked
+        /// nothing read: the badge stayed stuck in every terminal.
+        /// </summary>
+        public void NotifyProjectNoteTabsChanged(string projectPath, string renamedFrom = null, string renamedTo = null)
+        {
+            if (string.IsNullOrEmpty(projectPath)) return;
+            RaiseSafe(ProjectNoteReadStateChanged, new ProjectNoteReadStateChangedEventArgs(
+                TaskDatabase.CanonicalNoteTabKey(projectPath), tabsChanged: true, renamedFrom, renamedTo));
+        }
+
+        /// <summary>
+        /// The shared note-category list changed: a category was added, renamed or deleted (task 9a4a9d5e).
+        /// The list is global, so EVERY Notes pane refreshes, whatever project it shows: a rename or delete
+        /// also changes the category shown on notes in other projects.
+        /// </summary>
+        public event EventHandler<EventArgs> NoteCategoriesChanged;
+
+        /// <summary>Raises <see cref="NoteCategoriesChanged"/>.</summary>
+        public void NotifyNoteCategoriesChanged() => RaiseSafe(NoteCategoriesChanged, EventArgs.Empty);
 
         /// <summary>
         /// Activity service for auto-updating terminal activity on task operations.
@@ -2062,7 +2155,7 @@ namespace MultiTerminal.MCPServer.Services
                             && !t.Name.Equals("Unassigned", StringComparison.OrdinalIgnoreCase))
 
                             // Ordered by when the OWNER was bound, not by LastActiveAt: the latter is
-                            // an activity clock that SendMessage/Broadcast/MarkAgentReady bump on the
+                            // an activity clock that SendMessage/Broadcast bump on the
                             // sender's row, so "newest wins" could run backwards after ordinary
                             // traffic and resolve to a stale identity.
                 .OrderByDescending(t => t.OwnerBoundAt ?? DateTime.MinValue)
@@ -2608,12 +2701,11 @@ namespace MultiTerminal.MCPServer.Services
                     if (!isUnassignedPlaceholder)
                     {
                         DebugLogService?.Warning("MessageBroker", $"DocId collision rejected: '{name}' tried to claim DocId '{docId}' owned by '{existingByDocId.Name}'. Issuing fresh registration.");
-                        LogInfo($"SWAPDIAG REGISTER-OUTCOME=hijack-reject incoming name='{name}' docId='{docId}' wasOwnedBy='{existingByDocId.Name}' => docId cleared, fresh registration"); // task ab32897c diag; remove after root cause
                     }
                     else
                     {
                         DebugLogService?.Warning("MessageBroker", $"Placeholder adoption rejected: '{name}' presented a non-matching launch nonce for DocId '{docId}'. A foreign registration cannot claim this placeholder. Issuing fresh registration.");
-                        LogInfo($"SWAPDIAG REGISTER-OUTCOME=nonce-reject incoming name='{name}' docId='{docId}' placeholder='{existingByDocId.Name}' noncePresented={!string.IsNullOrEmpty(nonce)} => docId cleared, fresh registration"); // task fd3437e6
+                        LogInfo($"REGISTER-OUTCOME=nonce-reject incoming name='{name}' docId='{docId}' placeholder='{existingByDocId.Name}' noncePresented={!string.IsNullOrEmpty(nonce)} => docId cleared, fresh registration"); // task fd3437e6
                     }
                     docId = null; // Clear the stolen docId so it falls through to fresh registration below
                     existingByDocId = null;
@@ -2625,7 +2717,6 @@ namespace MultiTerminal.MCPServer.Services
                 string newName = name;
 
                 DebugLogService?.Info("MessageBroker", $"Terminal renaming: {oldName} → {newName} (DocId: {docId})");
-                LogInfo($"SWAPDIAG REGISTER-OUTCOME=rename '{oldName}'→'{newName}' on DocId='{docId}' (placeholder adopted incoming name). This is the prime swap suspect if DocId belongs to the OTHER doc. task ab32897c"); // remove after root cause
 
                 // Update terminal name and channel port
                 existingByDocId.Name = newName;
@@ -2714,7 +2805,7 @@ namespace MultiTerminal.MCPServer.Services
                 && !string.Equals(nonce, existingByName.LaunchNonce, StringComparison.Ordinal))
             {
                 DebugLogService?.Warning("MessageBroker", $"Placeholder same-name attach rejected: '{name}' presented a non-matching launch nonce for seeded DocId '{existingByName.DocId}'. Issuing fresh registration.");
-                LogInfo($"SWAPDIAG REGISTER-OUTCOME=nonce-reject-samename incoming name='{name}' docId='{docId ?? "null"}' noncePresented={!string.IsNullOrEmpty(nonce)} => docId cleared, fresh registration"); // task fd3437e6
+                LogInfo($"REGISTER-OUTCOME=nonce-reject-samename incoming name='{name}' docId='{docId ?? "null"}' noncePresented={!string.IsNullOrEmpty(nonce)} => docId cleared, fresh registration"); // task fd3437e6
                 docId = null;
                 existingByName = null;
             }
@@ -2851,7 +2942,7 @@ namespace MultiTerminal.MCPServer.Services
                         DebugLogService?.Info("MessageBroker", $"Channel port report for '{name}' (port {channelPort.Value}) refused, refusal {corroborated} of {ChannelPortRefusalCorroborationThreshold} needed before this counts as a dead channel. Not attributed to '{name}' yet — a single refusal cannot distinguish this terminal's own stale channel server from someone else claiming its name. task c9285d2a");
                     }
                 }
-                LogInfo($"SWAPDIAG REGISTER-OUTCOME=duplicate-name-reject incoming name='{name}' docId='{docId ?? "null"}' noncePresented={!string.IsNullOrEmpty(nonce)} ownerPidPresented={ownerPid.HasValue} rowHeldBy={(heldByNonce ? "nonce" : "livePid")} => refused"); // task c9285d2a
+                LogInfo($"REGISTER-OUTCOME=duplicate-name-reject incoming name='{name}' docId='{docId ?? "null"}' noncePresented={!string.IsNullOrEmpty(nonce)} ownerPidPresented={ownerPid.HasValue} rowHeldBy={(heldByNonce ? "nonce" : "livePid")} => refused"); // task c9285d2a
 
                 // No side effects on the refusal path — nothing was registered, so nothing to raise or
                 // profile. The counter increment above is a plain field write on a row we hold the lock
@@ -2950,7 +3041,7 @@ namespace MultiTerminal.MCPServer.Services
                     }
                     else
                     {
-                        LogInfo($"SWAPDIAG REGISTER-OUTCOME=nonce-seed-refused name='{name}' — the caller proved nothing about this row, so its nonce is not seeded. A seeded nonce is never liveness-checked and never expires, so seeding here would hold the name permanently against its real owner. task c9285d2a");
+                        LogInfo($"REGISTER-OUTCOME=nonce-seed-refused name='{name}' — the caller proved nothing about this row, so its nonce is not seeded. A seeded nonce is never liveness-checked and never expires, so seeding here would hold the name permanently against its real owner. task c9285d2a");
                     }
                 }
 
@@ -3055,7 +3146,6 @@ namespace MultiTerminal.MCPServer.Services
                         existingByName.IsReady = false;   // the handshake belonged to the old session
                     }
                 }
-                LogInfo($"SWAPDIAG REGISTER-OUTCOME=name-match '{name}' incomingDocId='{docId ?? "null"}' deliveredDocId='{existingByName.DocId ?? "null"}' (existing row reused; delivered docId is what MainForm binds on). task ab32897c"); // remove after root cause
                 // The TerminalRegistered re-raise, the profile auto-create/online work and the message
                 // queue are DEFERRED to ApplyRegistrationSideEffects — none of them may run under
                 // _registrationLock. The row mutation above is finished, so releasing here is safe.
@@ -3479,56 +3569,6 @@ namespace MultiTerminal.MCPServer.Services
         }
 
         /// <summary>
-        /// Mark an agent as ready (initialized and able to receive work).
-        /// Called by HttpWebhookService when agent sends ready notification.
-        /// </summary>
-        /// <param name="agentName">Name of the agent</param>
-        /// <param name="docId">Document ID (optional, for validation)</param>
-        /// <returns>True if agent was found and marked ready, false otherwise</returns>
-        public bool MarkAgentReady(string agentName, string docId = null)
-        {
-            var terminal = _terminals.Values.FirstOrDefault(t =>
-                t.Name.Equals(agentName, StringComparison.OrdinalIgnoreCase) &&
-                t.IsConnected);
-
-            if (terminal == null)
-            {
-                DebugLogService?.Warning("MessageBroker.MarkAgentReady", $"Agent not found: {agentName}");
-                return false;
-            }
-
-            // Validate docId if provided
-            if (!string.IsNullOrEmpty(docId) &&
-                !string.IsNullOrEmpty(terminal.DocId) &&
-                !terminal.DocId.Equals(docId, StringComparison.OrdinalIgnoreCase))
-            {
-                DebugLogService?.Warning("MessageBroker.MarkAgentReady", $"DocId mismatch for {agentName}: expected {terminal.DocId}, got {docId}");
-                return false;
-            }
-
-            terminal.IsReady = true;
-            terminal.LastActiveAt = DateTime.UtcNow;
-
-            DebugLogService?.Trace("MessageBroker.MarkAgentReady", $"Agent {agentName} marked as ready");
-
-            return true;
-        }
-
-        /// <summary>
-        /// Check if an agent is ready (initialized and able to receive work).
-        /// </summary>
-        /// <param name="agentName">Name of the agent</param>
-        /// <returns>True if agent is registered, connected, and ready</returns>
-        public bool IsAgentReady(string agentName)
-        {
-            var terminal = _terminals.Values.FirstOrDefault(t =>
-                t.Name.Equals(agentName, StringComparison.OrdinalIgnoreCase) &&
-                t.IsConnected);
-
-            return terminal?.IsReady ?? false;
-        }
-
-        /// <summary>
         /// Unregister a terminal.
         /// </summary>
         public void UnregisterTerminal(string terminalId)
@@ -3544,6 +3584,7 @@ namespace MultiTerminal.MCPServer.Services
             // writes SQLite. Holding a process-wide lock across either is a deadlock.
             TerminalInfo terminal;
             bool wasConnected = false;
+            MessagingCredential credentialAtTeardown = null;
 
             lock (_registrationLock)
             {
@@ -3582,6 +3623,7 @@ namespace MultiTerminal.MCPServer.Services
                     // terminal that comes back gets a port from its own channel server's next report,
                     // which is the only source that can prove the port is live.
                     terminal.ChannelPort = null;
+                    credentialAtTeardown = SnapshotMessagingCredential(terminal.Name);
                 }
             }
 
@@ -3606,6 +3648,7 @@ namespace MultiTerminal.MCPServer.Services
                 if (!IsAgentNameHeldByLiveTerminal(terminal.Name))
                 {
                     _profileService.SetProfileOffline(terminal.Name);
+                    ClearTornDownMessagingCredential(terminal.Name, credentialAtTeardown);
 
                     // This method is MultiTerminal tearing the terminal down (tab close, close_helper,
                     // Dispose, process exit, Launch-as), so rows its session still has in flight are
@@ -3652,9 +3695,11 @@ namespace MultiTerminal.MCPServer.Services
             // Side effects stay OUTSIDE the lock (RaiseSafe marshals to the UI thread; SetProfileOffline
             // writes SQLite) — the same decide/apply split as DecideRegistration.
             TerminalInfo terminal;
+            MessagingCredential credentialAtTeardown;
 
             lock (_registrationLock)
             {
+                credentialAtTeardown = SnapshotMessagingCredential(name);
                 terminal = _terminals.Values.FirstOrDefault(t =>
                     t.Name.Equals(name, StringComparison.OrdinalIgnoreCase) && t.IsConnected);
 
@@ -3677,6 +3722,7 @@ namespace MultiTerminal.MCPServer.Services
             if (!IsAgentNameHeldByLiveTerminal(name))
             {
                 SetProfileOffline(name);
+                ClearTornDownMessagingCredential(name, credentialAtTeardown);
             }
 
             DebugLogService?.Info("MessageBroker", $"DisconnectTerminalByName: {name} (terminal found: {terminal != null})");
@@ -4015,6 +4061,7 @@ namespace MultiTerminal.MCPServer.Services
         {
             TerminalInfo terminal = candidate.Terminal;
             if (terminal == null) return false;
+            MessagingCredential credentialAtTeardown;
 
             lock (_registrationLock)
             {
@@ -4027,6 +4074,7 @@ namespace MultiTerminal.MCPServer.Services
 
                 terminal.IsConnected = false;
                 terminal.ChannelPort = null;
+                credentialAtTeardown = SnapshotMessagingCredential(terminal.Name);
             }
 
             // A registration can revive the row in the gap since release. Firing a disconnect for a
@@ -4041,10 +4089,153 @@ namespace MultiTerminal.MCPServer.Services
             // of this row: if it was revived after the check above, it is live and must count
             // (security Run 3 LOW 1).
             bool nameStillLive = IsAgentNameHeldByLiveTerminal(terminal.Name);
-            if (!nameStillLive) _profileService.SetProfileOffline(terminal.Name);
+            if (!nameStillLive)
+            {
+                _profileService.SetProfileOffline(terminal.Name);
+                if (ReapClearsMessagingCredentials)
+                    ClearTornDownMessagingCredential(terminal.Name, credentialAtTeardown);
+            }
 
             DebugLogService?.Info("MessageBroker", $"Reaped '{terminal.Name}': owner pid {candidate.OwnerPid} is dead, so it is disconnected and TerminalDisconnected was raised (profile offline: {!nameStillLive}). task d1151661");
             return true;
+        }
+
+        /// <summary>
+        /// The credential held for <paramref name="name"/> at the moment a teardown decides to act.
+        /// Called under <c>_registrationLock</c>, beside the <c>IsConnected = false</c> write.
+        /// </summary>
+        private MessagingCredential SnapshotMessagingCredential(string name)
+            => MessagingCredentials.TryGet(name, out MessagingCredential credential) ? credential : null;
+
+        /// <summary>
+        /// Drops a torn-down terminal's native messaging ingress (ticket 0ff1b520, item 14). Before this,
+        /// only <c>POST /api/messaging/disconnect</c> cleared it, so a crashed, reaped or closed terminal
+        /// left a live token for a dead pipe in memory until MT restarted, and <c>HasSessionRoute</c>
+        /// went on reporting a route that could not deliver.
+        /// <para>Callers invoke this inside the same <c>!IsAgentNameHeldByLiveTerminal</c> guard as the
+        /// offline write, because the store is keyed by NAME exactly like the profile: if another live
+        /// row carries the name, the credential is that session's.</para>
+        /// <para>⚠️ Compare-and-clear, not <see cref="MessagingCredentialStore.Clear"/>. The snapshot is
+        /// taken under the lock when the teardown decides; this runs after it, with the event raise and
+        /// the SQLite write in between. A same-name session whose SessionStart hook stores its ingress
+        /// in that gap replaces the entry, so the clear misses it rather than cutting the new session
+        /// off. NOT covered, because name is the only key: a new session that stores BEFORE the
+        /// teardown decides and has not registered a live row yet. Telling those apart needs the Claude
+        /// session id on the terminal row, which nothing records today.</para>
+        /// </summary>
+        private void ClearTornDownMessagingCredential(string name, MessagingCredential snapshot)
+        {
+            if (snapshot != null) MessagingCredentials.ClearIfCurrent(name, snapshot);
+        }
+
+        // ─── Credential-post proof (ticket 9a731cda item 3) ─────────────────────────────────────
+
+        /// <summary>
+        /// Whether <see cref="TryStoreMessagingCredentials"/> demands proof of origin from the poster.
+        /// True in production; only the test assembly can turn it off.
+        /// </summary>
+        /// <remarks>
+        /// A property rather than nothing, so that the <c>ca-embedded-v1</c> capability
+        /// (<see cref="CaEmbeddedCapabilityProvider"/>) reads the switch this check branches on, and
+        /// switching the check off withdraws the capability. It does NOT stop the capability outliving
+        /// a deleted check: remove the branch and this stays true. What catches that is the behaviour
+        /// tests with the switch on (CredentialPostProofTests' pid-mismatch facts);
+        /// <c>Proof_switched_off_admits_a_mismatched_owner_pid</c> pins that the switch gates the check.
+        /// </remarks>
+        public bool CredentialPostProofEnforced { get; internal set; } = true;
+
+        /// <summary>
+        /// Whether <see cref="TryReapDeadOwner"/> clears the reaped terminal's messaging credentials.
+        /// True in production; only the test assembly can turn it off. Read by
+        /// <see cref="CaEmbeddedCapabilityProvider"/> for the same reason, and with the same limit, as
+        /// <see cref="CredentialPostProofEnforced"/>: deleting the clear leaves this true, and it is the
+        /// reap-clears facts in MessagingCredentialTeardownTests, not the capability, that catch it.
+        /// <c>Reap_clearing_switched_off_leaves_the_credentials</c> pins that the switch gates the clear.
+        /// </summary>
+        public bool ReapClearsMessagingCredentials { get; internal set; } = true;
+
+        /// <summary>
+        /// The liveness reaper MainForm started, if any. Set by MainForm after <c>Start()</c>; null in a
+        /// host that never starts one. Read by <see cref="CaEmbeddedCapabilityProvider"/>, which asks
+        /// the instance whether it is running rather than assuming it is.
+        /// </summary>
+        public TerminalLivenessReaper LivenessReaper { get; set; }
+
+        /// <summary>
+        /// Stores a terminal's messaging credentials only if the poster proves it belongs to the
+        /// terminal that currently holds <paramref name="name"/> (ticket 9a731cda item 3).
+        /// </summary>
+        /// <remarks>
+        /// <para>The decision and the store happen together under <c>_registrationLock</c>, the lock
+        /// registration and every teardown take to decide. Deciding under it and storing after it would
+        /// let a rebind or a teardown land between the check and the write.</para>
+        /// <para>Rules, applied to every CONNECTED row carrying the name (OrdinalIgnoreCase, untrimmed,
+        /// as everywhere else in the broker) whose owner is not provably Dead:</para>
+        /// <list type="bullet">
+        /// <item>No such row: refused. A credential stored for a name nobody holds would route to
+        /// whoever registers that name next.</item>
+        /// <item>Row holds a launch nonce: a presented nonce must match it. An OMITTED nonce is
+        /// accepted, because the deployed plugin SessionStart hook sends none; closing that is ticket
+        /// c032a177 section D.</item>
+        /// <item>Row has a bound owner pid and no nonce (the shape gate (4)'s pidProves accepts): the
+        /// presented owner pid must be present and equal.</item>
+        /// <item>Row with neither: accepted, as before this ticket.</item>
+        /// </list>
+        /// <para>Dead-owner rows are skipped, as gate (4) releases them: the process they would be
+        /// compared against no longer exists. A name held only by such a row counts as not held.</para>
+        /// <para>When two live rows share the name, every one must admit the poster. Admitting on any
+        /// one would let the weakest row's rule decide for the stronger one.</para>
+        /// </remarks>
+        public CredentialPostVerdict TryStoreMessagingCredentials(
+            MessagingCredentialStore store, string name, string sessionId, string socket, string token, int? ownerPid, string nonce)
+        {
+            ArgumentNullException.ThrowIfNull(store);
+
+            lock (_registrationLock)
+            {
+                CredentialPostVerdict verdict = AuthorizeCredentialPostLocked(name, ownerPid, nonce);
+                if (verdict != CredentialPostVerdict.Accepted) return verdict;
+
+                return store.Store(name, sessionId, socket, token)
+                    ? CredentialPostVerdict.Accepted
+                    : CredentialPostVerdict.Invalid;
+            }
+        }
+
+        private CredentialPostVerdict AuthorizeCredentialPostLocked(string name, int? ownerPid, string nonce)
+        {
+            if (string.IsNullOrEmpty(name)) return CredentialPostVerdict.NotConnected;
+
+            List<TerminalInfo> holders = _terminals.Values
+                .Where(t => t.IsConnected
+                            && string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)
+                            && ResolveOwnerLiveness(t) != OwnerLiveness.Dead)
+                .ToList();
+
+            if (holders.Count == 0) return CredentialPostVerdict.NotConnected;
+            if (!CredentialPostProofEnforced) return CredentialPostVerdict.Accepted;
+
+            foreach (TerminalInfo row in holders)
+            {
+                if (!string.IsNullOrEmpty(row.LaunchNonce))
+                {
+                    if (!string.IsNullOrEmpty(nonce)
+                        && !string.Equals(nonce, row.LaunchNonce, StringComparison.Ordinal))
+                    {
+                        return CredentialPostVerdict.NonceMismatch;
+                    }
+
+                    continue;
+                }
+
+                if (row.OwnerPid != null
+                    && (ownerPid == null || ownerPid.Value != row.OwnerPid.Value))
+                {
+                    return CredentialPostVerdict.OwnerPidMismatch;
+                }
+            }
+
+            return CredentialPostVerdict.Accepted;
         }
 
         /// <summary>
@@ -4161,6 +4352,11 @@ namespace MultiTerminal.MCPServer.Services
         /// </summary>
         public TerminalInfo GetTerminal(string idOrNameOrDocId)
         {
+            // Ticket 2b31dc94: no id names no terminal. A null used to throw from TryGetValue, which every
+            // caller (the browser-tab routes among them) passed on as a bare 500.
+            if (string.IsNullOrEmpty(idOrNameOrDocId))
+                return null;
+
             // First try direct lookup by terminalId (dictionary key)
             if (_terminals.TryGetValue(idOrNameOrDocId, out var terminal) && terminal.IsConnected)
                 return terminal;
@@ -4287,49 +4483,7 @@ namespace MultiTerminal.MCPServer.Services
                 }
             }
 
-            // **TIER 1: Webhook delivery DISABLED — using inbox file delivery (Tier 2) instead.
-            // To re-enable, uncomment the block below.
             bool deliverySuccess = false;
-            /*
-            try
-            {
-                LogInfo($"TIER 1: Attempting webhook delivery for message {message.Id}");
-                deliverySuccess = await SendViaWebhook(message.Id, toTerminal.Name, fromTerminal.Name, content);
-
-                if (deliverySuccess)
-                {
-                    LogInfo($"TIER 1: SUCCESS - Webhook delivered message {message.Id}");
-
-                    // Mark as delivered in database
-                    if (queuedMessageId > 0)
-                    {
-                        try
-                        {
-                            _messageQueueDb.MarkDelivered(queuedMessageId);
-                            DebugLogService?.Trace("MessageBroker", $"Message {queuedMessageId} marked as delivered after webhook delivery");
-                        }
-                        catch (Exception ex)
-                        {
-                            LogError($"Failed to mark message as delivered: {ex.Message}");
-                        }
-                    }
-
-                    return new SendResult
-                    {
-                        Success = true,
-                        MessageId = message.Id
-                    };
-                }
-                else
-                {
-                    LogInfo($"TIER 1: FAILED - Falling back to Tier 2 (callback) for message {message.Id}");
-                }
-            }
-            catch (Exception ex)
-            {
-                LogError($"TIER 1: EXCEPTION - {ex.Message}, falling back to Tier 2");
-            }
-            */
 
             // **TIER 2: Try callback delivery (existing code)**
             try
@@ -4401,102 +4555,6 @@ namespace MultiTerminal.MCPServer.Services
                 MessageId = message.Id,
                 Delivered = false
             };
-        }
-
-        /// <summary>
-        /// Deliver a message via webhook. Called by HttpWebhookService.
-        /// </summary>
-        public async Task<bool> DeliverMessageViaWebhook(string messageId, string toTerminalName, string fromTerminalName, string content)
-        {
-            LogTrace($"DeliverMessageViaWebhook: messageId={messageId}, to={toTerminalName}, from={fromTerminalName}");
-
-            // Find recipient terminal
-            var toTerminal = GetTerminal(toTerminalName);
-            if (toTerminal == null)
-            {
-                LogError($"DeliverMessageViaWebhook: Recipient {toTerminalName} not found");
-                return false;
-            }
-
-            // Attempt delivery via OnMessageDelivery callback
-            bool deliverySuccess = false;
-            try
-            {
-                if (OnMessageDelivery != null)
-                {
-                    LogInfo($"DeliverMessageViaWebhook: Calling OnMessageDelivery for message {messageId} to {toTerminal.Id}");
-                    deliverySuccess = await OnMessageDelivery(messageId, toTerminal.Id, fromTerminalName, content);
-                    LogInfo($"DeliverMessageViaWebhook: OnMessageDelivery returned {deliverySuccess}");
-                }
-                else
-                {
-                    LogInfo("DeliverMessageViaWebhook: OnMessageDelivery callback is null");
-                }
-            }
-            catch (Exception ex)
-            {
-                LogError($"DeliverMessageViaWebhook: Delivery failed - {ex.Message}");
-                return false;
-            }
-
-            if (deliverySuccess)
-            {
-                // Mark as delivered in database
-                if (long.TryParse(messageId, out long msgId))
-                {
-                    try
-                    {
-                        _messageQueueDb.MarkDelivered(msgId);
-                        LogInfo($"DeliverMessageViaWebhook: Message {messageId} marked as delivered");
-                    }
-                    catch (Exception ex)
-                    {
-                        LogError($"DeliverMessageViaWebhook: Failed to mark as delivered - {ex.Message}");
-                    }
-                }
-
-                return true;
-            }
-
-            return false;
-        }
-
-        /// <summary>
-        /// Attempt to deliver message via webhook POST.
-        /// </summary>
-        private async Task<bool> SendViaWebhook(string messageId, string toTerminalName, string fromTerminalName, string content)
-        {
-            try
-            {
-                LogTrace($"SendViaWebhook: Attempting webhook delivery for message {messageId}");
-
-                // Build POST data (form-encoded for simplicity)
-                var postData = $"messageId={Uri.EscapeDataString(messageId)}" +
-                              $"&to={Uri.EscapeDataString(toTerminalName)}" +
-                              $"&from={Uri.EscapeDataString(fromTerminalName)}" +
-                              $"&content={Uri.EscapeDataString(content)}";
-
-                using var httpContent = new StringContent(postData, Encoding.UTF8, "application/x-www-form-urlencoded");
-
-                var response = await _httpClient.PostAsync("http://localhost:5000/message", httpContent);
-
-                if (response.IsSuccessStatusCode)
-                {
-                    var responseBody = await response.Content.ReadAsStringAsync();
-                    LogInfo($"SendViaWebhook: SUCCESS - {responseBody}");
-                    return true;
-                }
-                else
-                {
-                    LogInfo($"SendViaWebhook: FAILED - Status {response.StatusCode}");
-                    return false;
-                }
-            }
-            catch (Exception ex)
-            {
-                LogError($"SendViaWebhook: EXCEPTION - {ex.Message}");
-                return false;
-            }
         }
 
         /// <summary>
@@ -5212,7 +5270,7 @@ namespace MultiTerminal.MCPServer.Services
             // Generate appropriate notification message based on stale level
             string content = staleLevel >= 2
                 ? $"\u26a0\ufe0f ATTENTION: '{taskTitle}' paused for {daysPaused} days. Please close or re-prioritize."
-                : $"\u23f0 Stale task check: '{taskTitle}' paused for {daysPaused} days. Still relevant? Use respond_to_stale to confirm.";
+                : $"\u23f0 Stale task check: '{taskTitle}' (task {taskId}) paused for {daysPaused} days. Still relevant? Answer with the respond_to_stale tool: still_relevant (keep it, restart the clock), reprioritize (back to To Do) or will_close.";
 
             // Persist to SQLite with notification type
             long queuedMessageId = 0;
@@ -6051,6 +6109,9 @@ namespace MultiTerminal.MCPServer.Services
         public RespondStaleResult RespondToStale(string taskId, string response, string terminalName)
             => _taskService.RespondToStale(taskId, response, terminalName);
 
+        /// <summary>Sets a task's stale level through the task write path (ticket 28845a5f).</summary>
+        public bool FlagTaskStale(string taskId, int level) => _taskService.FlagStale(taskId, level);
+
         /// <summary>
         /// Get helpers for a task.
         /// </summary>
@@ -6078,9 +6139,15 @@ namespace MultiTerminal.MCPServer.Services
         /// ProjectService.SaveProject) AND the portable .claude/project.json, fires
         /// ProjectsUpdated, and records a "project created" activity event.
         ///
-        /// Duplicate detection: if allowReuseExisting=false (the default for CREATE
-        /// intent), an existing .claude/project.json at the path returns a clean error.
-        /// Set allowReuseExisting=true to preserve the legacy sync-existing-by-ID behavior.
+        /// Duplicate detection (task 9f95ab0c): a folder already holds a project when it has a
+        /// .claude/project.json OR a database row points at it (normalized path, see
+        /// <see cref="FindExistingProjectAtPath"/>). With allowReuseExisting=false (the default, and what
+        /// the New Project dialog and POST /api/projects use) that is a clean error carrying
+        /// <see cref="CreateProjectResult.ExistingProjectId"/>. With allowReuseExisting=true the existing
+        /// project is ADOPTED — registered with the broker under its own id — and its name, description,
+        /// createdAt and team lead are never overwritten; <paramref name="name"/> and
+        /// <paramref name="description"/> are ignored for it. Renaming is a separate, explicit
+        /// <see cref="UpdateProject"/>.
         /// </summary>
         public CreateProjectResult CreateProject(
             string name,
@@ -6091,43 +6158,382 @@ namespace MultiTerminal.MCPServer.Services
             string defaultTerminal = null,
             string projectType = null,
             string currentVersion = null,
-            bool allowReuseExisting = false)
+            bool allowReuseExisting = false,
+            string existingProject = null)
         {
             if (string.IsNullOrWhiteSpace(name))
             {
                 return new CreateProjectResult { Success = false, Error = "Project name is required" };
             }
 
-            // Check if a .claude/project.json already exists at the path
-            string existingProjectId = null;
-            if (!string.IsNullOrEmpty(path) && ProjectService != null)
+            CreateProjectResult result = null;
+            ActivityEvent activity = null;
+            lock (_projectCreateLock)
             {
-                try
+                string lockError = RunUnderCrossSessionCreateMutex(() =>
                 {
-                    var existing = ProjectService.LoadProject(path);
-                    if (existing != null)
+                    var existing = FindExistingProjectAtPath(path);
+                    TestHookAfterFolderCheck?.Invoke();
+
+                    if (existing.Exists && !allowReuseExisting && existing.IsUnregisteredProjectFile)
+                    {
+                        // GitHub #102: a leftover project.json of a deleted (or copied) project is never adopted
+                        // silently. The caller must say which: restore it, or start a new project here.
+                        if (string.Equals(existingProject, ExistingProjectChoice.Restore, StringComparison.Ordinal))
+                        {
+                            result = AdoptExistingProjectLocked(existing, createdBy, out activity);
+                            return;
+                        }
+
+                        if (string.Equals(existingProject, ExistingProjectChoice.New, StringComparison.Ordinal))
+                        {
+                            string folderWithFile = existing.ProjectPath ?? path;
+                            string kept;
+                            try { kept = SetAsideProjectFile(folderWithFile); }
+                            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                            {
+                                result = new CreateProjectResult { Success = false, FolderOccupied = true, ExistingProjectId = existing.ProjectId, Error = $"Could not set the old project.json aside: {ex.Message}" };
+                                return;
+                            }
+
+                            // A failed create puts the old file back, so the folder is not left with only
+                            // project.json.old (pipeline Run 1, debugger + Codex).
+                            bool created = false;
+                            try
+                            {
+                                result = CreateNewProjectLocked(name, description, createdBy, path, teamLead, defaultTerminal,
+                                    projectType, currentVersion, out activity);
+                                created = result != null && result.Success;
+                            }
+                            finally
+                            {
+                                if (!created) RestoreSetAsideProjectFile(folderWithFile, kept);
+                            }
+
+                            return;
+                        }
+
+                        result = new CreateProjectResult
+                        {
+                            Success = false,
+                            FolderOccupied = true,
+                            ExistingProjectId = existing.ProjectId,
+                            Error = ExistingProjectDetector.DescribeUnregistered(existing) +
+                                " Ask the Owner, then call again with existingProject=\"restore\" (brings it back with its id, settings and tasks) " +
+                                "or existingProject=\"new\" (a new project with a new id; the old file is kept as .claude\\project.json.old).",
+                        };
+                        return;
+                    }
+
+                    if (existing.Exists)
                     {
                         if (!allowReuseExisting)
                         {
-                            return new CreateProjectResult
+                            string reason = ExistingProjectDetector.DescribeProblem(existing)
+                                ?? $"A project already exists at path '{path}' (id: {existing.ProjectId}, name: '{existing.ProjectName}'). Use update_project to modify it.";
+                            result = new CreateProjectResult
                             {
                                 Success = false,
-                                Error = $"A project already exists at path '{path}' (id: {existing.Id}). Use update_project to modify it.",
+                                FolderOccupied = true,
+                                ExistingProjectId = existing.ProjectId,
+                                Error = reason,
                             };
+                            return;
                         }
-                        existingProjectId = existing.Id;
-                        LogInfo($"Found existing project at {path}, syncing to database (ID: {existingProjectId})");
+                        result = AdoptExistingProjectLocked(existing, createdBy, out activity);
                     }
-                }
-                catch
-                {
-                    // No existing project, will create new
-                }
+                    else
+                    {
+                        result = CreateNewProjectLocked(name, description, createdBy, path, teamLead, defaultTerminal,
+                            projectType, currentVersion, out activity);
+                    }
+                });
+                if (lockError != null)
+                    return new CreateProjectResult { Success = false, Error = lockError };
             }
 
+            // Events are raised outside the lock: a subscriber that calls back into the broker must not
+            // be able to deadlock against a create on another thread.
+            RaiseProjectChangeEvents(activity);
+            return result;
+        }
+
+        /// <summary>
+        /// "Open existing" from New Project (task 9f95ab0c): make sure the broker and the database know
+        /// the project already at <paramref name="path"/>, under its own id, without changing it. Refuses
+        /// a free folder, and any folder whose project cannot safely be opened
+        /// (<see cref="ExistingProjectMatch.Problem"/>).
+        /// </summary>
+        public CreateProjectResult RegisterExistingProject(string path, string createdBy)
+        {
+            CreateProjectResult result = null;
+            ActivityEvent activity = null;
+            lock (_projectCreateLock)
+            {
+                string lockError = RunUnderCrossSessionCreateMutex(() =>
+                {
+                    var existing = FindExistingProjectAtPath(path);
+                    result = existing.Exists
+                        ? AdoptExistingProjectLocked(existing, createdBy, out activity)
+                        : new CreateProjectResult { Success = false, Error = $"There is no project at '{path}'." };
+                });
+                if (lockError != null)
+                    return new CreateProjectResult { Success = false, Error = lockError };
+            }
+
+            RaiseProjectChangeEvents(activity);
+            return result;
+        }
+
+        private void RaiseProjectChangeEvents(ActivityEvent activity)
+        {
+            if (activity == null)
+                return;
+            BroadcastProjectUpdate();
+            RecordActivity(activity);
+        }
+
+        /// <summary>
+        /// Compensating delete for a create whose caller failed AFTER <see cref="CreateProject"/> succeeded
+        /// (written for the Project Manager's rich save, task 9f95ab0c Run 3; no production caller since that
+        /// dialog was retired in e20e2ce0), so a retry starts clean. ID-bound: removes
+        /// the row and cache entry with exactly this id, and the folder's project.json only if it carries
+        /// this id. Returns null when done (or when there was nothing with that id), else why it could not.
+        /// </summary>
+        /// <param name="projectId">The id the create returned. The folder is never taken from the caller: it is
+        /// the one the create recorded (<see cref="_createdProjectFolders"/>), else the row's. When the row is
+        /// already gone (an earlier undo removed it but failed to delete project.json), the recorded folder is
+        /// how this undo finishes that delete.</param>
+        public string UndoProjectCreate(string projectId)
+        {
+            if (string.IsNullOrWhiteSpace(projectId))
+                return "There is no project id to roll back.";
+
+            // No-throw (Run 4): the caller is a dialog's button handler, where an escaping exception crashes
+            // the app. Every failure inside (database read or delete, mutex wait or release) becomes the
+            // returned error, and the dialog keeps the id so the user can retry the undo.
+            string error = null;
+            MultiTerminal.Models.Project removed = null;
+            try
+            {
+                lock (_projectCreateLock)
+                {
+                    string lockError = RunUnderCrossSessionCreateMutex(() =>
+                    {
+                        TestHookBeforeUndo?.Invoke(projectId);
+                        var rich = _projectDb.GetRichProject(projectId);
+                        _projects.TryGetValue(projectId, out var cached);
+                        _createdProjectFolders.TryGetValue(projectId, out var createdFolder);
+                        if (rich == null && cached == null)
+                        {
+                            // Row already gone (Run 5): finish a project.json delete an earlier undo could not
+                            // do, in the folder the create wrote (Run 6: never a caller-supplied folder).
+                            error = DeleteProjectJsonIfOwned(projectId, createdFolder);
+                            if (error == null)
+                                _createdProjectFolders.TryRemove(projectId, out _);
+                            return;
+                        }
+                        string path = createdFolder ?? rich?.Path ?? cached?.Path;
+                        error = RollBackCreatedProject(projectId, path);
+                        if (error == null)
+                        {
+                            _createdProjectFolders.TryRemove(projectId, out _);
+                            removed = rich ?? new MultiTerminal.Models.Project { Id = projectId, Name = cached?.Name, Path = path };
+                        }
+                    });
+                    if (lockError != null)
+                        return lockError;
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError($"UndoProjectCreate {projectId} failed: {ex.Message}");
+                return $"Rolling back project {projectId} failed: {ex.Message}";
+            }
+
+            if (removed != null)
+            {
+                // The same notifications a normal removal raises (ProjectService.UnregisterProject), so
+                // CodeGraphWatcher stops watching the folder. Each step is attempted on its own (Run 5), and a
+                // notification failure does not turn the undo into a failure: the data IS removed.
+                try
+                {
+                    foreach (var failure in ProjectService?.NotifyProjectRemoved(removed) ?? Array.Empty<Exception>())
+                        LogError($"UndoProjectCreate {projectId}: a removal subscriber failed: {failure.Message}");
+                }
+                catch (Exception ex)
+                {
+                    LogError($"UndoProjectCreate {projectId}: removal notifications failed: {ex.Message}");
+                }
+                try
+                {
+                    BroadcastProjectUpdate();
+                }
+                catch (Exception ex)
+                {
+                    LogError($"UndoProjectCreate {projectId}: ProjectsUpdated broadcast failed: {ex.Message}");
+                }
+            }
+            return error;
+        }
+
+        /// <summary>Test seam (InternalsVisibleTo): runs first inside the undo's critical section.</summary>
+        internal Action<string> TestHookBeforeUndo { get; set; }
+
+        /// <summary>
+        /// Test seam (InternalsVisibleTo): replaces the database row delete in the create rollback, so a test
+        /// can make it fail.
+        /// </summary>
+        internal Func<string, bool> TestHookDeleteProjectRow { get; set; }
+
+        /// <summary>
+        /// Runs <paramref name="body"/> holding the per-user, cross-session project-create mutex (second
+        /// layer of the create lock, see <see cref="_projectCreateLock"/>). Returns null when the body ran,
+        /// or the refusal: any failure to open or acquire the mutex fails closed, because the body is a
+        /// check-then-write that is only correct when no other MultiTerminal process runs it concurrently.
+        /// No explicit ACL: another local user who pre-creates this per-SID name with a hostile DACL can only
+        /// make creates refuse (an accepted, fail-closed denial of service; no data is touched).
+        /// Called with _projectCreateLock held (lock order: in-process lock, then mutex, everywhere), and
+        /// held only for the short critical section. A Mutex is thread-affine; the body is synchronous.
+        /// </summary>
+        private string RunUnderCrossSessionCreateMutex(Action body)
+        {
+            const string busy = "Another MultiTerminal instance is creating a project; try again.";
+            System.Threading.Mutex mutex = null;
+            try
+            {
+                try
+                {
+                    mutex = new System.Threading.Mutex(false, ProjectCreateMutexName);
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException
+                                           || ex is System.Threading.WaitHandleCannotBeOpenedException || ex is ArgumentException)
+                {
+                    LogError($"Project create: opening mutex '{ProjectCreateMutexName}' failed: {ex.Message}");
+                    return $"{busy} (The cross-session project lock could not be opened: {ex.Message})";
+                }
+
+                bool acquired;
+                try
+                {
+                    acquired = mutex.WaitOne(ProjectCreateMutexTimeout);
+                }
+                catch (System.Threading.AbandonedMutexException)
+                {
+                    // The previous holder died mid-create. This thread owns the mutex now, and the body's folder
+                    // check runs regardless, so whatever that create left behind is seen as occupied.
+                    DebugLogService?.Warning("MessageBroker", $"Project create: mutex '{ProjectCreateMutexName}' was abandoned by its previous holder; continuing");
+                    acquired = true;
+                }
+
+                if (!acquired)
+                    return busy;
+
+                try
+                {
+                    body();
+                }
+                finally
+                {
+                    mutex.ReleaseMutex();
+                }
+                return null;
+            }
+            finally
+            {
+                mutex?.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Name of the cross-session create mutex: Global (spans console and RDP sessions) and per user
+        /// (the database and %APPDATA% are per user). Test seam (InternalsVisibleTo): tests use a unique name.
+        /// </summary>
+        internal string ProjectCreateMutexName { get; set; } = DefaultProjectCreateMutexName();
+
+        /// <summary>Bounded wait for the create mutex; a timeout refuses the create. Test seam.</summary>
+        internal TimeSpan ProjectCreateMutexTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+        private static string DefaultProjectCreateMutexName()
+        {
+            string sid = null;
+            try
+            {
+                sid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value;
+            }
+            catch (System.Security.SecurityException)
+            {
+                // Fall through to the user-name form below.
+            }
+            return @"Global\MultiTerminal.ProjectCreate." + (sid ?? Environment.UserDomainName + "." + Environment.UserName);
+        }
+
+        /// <summary>
+        /// Serializes every check-then-write on project folders: <see cref="CreateProject"/> and
+        /// <see cref="RegisterExistingProject"/> hold it from <see cref="FindExistingProjectAtPath"/> to the
+        /// last write, so two creates on one folder cannot both see it free (pipeline Run 1 on 9f95ab0c).
+        /// One global lock is fine: creates are rare and human-paced.
+        ///
+        /// What it covers: the paths that CREATE a project in a folder all run through this broker,
+        /// in-process: the start-screen New Project dialog (MainForm) and POST /api/projects (so the
+        /// create_project MCP tool). (The Project Manager dialog's New Project also came here from Run 2
+        /// until the dialog was retired in e20e2ce0.) ProjectService.RegisterProject now has no callers; the
+        /// ProjectRegistered sync hook that adopts its output still runs through CreateProject. Paths that
+        /// are NOT covered, and why that is safe: ChangelogService/VersioningService and the edit dialogs
+        /// re-save an already registered project under its own id; MainForm's auto-registration of a
+        /// discovered folder re-saves that folder's OWN project.json, and since Run 2 skips it when the id
+        /// is registered at another folder (ProjectService.AutoRegisterDiscoveredProject).
+        ///
+        /// Two layers. This object serializes creates within one process. Across processes it is NOT
+        /// enough: SingleInstanceGuard (Local\MultiTerminal.SingleInstance) allows one MultiTerminal per
+        /// Windows SESSION, and one user can run a console and an RDP session at once, sharing the per-user
+        /// database and the same folders (Run 3 corrected Run 2's claim that single-instance made this
+        /// safe). So the critical section also holds a per-user, cross-session named mutex
+        /// (Global\MultiTerminal.ProjectCreate.&lt;user SID&gt;, see
+        /// <see cref="RunUnderCrossSessionCreateMutex"/>); failing to get it refuses the create. Lock order
+        /// is always this object, then the mutex. NOT a unique index on projects.path: the live database
+        /// already holds a same-path pair ("Testing" d08313df and "mt-stress-fixture" 25760f44), so that
+        /// migration would fail on existing data.
+        /// </summary>
+        private readonly object _projectCreateLock = new object();
+
+        /// <summary>
+        /// Project id -> the folder <see cref="CreateProject"/> actually wrote that project's project.json to
+        /// (canonical: a worktree path is stored as its repo root). <see cref="UndoProjectCreate"/> takes its
+        /// folder ONLY from here or the row (Run 6): never from a caller, whose dialog fields stay editable
+        /// after a failed save, so a caller-supplied folder could name a different folder holding a copied
+        /// project.json with the same id. In memory: an entry is removed when its undo completes; the rest are
+        /// one short string per project created this session.
+        /// </summary>
+        private readonly ConcurrentDictionary<string, string> _createdProjectFolders = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Test seam (InternalsVisibleTo): runs inside <see cref="_projectCreateLock"/> between the folder
+        /// check and the first write, so a test can hold two creates at exactly the racy point.
+        /// </summary>
+        internal Action TestHookAfterFolderCheck { get; set; }
+
+        /// <summary>
+        /// Test seam (InternalsVisibleTo): looks for the folder's .claude/project.json. Production uses the
+        /// real file system probe, which reports Indeterminate when it cannot look.
+        /// </summary>
+        internal Func<string, ProjectFileState> ProjectFileProbe { get; set; } = ExistingProjectDetector.ProbeProjectFile;
+
+        private CreateProjectResult CreateNewProjectLocked(
+            string name,
+            string description,
+            string createdBy,
+            string path,
+            string teamLead,
+            string defaultTerminal,
+            string projectType,
+            string currentVersion,
+            out ActivityEvent activity)
+        {
+            activity = null;
             var project = new Project
             {
-                Id = existingProjectId ?? Guid.NewGuid().ToString("N").Substring(0, 8),
+                Id = Guid.NewGuid().ToString("N").Substring(0, 8),
                 Name = name,
                 Description = description,
                 CreatedBy = createdBy,
@@ -6163,27 +6569,235 @@ namespace MultiTerminal.MCPServer.Services
                     if (!string.IsNullOrEmpty(createdBy)) fileProject.CreatedBy = createdBy;
                     ProjectService.SaveProject(fileProject);
                     LogInfo($"Created/updated project file at {path}/.claude/project.json");
+                    _createdProjectFolders[project.Id] = fileProject.Path; // canonical (repo root for a worktree)
                 }
-                catch (Exception ex) { LogError($"Failed to save project file: {ex.Message}"); }
+                catch (Exception ex)
+                {
+                    // No half-made project (Run 2): a database row whose folder has no project.json would be
+                    // a second identity for the folder the next time anyone writes one. The rollback removes
+                    // the row and cache entry, and a project.json only if it parses with this create's id.
+                    // A half-written file that does not parse is LEFT in place: the folder then reads as
+                    // occupied (unreadable project.json), which is the safe direction. fileProject.Path is
+                    // the folder SaveProject actually wrote (a worktree path becomes its repo root).
+                    LogError($"CreateProject: writing {path}/.claude/project.json failed, rolling back {project.Id}: {ex.Message}");
+                    string rollbackError = RollBackCreatedProject(project.Id, fileProject?.Path ?? path);
+                    return new CreateProjectResult
+                    {
+                        Success = false,
+                        Error = $"Failed to write .claude/project.json: {ex.Message}. The project was not created."
+                            + (rollbackError == null ? "" : $" Rolling it back also failed: {rollbackError}"),
+                    };
+                }
             }
 
-            BroadcastProjectUpdate();
-
-            // Record activity for the feed
-            RecordActivity(new ActivityEvent
+            activity = new ActivityEvent
             {
                 Terminal = createdBy ?? "System",
                 Type = "project",
                 Action = "created",
                 Content = $"Created project: {name}",
                 RelatedId = project.Id
-            });
+            };
 
             return new CreateProjectResult
             {
                 Success = true,
                 ProjectId = project.Id,
                 CreatedFileProject = fileProject,
+            };
+        }
+
+        /// <summary>
+        /// The project already living at <paramref name="path"/>, if any (task 9f95ab0c): a
+        /// .claude/project.json in the folder (its EXISTENCE, parsed or not), or a database row whose
+        /// path is the same folder (full path, trailing separators ignored, case-insensitive). A worktree
+        /// folder is checked as its repo root, because that is where
+        /// <see cref="Services.ProjectService.SaveProject"/> would actually put the project (task 19d0d867).
+        /// </summary>
+        public ExistingProjectMatch FindExistingProjectAtPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+                return ExistingProjectMatch.None;
+
+            string folder = WorktreeLayout.TryResolveStableProjectPath(path, null, out var stable) ? stable : path;
+
+            // Occupancy is the file's existence, and "could not look" counts as occupied. LoadProject returns
+            // null for a damaged, empty, id-less or locked file (Run 1), and File.Exists answers false on an
+            // access error (Run 2); neither may read as "empty folder".
+            var fileState = ProjectFileProbe(folder);
+            MultiTerminal.Models.Project projectJson = null;
+            if (fileState == ProjectFileState.Present)
+            {
+                try
+                {
+                    projectJson = ProjectService?.LoadProject(folder);
+                }
+                catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    LogError($"FindExistingProjectAtPath: reading project.json at '{folder}' failed: {ex.Message}");
+                }
+            }
+
+            // The database, not the _projects cache, is read first: rows written behind the broker's back
+            // (the start screen's SaveRichProject, the project settings form, migrations) reach the cache only
+            // on restart.
+            List<(string Id, string Name, string Path)> rows;
+            try
+            {
+                rows = _projectDb.GetAllProjects().Select(p => (p.Id, p.Name, p.Path)).ToList();
+            }
+            catch (Exception ex)
+            {
+                LogError($"FindExistingProjectAtPath: database read failed, using the cache: {ex.Message}");
+                rows = _projects.Values.Select(p => (p.Id, p.Name, p.Path)).ToList();
+            }
+
+            var match = ExistingProjectDetector.Detect(folder, fileState, projectJson, rows);
+            if (match.Source == ExistingProjectSource.ProjectJson && match.ProjectId != null)
+            {
+                try { match.DeletedAt = _projectDb.GetDeletedAt(match.ProjectId); }
+                catch (Exception ex) { LogError($"FindExistingProjectAtPath: reading deleted_projects failed: {ex.Message}"); }
+            }
+
+            return match;
+        }
+
+        /// <summary>
+        /// Puts a project.json set aside by <see cref="SetAsideProjectFile"/> back, when a create after it
+        /// failed. Never overwrites a project.json that exists again by then. Best-effort: logs and returns.
+        /// </summary>
+        private void RestoreSetAsideProjectFile(string folder, string kept)
+        {
+            try
+            {
+                string file = System.IO.Path.Combine(folder, ".claude", "project.json");
+                if (!System.IO.File.Exists(file) && System.IO.File.Exists(kept))
+                    System.IO.File.Move(kept, file);
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                LogError($"Could not put {kept} back as project.json after a failed create: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Sets a folder's .claude/project.json aside as project.json.old (project.json.old2, ... when taken),
+        /// so a new project can be created in the folder (GitHub #102, "Start a new project here"). Returns
+        /// the backup's path. Throws when the file cannot be moved; nothing is created then.
+        /// </summary>
+        public static string SetAsideProjectFile(string folder)
+        {
+            string file = System.IO.Path.Combine(folder, ".claude", "project.json");
+            string target = file + ".old";
+            for (int n = 2; System.IO.File.Exists(target); n++)
+                target = file + ".old" + n;
+            System.IO.File.Move(file, target);
+            return target;
+        }
+
+        /// <summary>
+        /// Shared by the allowReuseExisting arm of <see cref="CreateProject"/> and
+        /// <see cref="RegisterExistingProject"/>; the caller holds <see cref="_projectCreateLock"/>. Makes
+        /// sure the broker and the database know the project already at the folder, under its own id,
+        /// WITHOUT writing over any of its fields: a folder with only a project.json gets a database row
+        /// copied from the file; a folder that already has a row is left exactly as it is. Refuses
+        /// whenever the id and the folder do not belong together, so it can never register, open or hand
+        /// a rename target that lives somewhere else.
+        /// </summary>
+        private CreateProjectResult AdoptExistingProjectLocked(ExistingProjectMatch existing, string createdBy, out ActivityEvent activity)
+        {
+            var adopted = AdoptExistingProjectCoreLocked(existing, createdBy, out activity);
+            if (adopted != null && adopted.Success && !string.IsNullOrEmpty(existing?.ProjectId))
+            {
+                // Restored: it is no longer a deleted project (GitHub #102).
+                try { _projectDb.ForgetDeletedProject(existing.ProjectId); }
+                catch (Exception ex) { LogError($"Failed to forget the deletion of project {existing.ProjectId}: {ex.Message}"); }
+            }
+
+            return adopted;
+        }
+
+        private CreateProjectResult AdoptExistingProjectCoreLocked(ExistingProjectMatch existing, string createdBy, out ActivityEvent activity)
+        {
+            activity = null;
+            string id = existing.ProjectId;
+
+            CreateProjectResult Refuse(string error) => new CreateProjectResult
+            {
+                Success = false,
+                FolderOccupied = true,
+                ExistingProjectId = id,
+                Error = error,
+            };
+
+            string problem = ExistingProjectDetector.DescribeProblem(existing);
+            if (problem != null)
+                return Refuse(problem);
+
+            // Defence in depth for the cases Detect already reports: the id must be one of this folder's
+            // rows when the folder has rows, and an existing row for the id must live at this folder.
+            if (existing.DatabaseIds.Count > 0 && !existing.DatabaseIds.Contains(id, StringComparer.Ordinal))
+                return Refuse(ExistingProjectDetector.DescribeIdConflict(id, existing.DatabaseIds));
+
+            var rich = _projectDb.GetRichProject(id);
+            Project cachedRow = null;
+            bool registered = rich != null || _projects.TryGetValue(id, out cachedRow);
+            string registeredPath = rich != null ? rich.Path : cachedRow?.Path;
+            if (registered && !ExistingProjectDetector.PathsEqual(registeredPath, existing.ProjectPath))
+                return Refuse($"Project {id} is registered at '{registeredPath}', not at '{existing.ProjectPath}'.");
+
+            // A row written behind the broker's back (e.g. the start screen) is not cached until restart, and
+            // UpdateProject (the Rename path) refuses ids it has not cached.
+            if (rich != null && cachedRow == null)
+                CacheProjectRowFromDb(id);
+
+            var fileProject = existing.ProjectJson;
+            if (fileProject != null && !string.Equals(fileProject.Id, id, StringComparison.Ordinal))
+                fileProject = null;
+
+            if (!registered)
+            {
+                if (fileProject == null)
+                    return Refuse($"Project {id} at '{existing.ProjectPath}' could not be read.");
+
+                var row = new Project
+                {
+                    Id = id,
+                    Name = string.IsNullOrWhiteSpace(fileProject.Name) ? System.IO.Path.GetFileName(existing.ProjectPath) : fileProject.Name,
+                    Description = fileProject.Description,
+                    CreatedBy = string.IsNullOrEmpty(fileProject.CreatedBy) ? createdBy : fileProject.CreatedBy,
+                    CreatedAt = fileProject.CreatedAt == default ? DateTime.UtcNow : fileProject.CreatedAt,
+                    Path = existing.ProjectPath,
+                };
+                try
+                {
+                    InsertProjectInternal(row);
+                    _projectDb.SaveRichProject(fileProject); // brand-new row: fills the rich columns from the file
+                }
+                catch (Exception ex)
+                {
+                    LogError($"AdoptExistingProject: failed to register {id}: {ex.Message}");
+                    return new CreateProjectResult { Success = false, ExistingProjectId = id, Error = $"Failed to persist project: {ex.Message}" };
+                }
+
+                activity = new ActivityEvent
+                {
+                    Terminal = createdBy ?? "System",
+                    Type = "project",
+                    Action = "registered",
+                    Content = $"Registered existing project: {row.Name}",
+                    RelatedId = id
+                };
+                LogInfo($"Registered existing project at {existing.ProjectPath} (ID: {id}) without changing it");
+                rich = _projectDb.GetRichProject(id);
+            }
+
+            return new CreateProjectResult
+            {
+                Success = true,
+                ProjectId = id,
+                ExistingProjectId = id,
+                CreatedFileProject = rich ?? fileProject,
             };
         }
 
@@ -6356,6 +6970,10 @@ namespace MultiTerminal.MCPServer.Services
                 return new UpdateProjectResult { Success = false, Error = $"Failed to persist project update: {ex.Message}" };
             }
 
+            // The folder's project.json carries the name and description too; a DB-only rename left the
+            // two disagreeing (task 9f95ab0c — Alice had to hand-edit the file after restoring TestB).
+            SyncProjectJsonNameAndDescription(projectId, name, description);
+
             BroadcastProjectUpdate();
 
             // Record activity for the feed
@@ -6375,17 +6993,20 @@ namespace MultiTerminal.MCPServer.Services
 
         /// <summary>
         /// Canonical project-delete path. Every surface (REST DELETE /api/projects/{id}, the
-        /// delete_project MCP tool, the Project Manager dialog's callers, and the projects-pane
-        /// delete) routes here so a project is removed consistently:
+        /// delete_project MCP tool, the Home card and Browse All trash, and the project settings
+        /// form's Danger zone) routes here so a project is removed consistently:
         ///  - unregistered via <see cref="Services.ProjectService.UnregisterProject"/> — the only
         ///    removal that fires ProjectRemoved/RegistryChangedExternally (so CodeGraphWatcher drops
         ///    the root's FileSystemWatcher) AND deletes .claude/project.json when asked;
         ///  - its stale code-graph rows evicted via the gated <see cref="CodeGraphIndexCoordinator"/>;
         ///  - broadcast + recorded in the activity feed.
-        /// Associated tasks are intentionally NOT deleted. <paramref name="deleteLocalConfig"/> also
-        /// removes the on-disk .claude/project.json (default false = unregister only).
+        /// The deletion is recorded in deleted_projects BEFORE the unregister, and the delete fails if it
+        /// cannot be, so a leftover project.json is never re-adopted silently (GitHub #102).
+        /// Tasks are kept unless <paramref name="deleteTasks"/> is set (the delete dialog asks; a kept
+        /// task comes back with a restore). <paramref name="deleteLocalConfig"/> also removes the on-disk
+        /// .claude/project.json (default false = unregister only).
         /// </summary>
-        public DeleteProjectResult DeleteProject(string projectId, string deletedBy, bool deleteLocalConfig = false)
+        public DeleteProjectResult DeleteProject(string projectId, string deletedBy, bool deleteLocalConfig = false, bool deleteTasks = false)
         {
             if (string.IsNullOrWhiteSpace(projectId))
                 return new DeleteProjectResult { Success = false, Error = "Project id is required" };
@@ -6399,6 +7020,17 @@ namespace MultiTerminal.MCPServer.Services
 
             string projectName = rich?.Name ?? cached?.Name ?? projectId;
 
+            // GitHub #102: remember the deletion FIRST, so there is no moment when the row is gone and the
+            // tombstone is not there (auto-add on cd would re-adopt the leftover project.json then). If it
+            // cannot be recorded, the project is not deleted (pipeline Run 1, Codex).
+            try { _projectDb.RecordDeletedProject(projectId, projectName, rich?.Path ?? cached?.Path); }
+            catch (Exception ex)
+            {
+                LogError($"Failed to record the deletion of project {projectId}: {ex.Message}");
+                if (cached != null) _projects.TryAdd(projectId, cached);
+                return new DeleteProjectResult { Success = false, Error = $"Failed to delete project: could not record the deletion ({ex.Message})" };
+            }
+
             // Canonical unregister: DB delete + optional .claude/project.json + fires
             // ProjectRemoved/RegistryChangedExternally (CodeGraphWatcher reconciles and drops the
             // watcher). Falls back to a bare DB delete only if ProjectService isn't wired.
@@ -6408,15 +7040,48 @@ namespace MultiTerminal.MCPServer.Services
             try
             {
                 if (ProjectService != null)
-                    ProjectService.UnregisterProject(projectId, deleteLocalConfig);
+                {
+                    foreach (var failure in ProjectService.UnregisterProject(projectId, deleteLocalConfig))
+                        LogError($"Project {projectId} was deleted, but a listener of its removal failed: {failure.Message}");
+                }
                 else
                     _projectDb.DeleteProject(projectId);
             }
             catch (Exception ex)
             {
-                LogError($"Failed to delete project {projectId}: {ex.Message}");
-                if (cached != null) _projects.TryAdd(projectId, cached);
-                return new DeleteProjectResult { Success = false, Error = $"Failed to delete project: {ex.Message}" };
+                // UnregisterProject deletes the row and THEN raises its events, so an exception does not mean
+                // the project is still there (pipeline Run 2, Codex). Only a row that is still there undoes
+                // the delete; a committed delete keeps its tombstone and carries on. Unknown keeps it too: a
+                // tombstone beside a registered row changes nothing (auto-add and create check the row first).
+                bool rowStillThere;
+                try { rowStillThere = _projectDb.GetRichProject(projectId) != null; }
+                catch (Exception checkEx)
+                {
+                    LogError($"Failed to delete project {projectId}: {ex.Message}; could not check its row: {checkEx.Message}");
+                    if (cached != null) _projects.TryAdd(projectId, cached);
+                    return new DeleteProjectResult { Success = false, Error = $"Failed to delete project: {ex.Message}" };
+                }
+
+                if (rowStillThere)
+                {
+                    LogError($"Failed to delete project {projectId}: {ex.Message}");
+                    if (cached != null) _projects.TryAdd(projectId, cached);
+                    try { _projectDb.ForgetDeletedProject(projectId); } // not deleted after all
+                    catch (Exception forgetEx) { LogError($"Failed to forget the deletion of project {projectId}: {forgetEx.Message}"); }
+                    return new DeleteProjectResult { Success = false, Error = $"Failed to delete project: {ex.Message}" };
+                }
+
+                LogError($"Project {projectId} was deleted, but a listener of its removal failed: {ex.Message}");
+            }
+
+            // The Owner chose in the delete dialog (GitHub #102): kept tasks come back with a restore.
+            int tasksDeleted = 0;
+            if (deleteTasks)
+            {
+                foreach (var task in GetTasks(projectId).ToList())
+                {
+                    if (DeleteTask(task.Id, deletedBy ?? "System").Success) tasksDeleted++;
+                }
             }
 
             // Best-effort: evict the project's code-graph rows, serialized through the index gate so
@@ -6432,7 +7097,7 @@ namespace MultiTerminal.MCPServer.Services
                 Terminal = deletedBy ?? "System",
                 Type = "project",
                 Action = "deleted",
-                Content = $"Deleted project: {projectName}",
+                Content = deleteTasks ? $"Deleted project: {projectName} and {tasksDeleted} of its tasks" : $"Deleted project: {projectName}",
                 RelatedId = projectId
             });
 
@@ -6524,6 +7189,46 @@ namespace MultiTerminal.MCPServer.Services
             RaiseSafe(ProjectsUpdated, projects);
         }
 
+        /// <summary>
+        /// Raises <see cref="ProjectsUpdated"/> for a project change written outside the broker: the project
+        /// settings form saves through <c>ProjectSettingsService</c> (ticket e20e2ce0), which writes the
+        /// project tables directly and then calls this so listeners refresh.
+        /// </summary>
+        public void NotifyProjectsChanged() => BroadcastProjectUpdate();
+
+        /// <summary>
+        /// The project settings form committed a new name and/or description to the project row itself
+        /// (ticket e20e2ce0), inside its own transaction. This brings the broker's cached project, the folder's
+        /// project.json and the activity feed in line with the STORED row. It writes nothing to the database,
+        /// so it can never put back an older name than the row holds. Does not broadcast (the caller notifies
+        /// once for the whole save). Returns false when the broker does not cache this project.
+        /// The activity entry describes what THIS save did (<paramref name="committedName"/>, null when it
+        /// changed only the description), not what the row holds when read: a rename that landed elsewhere
+        /// in between is adopted into the cache but not attributed to the settings form.
+        /// </summary>
+        public bool AdoptProjectNameFromDatabase(string projectId, string previousName, string committedName, string updatedBy)
+        {
+            if (string.IsNullOrWhiteSpace(projectId) || !_projects.ContainsKey(projectId))
+                return false;
+
+            RecacheProjectRowFromDb(projectId);
+            if (!_projects.TryGetValue(projectId, out var stored))
+                return false;
+
+            SyncProjectJsonNameAndDescription(projectId, stored.Name, stored.Description ?? string.Empty);
+            RecordActivity(new ActivityEvent
+            {
+                Terminal = updatedBy ?? "System",
+                Type = "project",
+                Action = "updated",
+                Content = committedName != null && !string.Equals(previousName, committedName, StringComparison.Ordinal)
+                    ? $"Renamed project: '{previousName}' -> '{committedName}'"
+                    : $"Updated project: {committedName ?? previousName}",
+                RelatedId = projectId
+            });
+            return true;
+        }
+
         // Project write path (P5 / 1df2a534) — same ordering rule as the task write path: clone → mutate
         // the clone → persist → swap into the cache ONLY on persist success, so a DB failure never leaves
         // the _projects cache ahead of the DB. Neither helper broadcasts (the caller decides). See the
@@ -6540,6 +7245,110 @@ namespace MultiTerminal.MCPServer.Services
             _projectDb.SaveProject(updated);   // persist FIRST — if this throws, the cache stays coherent
             _projects[projectId] = updated;    // swap into cache only after the DB write succeeded
             return updated;
+        }
+
+        // Best-effort: the database row is the record, so a file write failure is logged, not returned.
+        private void SyncProjectJsonNameAndDescription(string projectId, string name, string description)
+        {
+            if (ProjectService == null || (string.IsNullOrWhiteSpace(name) && description == null))
+                return;
+            if (!_projects.TryGetValue(projectId, out var cached) || string.IsNullOrEmpty(cached.Path))
+                return;
+
+            try
+            {
+                if (!ProjectService.UpdateProjectJsonNameAndDescription(cached.Path, projectId, name, description))
+                    LogInfo($"UpdateProject: no project.json for {projectId} at '{cached.Path}' (absent or another id); renamed in the database only");
+            }
+            catch (Exception ex)
+            {
+                LogError($"UpdateProject: project.json sync failed for {projectId} at '{cached.Path}': {ex.Message}");
+            }
+        }
+
+        // Write-path helper: undoes a create, ID-bound. Removes the row and cache entry with this id, and the
+        // folder's project.json only when it parses with this id (a file with another id, or one that does not
+        // parse, is left in place: the folder then reads as occupied, the safe direction). Called with the
+        // create lock held. Returns null on success, else what could not be removed.
+        private string RollBackCreatedProject(string projectId, string path)
+        {
+            var failures = new List<string>();
+            try
+            {
+                if (TestHookDeleteProjectRow != null)
+                    TestHookDeleteProjectRow(projectId);
+                else
+                    _projectDb.DeleteProject(projectId);
+                if (_projectDb.GetRichProject(projectId) != null)
+                    throw new InvalidOperationException("the row is still there after the delete");
+                _projects.TryRemove(projectId, out _);
+            }
+            catch (Exception ex)
+            {
+                // The row is the record. With it still present, removing project.json would leave a row
+                // whose folder no longer names it, so the file is left alone (Run 4 ordering).
+                LogError($"Project create rollback: removing row {projectId} failed: {ex.Message}");
+                return $"database row {projectId}: {ex.Message}";
+            }
+
+            string jsonError = DeleteProjectJsonIfOwned(projectId, path);
+            if (jsonError != null)
+                failures.Add(jsonError);
+
+            return failures.Count == 0 ? null : string.Join("; ", failures);
+        }
+
+        // Deletes <path>/.claude/project.json only when it parses with this id (a file with another id, or one
+        // that does not parse, is left: the folder then reads as occupied). Null on success or nothing to do.
+        private string DeleteProjectJsonIfOwned(string projectId, string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return null;
+            try
+            {
+                string json = System.IO.Path.Combine(path, ".claude", "project.json");
+                // CA3003: the create's own folder (from the create, the row it wrote, or the dialog that made it).
+#pragma warning disable CA3003
+                if (File.Exists(json) && ProjectService?.LoadProject(path)?.Id == projectId)
+                    File.Delete(json);
+#pragma warning restore CA3003
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException)
+            {
+                LogError($"Project create rollback: removing {path}/.claude/project.json failed: {ex.Message}");
+                return $"{path}\\.claude\\project.json: {ex.Message}";
+            }
+        }
+
+        // Named census bypass: seeds ONE row FROM the database into the cache (the single-row form of
+        // LoadPersistedProjects). Not a mutation.
+        private void CacheProjectRowFromDb(string projectId)
+        {
+            var row = _projectDb.GetAllProjects().FirstOrDefault(p => string.Equals(p.Id, projectId, StringComparison.Ordinal));
+            if (row != null)
+                _projects.TryAdd(row.Id, row);
+        }
+
+        // Named census bypass (ticket e20e2ce0): REPLACES one cached row with the database row, for a change the
+        // project settings form committed itself. Seeds FROM the database, like CacheProjectRowFromDb; not a
+        // mutation. A row that no longer exists leaves the cache as it was.
+        private void RecacheProjectRowFromDb(string projectId)
+        {
+            var row = _projectDb.GetAllProjects().FirstOrDefault(p => string.Equals(p.Id, projectId, StringComparison.Ordinal));
+            if (row != null)
+                _projects[row.Id] = row;
+        }
+
+        /// <summary>
+        /// After Move Project (ticket 6f879683) rewrote the project's row itself: re-reads the row into the
+        /// cache and tells every listener the projects changed. Seeds FROM the database; not a mutation.
+        /// </summary>
+        public void RefreshProjectAfterRelocation(string projectId)
+        {
+            if (string.IsNullOrWhiteSpace(projectId)) return;
+            RecacheProjectRowFromDb(projectId);
+            NotifyProjectsChanged();
         }
 
         private Project InsertProjectInternal(Project project)
@@ -7287,7 +8096,7 @@ namespace MultiTerminal.MCPServer.Services
         /// (task be599e08). Best-effort: the event is raised synchronously, but delivery/injection
         /// is the subscriber's responsibility — a missing terminal is a no-op, not an error here.
         /// </summary>
-        public (bool success, string error) RequestTerminalInject(string agentName, string sessionId, string text, string kind = "clear-trigger")
+        public (bool success, string error) RequestTerminalInject(string agentName, string sessionId, string text, string kind = "clear-trigger", bool continueAfterCompact = false, string continueAfterClear = null)
         {
             if (string.IsNullOrWhiteSpace(agentName))
                 return (false, "agentName is required");
@@ -7299,7 +8108,61 @@ namespace MultiTerminal.MCPServer.Services
                 AgentName = agentName,
                 SessionId = sessionId,
                 Text = text,
-                Kind = string.IsNullOrEmpty(kind) ? "clear-trigger" : kind
+                Kind = string.IsNullOrEmpty(kind) ? "clear-trigger" : kind,
+                ContinueAfterCompact = continueAfterCompact,
+                ContinueAfterClear = continueAfterClear
+            });
+
+            return (true, null);
+        }
+
+        /// <summary>
+        /// The plugin's PreCompact hook reports that a compaction is starting in <paramref name="agentName"/>'s
+        /// pane <paramref name="docId"/>, with Claude Code's <paramref name="trigger"/> ("manual" or "auto")
+        /// (ticket c0ebcfd4). SessionStart(compact) does not say which, and only a manual compaction may
+        /// claim the pane's armed continue request. Raises <see cref="TerminalInjectRequested"/> with Kind
+        /// <c>"compact-starting"</c> and the trigger in <see cref="TerminalInjectEventArgs.Text"/>.
+        /// </summary>
+        public (bool success, string error) RequestCompactStarting(string agentName, string docId, string trigger)
+        {
+            if (string.IsNullOrWhiteSpace(agentName))
+                return (false, "agentName is required");
+            if (string.IsNullOrWhiteSpace(docId))
+                return (false, "docId is required");
+            if (!string.Equals(trigger, "manual", StringComparison.Ordinal) && !string.Equals(trigger, "auto", StringComparison.Ordinal))
+                return (false, "trigger must be 'manual' or 'auto'");
+
+            RaiseSafe(TerminalInjectRequested, new TerminalInjectEventArgs
+            {
+                AgentName = agentName,
+                DocId = docId,
+                Text = trigger,
+                Kind = "compact-starting"
+            });
+
+            return (true, null);
+        }
+
+        /// <summary>
+        /// The plugin's SessionStart(compact) hook reports that <paramref name="agentName"/>'s pane
+        /// <paramref name="docId"/> finished compacting (ticket c0ebcfd4). Raises
+        /// <see cref="TerminalInjectRequested"/> with Kind <c>"compact-continue"</c>; MainForm types a
+        /// continue prompt only if that exact pane armed one when it submitted an agent-requested
+        /// <c>/compact</c>, so a compaction nobody asked MT to follow up is a no-op.
+        /// </summary>
+        public (bool success, string error) RequestCompactContinue(string agentName, string sessionId, string docId)
+        {
+            if (string.IsNullOrWhiteSpace(agentName))
+                return (false, "agentName is required");
+            if (string.IsNullOrWhiteSpace(docId))
+                return (false, "docId is required");
+
+            RaiseSafe(TerminalInjectRequested, new TerminalInjectEventArgs
+            {
+                AgentName = agentName,
+                SessionId = sessionId,
+                DocId = docId,
+                Kind = "compact-continue"
             });
 
             return (true, null);
@@ -7984,6 +8847,8 @@ namespace MultiTerminal.MCPServer.Services
             if (_isDisposed) return;
             if (disposing)
             {
+                // The only ClearAll caller: a disposed broker's terminals are gone (ticket 0ff1b520, item 14).
+                MessagingCredentials.ClearAll();
                 _taskDb?.Dispose();
                 _projectDb?.Dispose();
                 _messageQueueDb?.Dispose();
@@ -8038,8 +8903,28 @@ namespace MultiTerminal.MCPServer.Services
         /// presses Enter as a normal prompt submission via the terminal's
         /// InjectInputAsync — used by the self-clear MCP tool to submit "/clear"
         /// (task 1d6e599d). Null/empty is treated as "clear-trigger" for back-compat.
+        /// <c>"compact-starting"</c> (ticket c0ebcfd4): a compaction is starting in pane <see cref="DocId"/>;
+        /// <see cref="Text"/> is its trigger, "manual" or "auto".
+        /// <c>"compact-continue"</c> (ticket c0ebcfd4): a compaction finished in pane <see cref="DocId"/>;
+        /// type the continue prompt if that pane armed one.
         /// </summary>
         public string Kind { get; set; }
+
+        /// <summary>
+        /// Kind <c>"submit"</c> only: this submission is an agent-requested <c>/compact</c>, so arm the
+        /// pane to continue once the compaction finishes (ticket c0ebcfd4).
+        /// </summary>
+        public bool ContinueAfterCompact { get; set; }
+
+        /// <summary>
+        /// Kind <c>"submit"</c> with <see cref="Text"/> <c>/clear</c> only: what <c>clear_my_context</c> was asked to
+        /// carry into the fresh session (<c>continueWith</c>, ticket cc2e51ff). The pane holds it and adds it to the
+        /// prompt typed after the clear. Null for none.
+        /// </summary>
+        public string ContinueAfterClear { get; set; }
+
+        /// <summary>Kinds <c>"compact-starting"</c> and <c>"compact-continue"</c>: the pane (MULTITERMINAL_DOC_ID) that is compacting.</summary>
+        public string DocId { get; set; }
     }
 
     /// <summary>

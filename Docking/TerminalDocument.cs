@@ -78,8 +78,11 @@ namespace MultiTerminal.Docking
         // adopt+promote an "Unassigned" placeholder. A foreign process that leaked only the
         // docId (env inheritance, task ab50355f residual) never learns this nonce, so it can no
         // longer claim the identity and lock out the real owner. Fresh per instance (incl.
-        // restore/re-adopt), so it tracks this terminal's own launch — same lifetime as _docId.
-        private readonly string _launchNonce = Guid.NewGuid().ToString("N");
+        // restore/re-adopt), and since task 19a26090 fresh per LAUNCH too: RotateLaunchNonce
+        // replaces it whenever a launch ends, so a process left over from an earlier launch in
+        // this reused pane no longer holds proof. The nonce and its rotation live in
+        // PaneLaunchLifecycle so they are unit-testable (task 5e1dea4c).
+        private readonly PaneLaunchLifecycle _launch = new PaneLaunchLifecycle();
 
         // Wall-clock (Unix ms) this TerminalDocument instance was constructed. Used as
         // the freshness floor for the statusline name-glob fallback (task 1ba59334): a
@@ -100,6 +103,48 @@ namespace MultiTerminal.Docking
         // Token meter (task f2702f69): last session this terminal fed, so the shared singleton meter
         // can drop the session's accumulated state (accumulator + all file-tail offsets) on close.
         private string _lastTokenSessionId;
+
+        // The Claude session running in this pane NOW (task ec2ed636). Deliberately separate from
+        // _lastTokenSessionId, which outlives the process on purpose (it is the key the token meter
+        // forgets on rollover/close). This one is cleared at every launch boundary; see
+        // ClaudeSessionTracker for the fencing that keeps a late poll tick from resurrecting it.
+        private readonly ClaudeSessionTracker _claudeSession = new ClaudeSessionTracker();
+
+        /// <summary>
+        /// The session id of the Claude process currently running in this pane, or <c>null</c> when
+        /// none is (start screen, stopped, exited) or the id has not been learned yet (task ec2ed636).
+        /// Learned from this pane's own statusline file, written by the CURRENT launch; cleared when a
+        /// launch starts, when the process exits, on Home, and on dispose.
+        ///
+        /// <para>Gaps, both in the "not learned" direction: the first ~1-3s after launch, and a Claude
+        /// whose project-level statusLine setting bypasses MT's statusline script, which then never
+        /// reports a session id at all. A caller using this to avoid offering a running session must
+        /// treat <c>null</c> on a started pane (<see cref="IsTerminalStarted"/>) as "unknown", not
+        /// "no session". In the other direction, a plain shell (no launch command) where the user ran
+        /// and then quit <c>claude</c> keeps the id until the shell itself exits.</para>
+        ///
+        /// <para>Safe to read from any thread; MainForm reads it on the UI thread.</para>
+        /// </summary>
+        public string CurrentClaudeSessionId => _claudeSession.SessionId;
+
+        /// <summary>
+        /// The session this pane's current launch was started to resume (<c>--resume</c>), until the
+        /// launch ends or the pane reports a different session (pipeline Run 1). The launch prompt
+        /// treats it as live, so a second resume of the same old session cannot be offered in the
+        /// seconds before <see cref="CurrentClaudeSessionId"/> is learned.
+        /// </summary>
+        public string PendingResumeSessionId => _claudeSession.PendingResumeSessionId;
+
+        /// <summary>
+        /// When this pane's current launch started (UTC), or <c>null</c> when no launch is running
+        /// (task ec2ed636). The launch prompt uses it for a started pane whose
+        /// <see cref="CurrentClaudeSessionId"/> is still null: only a session written since this time
+        /// can be the one that pane holds.
+        /// </summary>
+        public DateTime? ClaudeLaunchStartedUtc =>
+            _claudeSession.ActiveLaunchStartedMs is long ms
+                ? DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime
+                : (DateTime?)null;
 
         // Diff popup saved bounds and zoom (persisted across sessions)
         private static Rectangle? _diffPopupBounds;
@@ -123,7 +168,31 @@ namespace MultiTerminal.Docking
         /// Empty is never produced here (always a fresh GUID), but downstream gates fail-open on
         /// an empty seed so session-restore / legacy / non-lockstep-deploy paths keep working.
         /// </summary>
-        public string LaunchNonce => _launchNonce;
+        public string LaunchNonce => _launch.LaunchNonce;
+
+        /// <summary>
+        /// Retires this pane's launch nonce and mints a new one. Called when a launch ENDS — the
+        /// child exited, the pane went home, or "Launch as…" is about to replace it — so the nonce
+        /// proves the CURRENT launch rather than any launch this pane has ever hosted (task
+        /// 19a26090, pipeline Run 1: Codex security-auditor and cross-model adversary, the same
+        /// HIGH found independently).
+        ///
+        /// <para>Why it matters now: a registration presenting this pane's docId and nonce is
+        /// trusted to REPLACE the pane's identity (<see cref="TerminalRegistrationBinder"/>). With a
+        /// pane-lifetime nonce, a delayed or leftover process from launch A could overwrite launch
+        /// B's identity and put A's status, task and folder back on B's header — the defect this
+        /// ticket exists to remove.</para>
+        ///
+        /// <para>Never call it between pre-registration and <see cref="StartTerminal"/>: the broker
+        /// row is seeded with the nonce at pre-registration and the child receives it at start, and
+        /// they must be the same value. Rotating at the END of a launch keeps both inside one
+        /// launch by construction.</para>
+        /// </summary>
+        internal void RotateLaunchNonce()
+        {
+            _launch.EndLaunch();
+            _debugLogService?.Trace("TerminalDocument", $"DocId='{_docId}' launch nonce rotated (launch ended; task 19a26090).");
+        }
 
         /// <summary>
         /// The broker-confirmed, stable agent identity for this terminal (set once via
@@ -155,6 +224,38 @@ namespace MultiTerminal.Docking
         public bool IsRendererReady => _terminal?.IsRendererReady ?? false;
 
         /// <summary>
+        /// True when this terminal's current launch is a quiet start (GitHub #34, task e0fa9d90).
+        /// MainForm.OnClaudeCodeDetected reads it to skip typing "initializing...".
+        /// </summary>
+        public bool IsQuietStart => _terminal?.QuietStart ?? false;
+
+        /// <summary>The project id this pane was last launched with (null for a non-project launch).
+        /// Read by "Launch as..." to keep the pane's Quiet start setting (GitHub #34).</summary>
+        public string LaunchProjectId => _launchProjectId;
+
+        /// <summary>The role this pane's current launch was given (PM, helper or none). Read by the
+        /// "project already open" question (GitHub #95), which counts only the Owner's own PM panes.</summary>
+        internal MultiTerminal.Terminal.TerminalRole LaunchRole => _terminalRole;
+
+        /// <summary>The name of the Claude profile this pane was last launched under (ticket c8ee0eec);
+        /// null for Default or a pane that has not launched. Read when a launch lands in a folder no
+        /// project owns: by "Launch as..." (the pane keeps its profile) and for a helper this pane spawns
+        /// (the helper inherits it). A folder that belongs to a project always takes that project's
+        /// profile instead. Held in memory only: a restored pane comes back on the start screen.</summary>
+        public string LaunchClaudeProfileName => _launchClaudeProfile?.ProfileName;
+
+        /// <summary>
+        /// The same fact as <see cref="LaunchClaudeProfileName"/>, able to tell "launched under Default"
+        /// (an instance whose name is null) from "has not launched, or its launch was refused" (null).
+        /// Session-data readers and writers need that difference (ticket c8ee0eec item 33): a launched
+        /// pane's data is under ITS profile, and only a pane with no launch is decided by folder.
+        /// One immutable reference replaced whole, so it can be read from any thread.
+        /// </summary>
+        internal MultiTerminal.Services.ClaudePaneProfile LaunchClaudeProfile => _launchClaudeProfile;
+
+        private volatile MultiTerminal.Services.ClaudePaneProfile _launchClaudeProfile;
+
+        /// <summary>
         /// Event fired when the terminal process exits.
         /// </summary>
         public event EventHandler TerminalExited;
@@ -173,6 +274,91 @@ namespace MultiTerminal.Docking
         /// Event fired when the terminal is fully initialized and ready.
         /// </summary>
         public event EventHandler TerminalReady;
+
+        /// <summary>
+        /// Event fired when a launch was refused over its Claude profile after <see cref="StartTerminal"/>
+        /// was called (ticket c8ee0eec). <see cref="TerminalReady"/> is not raised for that launch. By
+        /// the time this fires the pane is back on its start screen and <see cref="TerminalExited"/> has
+        /// been raised, which is what makes MainForm release the launch's registration.
+        /// </summary>
+        public event EventHandler TerminalStartFailed;
+
+        /// <summary>
+        /// Raised once per launch by <see cref="StartTerminal"/> (task 7d20e94c item 1), which every pane
+        /// launch goes through. Raised only after <c>_terminal.Start</c> returned: a Start that throws
+        /// releases the launch and raises nothing. Returning is NOT proof a process runs:
+        /// <c>TerminalControl</c> catches its own start failures, so a launch refused over its
+        /// Claude profile is followed by <see cref="TerminalExited"/> and <see cref="TerminalStartFailed"/>.
+        /// Raised synchronously on the thread that called StartTerminal (the UI thread for every current
+        /// caller), after the launch identity was adopted. A throwing subscriber is logged and swallowed,
+        /// so it cannot fail a launch that has already started. The same args stay readable as
+        /// <see cref="LastLaunchArgs"/>.
+        /// </summary>
+        public event EventHandler<PaneLaunchBeganEventArgs> LaunchBegan;
+
+        /// <summary>
+        /// Raised when <see cref="CurrentClaudeSessionId"/> changes to a new non-null id (task 7d20e94c
+        /// item 1): the first adoption of each launch, and each later different id (a fork, <c>/clear</c>,
+        /// a switched session). Not raised for the statusline re-reporting the same id, nor when the id is
+        /// cleared (launch end). The statusline poll adopts on a thread-pool timer; the event is POSTED to
+        /// the UI thread with BeginInvoke (the doc's convention for timer-originated work), in adoption
+        /// order. Because it is posted, the session may already have ended or changed again by delivery;
+        /// a subscriber that needs liveness re-reads <see cref="CurrentClaudeSessionId"/>.
+        /// </summary>
+        public event EventHandler<ClaudeSessionAdoptedEventArgs> ClaudeSessionAdopted;
+
+        /// <summary>
+        /// Raised by the tab menu's Close All Tabs and Close all but this with the panes to close, in tab
+        /// order (task 7d20e94c item 8 review fix). The subscriber (MainForm) closes them, PMs before their
+        /// helpers and stopping at a cancelled close; with no subscriber the pane closes them in order.
+        /// </summary>
+        public event EventHandler<PaneBatchCloseRequestedEventArgs> BatchCloseRequested;
+
+        /// <summary>
+        /// The args of this pane's most recent <see cref="LaunchBegan"/>, or <c>null</c> before its first
+        /// launch. Not cleared when the launch ends, so it describes the LAST launch, not a running one.
+        /// </summary>
+        public PaneLaunchBeganEventArgs LastLaunchArgs { get; private set; }
+
+        private void RaiseLaunchBegan(PaneLaunchBeganEventArgs args)
+        {
+            try
+            {
+                LaunchBegan?.Invoke(this, args);
+            }
+            catch (Exception ex)
+            {
+                _debugLogService?.Error("TerminalDocument", $"LaunchBegan subscriber threw for DocId='{_docId}': {ex.Message}");
+            }
+        }
+
+        /// <summary>Posts <see cref="ClaudeSessionAdopted"/> to the UI thread from the statusline poll.</summary>
+        private void PostClaudeSessionAdopted(string sessionId, string previousSessionId, long launchGeneration)
+        {
+            var args = new ClaudeSessionAdoptedEventArgs(_docId, sessionId, previousSessionId, launchGeneration);
+            _debugLogService?.Info("TerminalDocument", $"DocId='{_docId}' Claude session '{previousSessionId ?? ""}' → '{sessionId}' (task 7d20e94c).");
+            try
+            {
+                if (!IsHandleCreated || IsDisposed) return;
+                BeginInvoke(new Action(() =>
+                {
+                    if (IsDisposed) return;
+                    try
+                    {
+                        ClaudeSessionAdopted?.Invoke(this, args);
+                    }
+                    catch (Exception ex)
+                    {
+                        _debugLogService?.Error("TerminalDocument", $"ClaudeSessionAdopted subscriber threw for DocId='{_docId}': {ex.Message}");
+                    }
+                }));
+            }
+            catch (Exception ex) when (ex is InvalidOperationException || ex is ObjectDisposedException)
+            {
+                // The handle went away between the check and the post: the pane is closing.
+                _debugLogService?.Warning("TerminalDocument", $"ClaudeSessionAdopted not posted for DocId='{_docId}': {ex.Message}");
+            }
+        }
 
         /// <summary>
         /// Event fired when project.json is created or modified in the terminal's working directory.
@@ -213,7 +399,7 @@ namespace MultiTerminal.Docking
 
         /// <summary>
         /// Forwarded from StartScreenControl: user clicked "New Project".
-        /// MainForm opens the EditProjectDialog.
+        /// MainForm opens the New Project dialog (NewProjectWpfDialog).
         /// </summary>
         public event EventHandler StartScreenNewProjectRequested;
 
@@ -231,9 +417,49 @@ namespace MultiTerminal.Docking
         public event EventHandler<string> StartScreenProjectDeleteRequested;
 
         /// <summary>
+        /// The project settings gear was clicked (ticket e20e2ce0), on this pane's status bar or on a Home
+        /// card / Browse All row of its start screen. Carries the project id; MainForm opens the form.
+        /// </summary>
+        public event EventHandler<string> ProjectSettingsRequested;
+
+        /// <summary>
+        /// A link on the header's GitHub band was clicked (task e4924065): which page ("repo", "issues"
+        /// or "pulls") of which project's repo. MainForm builds the URL and opens the browser. The
+        /// failure link (task 81d0e597) sends "accounts" or "project" instead, and MainForm opens that form.
+        /// </summary>
+        public event EventHandler<GitHubLinkRequestedEventArgs> GitHubLinkRequested;
+
+        /// <summary>
+        /// <see cref="SettingsProjectId"/> took a new value (task e4924065), so MainForm can show that
+        /// project's GitHub band. Carries the new id, null when the pane left every project.
+        /// </summary>
+        public event EventHandler<string> SettingsProjectChanged;
+
+        /// <summary>Shows or hides the header's GitHub band (task e4924065). A null band or repo hides it.</summary>
+        public void SetGitHubBand(Services.GitHubHeader header) => _statusBar?.SetGitHub(header);
+
+        /// <summary>Ticket b3590495: shows the session's open subagents in the header ("null" hides them).</summary>
+        internal void SetSubagentsInHeader(string wireJson) => _statusBar?.SetSubagents(wireJson);
+
+        /// <summary>
+        /// Ticket 37edc158: pushes the pane's launch profile to the header, which shows it only when it is
+        /// not Default. The renderer remembers the value and replays it when its page loads, so a launch
+        /// that begins before the header page is ready is not lost.
+        /// </summary>
+        private void ShowClaudeProfileInHeader() =>
+            _statusBar?.SetClaudeProfile(Services.PaneProfileBadge.For(_launchClaudeProfile?.ProfileName, Services.ClaudeProfileResolver.CurrentContext()));
+
+        /// <summary>
+        /// The project the status bar's gear opens: the registered project containing the pane's folder,
+        /// else the project it was launched for. Null when neither exists, and the gear is then disabled.
+        /// </summary>
+        public string SettingsProjectId { get; private set; }
+
+        /// <summary>
         /// Function to retrieve available identity names for the "Launch as..." menu.
         /// Set by MainForm to provide identity list.
         /// </summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public Func<string[]> GetAvailableIdentities { get; set; }
 
         // Split ratios for splitter containers (global, applied from settings)
@@ -349,6 +575,7 @@ namespace MultiTerminal.Docking
         /// Gets or sets the pending working directory for session restore.
         /// Set this before the terminal is started during layout restoration.
         /// </summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public string PendingWorkingDirectory
         {
             get => _pendingWorkingDirectory;
@@ -373,6 +600,7 @@ namespace MultiTerminal.Docking
         /// Gets or sets a custom user-defined title for the tab.
         /// When set, this overrides the automatic title from the working directory.
         /// </summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public string CustomTitle
         {
             get => _customTitle;
@@ -449,6 +677,38 @@ namespace MultiTerminal.Docking
         }
 
         /// <summary>
+        /// Makes <paramref name="agentName"/> this pane's identity for the launch now running in it,
+        /// replacing any earlier one (task 19a26090). Unlike <see cref="PromoteOriginalAgentName"/>
+        /// this is not first-wins, so it may only be called by sources that speak for THIS launch:
+        /// <see cref="StartTerminal"/>, and a registration that proved it is this pane's child by
+        /// echoing its docId and launch nonce (<see cref="TerminalRegistrationBinder"/>).
+        ///
+        /// <para>First-wins was right within one launch and wrong across launches. A pane is reused —
+        /// returned to the start screen and relaunched as another agent — and first-wins kept the
+        /// previous agent's name forever, so the header read that agent's statusline file. The
+        /// 2026-10-01 incident added a worse variant: a registration bound a pane to the wrong name,
+        /// and that pane's own StartTerminal, which knew the right one, was silently ignored.</para>
+        ///
+        /// <para>A null, empty or "Unassigned" name clears the identity, so the real registration that
+        /// follows a placeholder launch can promote into it instead of inheriting the last agent.</para>
+        /// </summary>
+        internal void AdoptLaunchIdentity(string agentName)
+        {
+            string next = string.IsNullOrEmpty(agentName) || TerminalRegistrationBinder.IsUnassigned(agentName)
+                ? null
+                : agentName;
+            if (string.Equals(next, _originalAgentName, StringComparison.Ordinal)) return;
+
+            string previous = _originalAgentName;
+            _originalAgentName = next;
+            // Same publication order as PromoteOriginalAgentName: cache cleared, then the generation
+            // bumped, so an in-flight tick that read the previous identity's file drops its payload.
+            _lastStatusLineContent = null;
+            System.Threading.Interlocked.Increment(ref _statusLineIdentityGen);
+            _debugLogService?.Info("TerminalDocument", $"DocId='{_docId}' launch identity '{previous ?? ""}' → '{next ?? ""}' (task 19a26090).");
+        }
+
+        /// <summary>
         /// The identity used for statusline file lookup: the broker-confirmed stable agent
         /// name once promoted, else the displayed title (restored tabs pre-promotion). Kept
         /// separate from <see cref="CustomTitle"/> so a cosmetic tab rename can never
@@ -467,16 +727,53 @@ namespace MultiTerminal.Docking
         /// those are the identity <c>MainForm</c> matches terminals by and the statusline reads files by
         /// (ab50355f). The role suffix takes the same display-only path the project name already took.</para>
         ///
+        /// <para>The "Unassigned" placeholder (a project with no team lead) is dropped when there is a
+        /// project to show, so the tab reads <c>Project</c> rather than <c>Unassigned - Project</c>
+        /// (GH #26). With no project it stays, since it is then the only text the tab has.</para>
+        ///
+        /// <para>A no-lead project now launches under the project name itself ("TestB", "TestB-2", task
+        /// 6a8d029f), so when the agent name IS that project identity the project part is dropped too:
+        /// the tab reads <c>TestB-2</c>, not <c>TestB-2 - TestB</c>.</para>
+        ///
         /// <para>Pure and static so the composition is testable without a WinForms document.</para>
         /// </summary>
         internal static string ComposeTabTitle(string agentName, string projectName, MultiTerminal.Terminal.TerminalRole role)
         {
-            var title = !string.IsNullOrEmpty(projectName)
-                ? $"{agentName} - {projectName}"
-                : agentName;
+            bool isPlaceholder = string.Equals(agentName, "Unassigned", StringComparison.OrdinalIgnoreCase);
+            var title = string.IsNullOrEmpty(projectName)
+                ? agentName
+                : isPlaceholder
+                    ? projectName
+                    : MultiTerminal.Services.ProjectLaunchIdentity.IsProjectIdentity(agentName, projectName)
+                        ? agentName
+                        : $"{agentName} - {projectName}";
 
             return title + MultiTerminal.Terminal.TerminalRoles.TabSuffix(role);
         }
+
+        /// <summary>
+        /// Finds the terminal an agent NAME refers to: the doc whose broker-confirmed
+        /// <see cref="OriginalAgentName"/> matches first (survives a cosmetic tab rename), else the doc
+        /// whose <see cref="CustomTitle"/> matches (restored or not-yet-promoted terminals).
+        ///
+        /// <para>The displayed title (Text/TabText) is deliberately not an input. Since GH #26 a project
+        /// with no team lead shows just "Proj", so an agent named like a project would match that
+        /// placeholder tab, and chat injection would type into the wrong session (158d60ac). Before that,
+        /// a renamed tab or a console title could match in the same way.</para>
+        ///
+        /// <para>Generic over the document so it is testable without constructing a WinForms terminal.</para>
+        /// </summary>
+        internal static T FindByIdentity<T>(IEnumerable<T> docs, string name, Func<T, string> originalAgentName, Func<T, string> customTitle)
+            where T : class
+        {
+            if (string.IsNullOrEmpty(name) || docs == null) return null;
+            var list = docs as IList<T> ?? docs.ToList();
+            return list.FirstOrDefault(d => string.Equals(originalAgentName(d), name, StringComparison.OrdinalIgnoreCase))
+                ?? list.FirstOrDefault(d => string.Equals(customTitle(d), name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        internal static TerminalDocument FindByIdentity(IEnumerable<TerminalDocument> docs, string name) =>
+            FindByIdentity(docs, name, d => d.OriginalAgentName, d => d.CustomTitle);
 
         private void UpdateTabTitle()
         {
@@ -573,6 +870,14 @@ namespace MultiTerminal.Docking
             // DIAGNOSTIC (task d14048ef): tag this renderer with its owning doc identity so statusline
             // traces can be matched to the visible instance vs a duplicate/ghost one.
             _statusBar.SetOwnerTag($"Inst{InstanceId}/Doc{_docId}");
+            // Ticket c72ec2af: a saved height too short for the GitHub row grows to fit it. This pane
+            // only, and not saved: the saved height changes only when the Owner drags the splitter.
+            _statusBar.NeededHeightReported += (s, needed) =>
+            {
+                if (_statusBar == null || _statusBar.IsDisposed) return;
+                if (Services.StatusBarFit.GrowTo(_statusBar.Height, needed) is int grow)
+                    _statusBar.Height = grow;
+            };
             _statusBar.Ready += (s, e) =>
             {
                 // Only update status bar if we have a name and broker set
@@ -612,6 +917,16 @@ namespace MultiTerminal.Docking
                 }
             };
             _statusBar.HomeRequested += (s, e) => ReturnToStartScreen();
+            _statusBar.ProjectSettingsRequested += (s, e) =>
+            {
+                if (!string.IsNullOrEmpty(SettingsProjectId))
+                    ProjectSettingsRequested?.Invoke(this, SettingsProjectId);
+            };
+            _statusBar.GitHubOpenRequested += (s, request) =>
+            {
+                if (!string.IsNullOrEmpty(SettingsProjectId))
+                    GitHubLinkRequested?.Invoke(this, new GitHubLinkRequestedEventArgs(SettingsProjectId, request.Target, request.Repo));
+            };
             _statusBar.OpenFolderRequested += OnOpenFolderRequested;
             _statusBar.HudToggleRequested += (s, e) =>
             {
@@ -629,7 +944,9 @@ namespace MultiTerminal.Docking
             _terminal.TitleChanged += OnTerminalTitleChanged;
             _terminal.ProcessExited += OnTerminalProcessExited;
             _terminal.ContextMenuRequested += OnTerminalContextMenuRequested;
+            _terminal.ContextMenuDismissRequested += OnTerminalContextMenuDismissRequested;
             _terminal.Ready += (s, e) => TerminalReady?.Invoke(this, EventArgs.Empty);
+            _terminal.StartFailed += OnTerminalStartFailed;
             _terminal.RendererReady += (s, e) => RendererReady?.Invoke(this, EventArgs.Empty);
             _terminal.ClaudeCodeDetected += (s, e) => ClaudeCodeDetected?.Invoke(this, EventArgs.Empty);
             _terminal.TerminalClicked += (s, args) =>
@@ -685,7 +1002,11 @@ namespace MultiTerminal.Docking
             // Add permanent HUD tabs (Tasks is already tab 0). The dashboard pane is
             // titled "Activities" (Owner request d788da4b) - its tab ID stays
             // "__dashboard__" so SwitchToTabById deep-links keep working.
+            // Both session-reading tabs belong to THIS terminal, so they read under the profile this
+            // pane was launched under (ticket c8ee0eec item 33). A live closure, not a value: the
+            // profile is set at each launch, long after these tabs are built.
             _hudDashboard = new HudDashboardRenderer();
+            _hudDashboard.SetPaneProfileSource(() => LaunchClaudeProfile);
             _hudTabContainer.AddPermanentTab("__dashboard__", "\u26a1 Activities", _hudDashboard);
 
             _hudNotes = new HudNotesRenderer();
@@ -695,6 +1016,7 @@ namespace MultiTerminal.Docking
             _hudTabContainer.AddPermanentTab("__knowledge__", "\ud83d\udcda Knowledge", _hudKnowledge);
 
             _hudSessions = new HudSessionsRenderer();
+            _hudSessions.SetPaneProfileSource(() => LaunchClaudeProfile);
             _hudTabContainer.AddPermanentTab("__sessions__", "\ud83d\udd52 Sessions", _hudSessions);
 
             // \ud83d\udd00 Git \u2014 per-project read-only git tab. Lives after Tasks per the
@@ -941,6 +1263,7 @@ namespace MultiTerminal.Docking
             _startScreen.NewProjectRequested += (s, e) => StartScreenNewProjectRequested?.Invoke(this, e);
             _startScreen.JustClaudeRequested += (s, e) => StartScreenJustClaudeRequested?.Invoke(this, e);
             _startScreen.ProjectDeleteRequested += (s, id) => StartScreenProjectDeleteRequested?.Invoke(this, id);
+            _startScreen.ProjectSettingsRequested += (s, id) => ProjectSettingsRequested?.Invoke(this, id);
             Controls.Add(_startScreen);
             _startScreen.BringToFront();
             _isStartScreenVisible = true;
@@ -951,9 +1274,13 @@ namespace MultiTerminal.Docking
             CloseButtonVisible = true;
             ShowHint = DockState.Document;
 
-            // Reserve space for focus border (always 2px padding, color toggles)
+            // Reserve space for focus border (always 2px padding; OnPaint draws it)
             Padding = new Padding(2);
-            BackColor = Color.FromArgb(30, 30, 30);
+            BackColor = Color.FromArgb(30, 30, 30); // placeholder until SetTheme applies the theme
+            ResizeRedraw = true;
+
+            // Tabs show icons (task 51a8a17b): a blank one until the agent needs the Owner.
+            Icon = Services.PaneAttention.TabIcon(Services.PaneAttentionLevel.None, true);
 
             // Initialize tab header context menu
             InitializeTabContextMenu();
@@ -1196,24 +1523,29 @@ namespace MultiTerminal.Docking
         {
             if (DockPanel == null) return;
 
-            var docsToClose = DockPanel.Documents
+            CloseBatch(DockPanel.Documents
                 .OfType<TerminalDocument>()
-                .ToList();
-
-            foreach (var doc in docsToClose)
-            {
-                doc.Close();
-            }
+                .ToList());
         }
 
         private void CloseAllButThis()
         {
             if (DockPanel == null) return;
 
-            var docsToClose = DockPanel.Documents
+            CloseBatch(DockPanel.Documents
                 .OfType<TerminalDocument>()
                 .Where(doc => doc != this)
-                .ToList();
+                .ToList());
+        }
+
+        private void CloseBatch(List<TerminalDocument> docsToClose)
+        {
+            var handler = BatchCloseRequested;
+            if (handler != null)
+            {
+                handler(this, new PaneBatchCloseRequestedEventArgs(docsToClose));
+                return;
+            }
 
             foreach (var doc in docsToClose)
             {
@@ -1249,8 +1581,18 @@ namespace MultiTerminal.Docking
         /// <param name="isTeamLead">Whether this terminal is a team lead (sets MULTITERMINAL_TEAM_LEAD env var)</param>
         /// <param name="gatewayProfile">MCP Gateway profile name (sets MCP_GATEWAY_PROFILE env var)</param>
         /// <param name="taskWorktreePath">Per-task worktree path resolved from the active task (sets MULTITERMINAL_TASK_WORKTREE env var). Empty when no task worktree is in play.</param>
-        public void StartTerminal(string workingDirectory = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null)
+        /// <param name="quietStartProjectId">The project whose Quiet start setting applies when <paramref name="projectId"/> is null (GitHub #34). Used by "Launch as...", which is not a project launch and must not get a project's role or env, but still opens in a quiet project. Ignored when projectId is set.</param>
+        /// <param name="claudeProfile">The Claude Code config profile this launch runs under (ticket c8ee0eec), already resolved with <see cref="ClaudeProfileResolver"/>. Null means Default.</param>
+        /// <param name="resumeSessionId">The Claude session this launch resumes (task ec2ed636), reserved for the pane from the first instant; null for a new session.</param>
+        /// <param name="launchKind">The <see cref="PaneLaunchKind"/> of this launch, for the launch record, when the caller knows it (pipeline Run 1, task 7d20e94c). Null derives it from <paramref name="autoRunCommand"/>.</param>
+        /// <param name="launchQuietStart">Quiet start whatever the project says ("Just Claude", ticket ae3d0193). A helper is still never quiet.</param>
+        /// <param name="subagentModel">The model for CLAUDE_CODE_SUBAGENT_MODEL (ticket b0d2f090), from <see cref="MultiTerminal.Services.ClaudeModelLaunchPolicy"/>; null sets none. Reset on every launch.</param>
+        public void StartTerminal(string workingDirectory = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string quietStartProjectId = null, MultiTerminal.Models.ClaudeProfile claudeProfile = null, string resumeSessionId = null, string launchKind = null, bool launchQuietStart = false, string subagentModel = null)
         {
+            // Per launch, like the role below: a reused pane must not keep the last launch's profile.
+            _launchClaudeProfile = new MultiTerminal.Services.ClaudePaneProfile(
+                claudeProfile == null || claudeProfile.IsDefault ? null : claudeProfile.Name);
+            ShowClaudeProfileInHeader();
             _debugLogService?.Info("TerminalDocument.StartTerminal", $"===== START =====");
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"workingDirectory: '{workingDirectory ?? "null"}'");
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"terminalName: '{terminalName ?? "null"}'");
@@ -1259,6 +1601,7 @@ namespace MultiTerminal.Docking
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"projectId: '{projectId ?? "null"}'");
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"isTeamLead: '{isTeamLead}'");
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"_docId: '{_docId}'");
+            _debugLogService?.Trace("TerminalDocument.StartTerminal", $"claudeProfile: '{claudeProfile?.Name ?? MultiTerminal.Models.ClaudeProfile.DefaultName}'");
 
             // The tab's role label, from the SAME resolver that decides MULTITERMINAL_PROJECT_PM for this
             // launch (task ad7f6721) — so a tab can never advertise a role the session-start hook withheld.
@@ -1284,6 +1627,22 @@ namespace MultiTerminal.Docking
             _startingWorkingDirectory = workingDirectory;
             ToolTipText = workingDirectory;
             _isTerminalStarted = true;
+
+            // A new launch: whatever Claude ran here before has been stopped ("Launch as..." stops it
+            // first; every other caller starts from the start screen). Forget its session id, and
+            // stamp the launch time so a statusline file the previous process wrote is not adopted
+            // as this launch's (task ec2ed636). Before WriteFallbackStatusline below, which carries
+            // no session id and so cannot be adopted anyway.
+            // A resume reserves its session id in the same step (pipeline Run 1), so the pane counts as
+            // holding it from the first instant (see PendingResumeSessionId).
+            _claudeSession.BeginLaunch(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), resumeSessionId);
+            // The tracker's normalised form (trimmed, blank => null), captured before any statusline tick
+            // could drop it, for LaunchBegan below (task 7d20e94c item 1).
+            string launchResumeSessionId = _claudeSession.PendingResumeSessionId;
+            // This launch's generation (pipeline Run 1): BeginLaunch just set it, and only the next
+            // BeginLaunch/EndLaunch changes it. ClaudeSessionAdopted carries the generation it adopted
+            // under, so a late adoption of an earlier launch can be told apart.
+            long launchGeneration = _claudeSession.Generation;
 
             // Derive project name for tab title: use project lookup, or fall back to folder name
             if (!string.IsNullOrEmpty(projectId) && _messageBroker != null)
@@ -1311,18 +1670,38 @@ namespace MultiTerminal.Docking
             }
             _debugLogService?.Trace("TerminalDocument", $"#PROJ# [TerminalDocument.StartTerminal] Final _projectName='{_projectName}' for projectId='{projectId}'");
 
+            // Quiet start (GitHub #34, task e0fa9d90), decided for EVERY launch so a reused pane never
+            // keeps the last project's value. Read from the rich row because the setting is SQLite-only.
+            // A failed lookup is a normal start: today's behaviour is the safe default.
+            bool projectQuietStart = false;
+            string quietProjectId = !string.IsNullOrEmpty(projectId) ? projectId : quietStartProjectId;
+            if (!string.IsNullOrEmpty(quietProjectId) && _messageBroker?.ProjectDatabase != null)
+            {
+                try
+                {
+                    projectQuietStart = _messageBroker.ProjectDatabase.GetRichProject(quietProjectId)?.IsQuietStart ?? false;
+                }
+                catch (Exception quietEx)
+                {
+                    _debugLogService?.Error("TerminalDocument", $"Quiet start lookup threw for project '{quietProjectId}': {quietEx.Message}");
+                }
+            }
+            _terminal.SubagentModel = subagentModel;
+            _terminal.QuietStart = MultiTerminal.Terminal.TerminalRoles.IsQuietStart(projectQuietStart, spawnerName, launchQuietStart);
+            _debugLogService?.Trace("TerminalDocument.StartTerminal", $"quietStart: '{_terminal.QuietStart}' (project setting '{projectQuietStart}', launch '{launchQuietStart}')");
+
             // Set terminal name as custom title if provided. StartTerminal is
             // an AUTHORITATIVE identity source — the terminalName comes from
-            // the live launch context, not from persisted UI state — so we
-            // also promote it into _originalAgentName for stable broker-event
-            // filtering. PromoteOriginalAgentName is first-wins so subsequent
-            // launches (rare) won't clobber.
+            // the live launch context, not from persisted UI state — so it
+            // becomes this pane's identity for stable broker-event filtering and
+            // statusline lookup. Per LAUNCH, not first-ever (task 19a26090): a
+            // reused pane must follow the agent now running in it.
             if (!string.IsNullOrEmpty(terminalName))
             {
                 _debugLogService?.Trace("TerminalDocument.StartTerminal", $"Setting CustomTitle to '{terminalName}'");
                 CustomTitle = terminalName;
-                PromoteOriginalAgentName(terminalName);
             }
+            AdoptLaunchIdentity(terminalName);
 
             // Pre-write a fallback statusline file with the folder path so the header
             // always shows SOMETHING even if the Claude Code process has a project-level
@@ -1331,13 +1710,33 @@ namespace MultiTerminal.Docking
             WriteFallbackStatusline(terminalName, workingDirectory);
 
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"Calling _terminal.Start...");
-            // SWAPDIAG (task ab32897c): records which TerminalDocument (_docId/instance) sent
-            // which docId to its own child shell, plus the launch name/dir. Cross-reference with
-            // the SWAPDIAG REGISTER lines to detect a doc↔docId cross. Remove after root cause.
-            _debugLogService?.Info("SWAPDIAG",
-                $"LAUNCH inst={InstanceId} docId={_docId} name='{terminalName}' projectId='{projectId}' dir='{workingDirectory}'");
-            _terminal.Start(workingDirectory, _docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, _launchNonce);
+            try
+            {
+                _terminal.Start(workingDirectory, _docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, _launch.LaunchNonce, claudeProfile);
+            }
+            catch
+            {
+                // Nothing started, so release the resume reservation and the started flag
+                // (task ec2ed636); otherwise a failed launch holds the session id forever.
+                _isTerminalStarted = false;
+                _claudeSession.EndLaunch();
+                throw;
+            }
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"_terminal.Start returned");
+
+            // LaunchBegan (task 7d20e94c item 1) only AFTER Start returned: a Start that throws took the
+            // catch above, so a failed launch never announces itself and needs no LaunchFailed partner.
+            // The name is the identity AdoptLaunchIdentity just settled (null when none/Unassigned).
+            var launchArgs = new PaneLaunchBeganEventArgs(
+                _docId,
+                _originalAgentName,
+                workingDirectory,
+                string.IsNullOrEmpty(projectId) ? null : projectId,
+                string.IsNullOrEmpty(launchKind) ? PaneLaunchKind.FromAutoRunCommand(autoRunCommand) : launchKind,
+                launchResumeSessionId,
+                launchGeneration);
+            LastLaunchArgs = launchArgs;
+            RaiseLaunchBegan(launchArgs);
 
             // Update status bar after terminal starts
             UpdateStatusBar();
@@ -1388,11 +1787,13 @@ namespace MultiTerminal.Docking
         public void SetTheme(TerminalTheme theme)
         {
             _currentTheme = theme;
+            BackColor = theme.Background;
             _terminal.SetTheme(theme);
             _statusBar?.SetTheme(theme.IsDark);
             _hudTabContainer?.ApplyTheme(theme.IsDark);
             _embeddedAgentPanel?.ApplyTheme(theme.IsDark);
             _startScreen?.ApplyTheme(theme.IsDark);
+            ApplyPaneAttention(); // the dot's hue follows the theme, as the cards' do
 
             // Theme the drop zone
             if (_dropZone != null)
@@ -1428,18 +1829,72 @@ namespace MultiTerminal.Docking
             _terminal.FocusTerminal();
         }
 
+        private Services.PaneAttentionLevel _paneAttention = Services.PaneAttentionLevel.None;
+
+        /// <summary>True while a launch runs in this pane (between its start and its process exit).</summary>
+        internal bool HasActiveLaunch => _claudeSession.ActiveLaunchStartedMs != null;
+
+        /// <summary>
+        /// Changes at every launch start and end (thread-safe), so a caller holding it can tell that the
+        /// pane relaunched meanwhile (task e4924065, pipeline Run 2).
+        /// </summary>
+        internal long LaunchGeneration => _claudeSession.Generation;
+
+        /// <summary>When the running launch started (UTC), or null with no launch (task e4924065).</summary>
+        internal DateTime? ActiveLaunchStartedUtc =>
+            _claudeSession.ActiveLaunchStartedMs is long ms ? DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime : (DateTime?)null;
+
+        /// <summary>
+        /// Shows that this pane's agent needs the Owner (task 51a8a17b): the header takes the state's
+        /// colour and the tab a coloured dot. Called by MainForm from the attention snapshot.
+        /// </summary>
+        public void SetPaneAttention(Services.PaneAttentionLevel level)
+        {
+            if (_paneAttention == level) return;
+            _paneAttention = level;
+            ApplyPaneAttention();
+        }
+
+        private void ApplyPaneAttention()
+        {
+            bool isDark = _currentTheme?.IsDark ?? true;
+            Icon = Services.PaneAttention.TabIcon(_paneAttention, isDark);
+            _statusBar?.SetAttention(Services.PaneAttention.WireName(_paneAttention));
+
+            // The tab strip repaints on its own for a text change, not for an icon change.
+            Pane?.Invalidate(true);
+        }
+
+        private static readonly Color FocusBorderColor = Color.FromArgb(76, 175, 80);
+        private bool _hasFocusBorder;
+
+        /// <summary>True while this pane shows the green focus border (it is the pane you are in).</summary>
+        internal bool HasFocusBorder => _hasFocusBorder;
+
         /// <summary>
         /// Shows or hides a green focus border around this terminal.
-        /// Padding is always 2 to avoid layout shift; only BackColor changes.
+        /// Padding is always 2 to avoid layout shift. The border is drawn in that padding by
+        /// OnPaint; BackColor stays the theme background, so a pane with nothing in it yet (the
+        /// New Project dialog over an empty pane, task 2ab0b3c2) shows the theme, not solid green.
         /// </summary>
         public void SetFocusBorder(bool hasFocus)
         {
-            var newColor = hasFocus
-                ? Color.FromArgb(76, 175, 80) // Green focus indicator
-                : Color.FromArgb(30, 30, 30); // Blend with background
+            if (_hasFocusBorder == hasFocus) return;
+            _hasFocusBorder = hasFocus;
+            Invalidate();
+        }
 
-            if (BackColor != newColor)
-                BackColor = newColor;
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if (!_hasFocusBorder) return;
+
+            var r = ClientRectangle;
+            using var brush = new SolidBrush(FocusBorderColor);
+            e.Graphics.FillRectangle(brush, r.Left, r.Top, r.Width, Padding.Top);
+            e.Graphics.FillRectangle(brush, r.Left, r.Bottom - Padding.Bottom, r.Width, Padding.Bottom);
+            e.Graphics.FillRectangle(brush, r.Left, r.Top, Padding.Left, r.Height);
+            e.Graphics.FillRectangle(brush, r.Right - Padding.Right, r.Top, Padding.Right, r.Height);
         }
 
         /// <summary>
@@ -1781,7 +2236,8 @@ namespace MultiTerminal.Docking
                 StartPosition = _diffPopupBounds.HasValue
                     ? FormStartPosition.Manual
                     : FormStartPosition.CenterParent,
-                Icon = FindForm()?.Icon
+                // The main window's icon: this pane's own Icon is its tab's attention dot (51a8a17b).
+                Icon = (TopLevelControl as Form)?.Icon
             };
 #pragma warning restore CA2000
 
@@ -2082,9 +2538,10 @@ namespace MultiTerminal.Docking
         /// Types text into the terminal character-by-character via xterm.js.
         /// Mimics real keyboard typing to avoid paste detection.
         /// </summary>
-        public void TypeInput(string text, string lineEnding = "cr", int charDelayMs = 15)
+        /// <returns>Completes when the text has been typed (ticket f7b472c9).</returns>
+        public System.Threading.Tasks.Task TypeInput(string text, string lineEnding = "cr", int charDelayMs = 15)
         {
-            _terminal?.TypeInput(text, lineEnding, charDelayMs);
+            return _terminal?.TypeInput(text, lineEnding, charDelayMs) ?? System.Threading.Tasks.Task.CompletedTask;
         }
 
         /// <summary>
@@ -2109,8 +2566,8 @@ namespace MultiTerminal.Docking
             // Claude Code rewrites the terminal title ~1×/sec (spinner/status), but the
             // extracted directory is almost always unchanged. Only fire DirectoryChanged
             // (and re-arm the file watcher) when the directory ACTUALLY changed — otherwise
-            // MainForm.OnTerminalDirectoryChanged re-renders the whole Project panel every
-            // title tick, which the user sees as a per-second flash (task 5e36e90b).
+            // MainForm.OnTerminalDirectoryChanged re-renders project state every title tick
+            // (it used to redraw the whole Project panel: a per-second flash, task 5e36e90b).
             string directory = ExtractDirectoryFromTitle(e.Title);
             if (!string.IsNullOrEmpty(directory))
             {
@@ -2280,6 +2737,28 @@ namespace MultiTerminal.Docking
             }
         }
 
+        /// <summary>
+        /// A launch refused over its Claude profile (ticket c8ee0eec). Nothing is running, so the pane
+        /// is treated exactly like one whose process has exited: back to the start screen, launch nonce
+        /// rotated, and <see cref="TerminalExited"/> raised so MainForm unregisters the launch (the same
+        /// release as its ReleaseGhostRegistration). Then <see cref="TerminalStartFailed"/>, for a caller
+        /// that is waiting on <see cref="TerminalReady"/>.
+        /// </summary>
+        private void OnTerminalStartFailed(object sender, EventArgs e)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(() => OnTerminalStartFailed(sender, e)));
+                return;
+            }
+
+            _debugLogService?.Warning("TerminalDocument", $"Launch refused over its Claude profile; returning pane '{_docId}' to its start screen.");
+            _launchClaudeProfile = null;
+            StopStatusLinePolling();
+            OnTerminalProcessExited(sender, e);
+            TerminalStartFailed?.Invoke(this, EventArgs.Empty);
+        }
+
         private void OnTerminalProcessExited(object sender, EventArgs e)
         {
             if (InvokeRequired)
@@ -2290,6 +2769,10 @@ namespace MultiTerminal.Docking
 
             // Reset terminal state so the tab can be reused for a new session
             _isTerminalStarted = false;
+            _claudeSession.EndLaunch();   // the process is gone (task ec2ed636)
+
+            // The launch is over: its nonce must not prove anything about the next one.
+            RotateLaunchNonce();
 
             // Return to start screen on process exit so the tab can be reused
             ShowStartScreen();
@@ -2314,16 +2797,21 @@ namespace MultiTerminal.Docking
             };
             menu.Items.Add(copyItem);
 
-            // Paste
+            // Paste — through the same path as Ctrl+V and right-click (bracketed paste via
+            // xterm.js; a bitmap is pasted as a saved PNG's path). GH #24.
             var pasteItem = new ToolStripMenuItem("Paste");
-            pasteItem.Enabled = Clipboard.ContainsText();
-            pasteItem.Click += (s, args) =>
+            try
             {
-                if (Clipboard.ContainsText())
-                {
-                    _terminal.Write(Clipboard.GetText());
-                }
-            };
+                pasteItem.Enabled = Clipboard.ContainsText() || Clipboard.ContainsImage();
+            }
+            catch (System.Runtime.InteropServices.ExternalException ex)
+            {
+                // Clipboard held by another process. Offer Paste anyway (the paste path reports its
+                // own failure) rather than throw and show no menu at all (11edbec4).
+                _debugLogService?.Trace("TerminalDocument", "Clipboard probe failed, Paste left enabled: " + ex.Message);
+                pasteItem.Enabled = true;
+            }
+            pasteItem.Click += (s, args) => _terminal.PasteFromClipboard();
             menu.Items.Add(pasteItem);
 
             // Save as Prompt
@@ -2369,9 +2857,34 @@ namespace MultiTerminal.Docking
                 menu.Items.Add(launchAsMenu);
             }
 
-            // Show menu (store reference so it can be closed on terminal click)
+            // Tell the renderer and xterm.js the menu is up, so an Esc pressed to dismiss it closes
+            // it and is swallowed rather than reaching the app as an abort (GH #24, 11edbec4).
+            // Cleared however the menu closes — but only by the CURRENT menu, so a stale menu's
+            // Closed can never mark a newer menu closed while it is still up. (A menu still up when
+            // a new one is requested is closed below, before this one is stored and flagged.)
+            menu.Closing += (s, args) =>
+                _debugLogService?.Trace("TerminalDocument", "Terminal menu closing, reason: " + args.CloseReason);
+            menu.Closed += (s, args) =>
+            {
+                if (ReferenceEquals(_currentContextMenu, menu))
+                {
+                    _currentContextMenu = null;
+                    _terminal?.SetContextMenuOpen(false);
+                }
+            };
+
+            // Show menu (store reference so it can be closed on terminal click or Esc). A menu
+            // already up is closed first, so its Closed clears the flag before this one sets it.
+            _currentContextMenu?.Close();
             _currentContextMenu = menu;
+            _terminal.SetContextMenuOpen(true);
             menu.Show(_terminal, e.Location);
+        }
+
+        private void OnTerminalContextMenuDismissRequested(object sender, EventArgs e)
+        {
+            _debugLogService?.Trace("TerminalDocument", "Terminal menu dismiss requested (Esc), menu open: " + (_currentContextMenu != null));
+            _currentContextMenu?.Close();
         }
 
         /// <summary>
@@ -2403,6 +2916,8 @@ namespace MultiTerminal.Docking
             {
                 _terminal.Stop();
                 _isTerminalStarted = false;
+                _claudeSession.EndLaunch();   // Stop() raises no ProcessExited (task ec2ed636)
+                RotateLaunchNonce();   // the launch is over (task 19a26090)
 
                 // Notify MainForm — OnTerminalExited handles UnregisterTerminal + doc map cleanup
                 // (consistent with OnTerminalProcessExited pattern)
@@ -2422,16 +2937,21 @@ namespace MultiTerminal.Docking
         {
             if (_startScreen == null) return;
             _isStartScreenVisible = true;
+            HideRestoringNotice();
 
             // Hide terminal area to prevent WebView2 HWND Z-order conflicts
             _terminalAgentSplitter.Visible = false;
             if (_statusBarSplitter != null) _statusBarSplitter.Visible = false;
             _statusBar.Visible = false;
+            // Back on the start screen no launch is running, so the header shows no profile (ticket 37edc158).
+            _statusBar.SetClaudeProfile(null);
 
             // Show start screen over the entire content area
             _startScreen.BringToFront();
             _startScreen.Visible = true;
             _startScreen.RefreshProjects();
+            // Back on the Home view the preference names, not wherever the page was left (ticket e20e2ce0 item 8).
+            _startScreen.ShowHome();
 
             // Update tab title
             Text = "Home";
@@ -2451,6 +2971,7 @@ namespace MultiTerminal.Docking
             if (_startScreen == null) return;
             _isStartScreenVisible = false;
             _startScreen.Visible = false;
+            HideRestoringNotice();
 
             // Re-show terminal area (hidden by ShowStartScreen to fix WebView2 Z-order)
             _terminalAgentSplitter.Visible = true;
@@ -2458,10 +2979,71 @@ namespace MultiTerminal.Docking
             _statusBar.Visible = true;
         }
 
+        private static readonly Font RestoringNoticeFont = new Font("Segoe UI", 14f);
+#pragma warning disable CA2213 // Added to Controls, so the base Form.Dispose disposes it.
+        private Label _restoringNotice;
+#pragma warning restore CA2213
+
+        /// <summary>
+        /// Task 3e1c09b8: a plain message in place of the Home screen while the startup restore launches this
+        /// pane ("Restoring Alice…"). A launch made while MT's database is busy (the startup code-graph
+        /// reindex) holds the UI thread for seconds, so the message is painted synchronously
+        /// (<see cref="Control.Refresh"/>) before the launch starts. A WinForms label rather than a message to
+        /// the start screen's page: the WebView2 window ignores WinForms z-order, and a posted page message
+        /// would only arrive after the UI thread is free again. Removed by <see cref="ShowStartScreen"/> (the
+        /// launch failed) and <see cref="HideStartScreen"/> (the terminal started).
+        /// </summary>
+        public void ShowRestoringNotice(string text)
+        {
+            if (_restoringNotice == null)
+            {
+                _restoringNotice = new Label
+                {
+                    Dock = DockStyle.Fill,
+                    AutoSize = false,
+                    TextAlign = ContentAlignment.MiddleCenter,
+                    Font = RestoringNoticeFont,
+                    UseMnemonic = false,
+                };
+                Controls.Add(_restoringNotice);
+            }
+
+            _restoringNotice.Text = text;
+            _restoringNotice.BackColor = _currentTheme?.Background ?? SystemColors.Window;
+            _restoringNotice.ForeColor = _currentTheme?.Foreground ?? SystemColors.WindowText;
+            if (_startScreen != null) _startScreen.Visible = false;
+            _restoringNotice.Visible = true;
+            _restoringNotice.BringToFront();
+            _restoringNotice.Refresh();
+        }
+
+        private void HideRestoringNotice()
+        {
+            if (_restoringNotice != null) _restoringNotice.Visible = false;
+        }
+
         /// <summary>
         /// Whether the start screen is currently visible (shell not yet started / has exited).
         /// </summary>
         public bool IsStartScreenVisible => _isStartScreenVisible;
+
+        /// <summary>Puts a visible start screen on its preferred Home view (cards or list; ticket e20e2ce0 item 8).</summary>
+        public void ShowStartScreenHome()
+        {
+            if (!_isStartScreenVisible || _startScreen == null) return;
+            _startScreen.ShowHome();
+        }
+
+        /// <summary>
+        /// Switches a visible start screen to its Browse All view (the header's Browse All Projects
+        /// button, task 4cac608c). Does nothing once the terminal has started.
+        /// </summary>
+        public void ShowStartScreenBrowseAll()
+        {
+            if (!_isStartScreenVisible || _startScreen == null) return;
+            _startScreen.ShowBrowseAll();
+            _startScreen.Focus();
+        }
 
         /// <summary>
         /// Sets the debug log service for status bar, task HUD, and terminal (ConPTY +
@@ -2622,6 +3204,16 @@ namespace MultiTerminal.Docking
                 return;
             }
             if (!string.Equals(args.AgentName, _originalAgentName, StringComparison.Ordinal)) return;
+
+            // The header's "working on" marker follows the active task (task 19a26090). Before the
+            // _hudGit check, so a pane without a Git HUD still refreshes. The event fires after the
+            // broker swapped the task's state, so the in-memory read in UpdateStatusBar sees it.
+            try
+            {
+                if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(UpdateStatusBar));
+            }
+            catch (InvalidOperationException) { /* handle torn down between the check and the post */ }
+
             if (_hudGit == null) return;
 
             // Re-resolve worktree path AND projectId from broker-owned state
@@ -2713,6 +3305,11 @@ namespace MultiTerminal.Docking
             string taskId = null;
             string status = "idle";
 
+            // One snapshot of the task cache per refresh: GetTasks() copies and sorts the whole cache,
+            // and this runs on the UI thread on every activity update. Shared by the task-title lookup
+            // and the "working on" marker below.
+            List<MultiTerminal.MCPServer.Models.KanbanTask> tasks = null;
+
             // Get profile and activity data from MessageBroker
             if (_messageBroker != null)
             {
@@ -2734,7 +3331,8 @@ namespace MultiTerminal.Docking
                     // Get task title if task ID is set
                     if (!string.IsNullOrEmpty(taskId))
                     {
-                        var task = _messageBroker.GetTasks().FirstOrDefault(t => t.Id == taskId);
+                        tasks ??= _messageBroker.GetTasks();
+                        var task = tasks.FirstOrDefault(t => t.Id == taskId);
                         if (task != null)
                         {
                             taskTitle = task.Title;
@@ -2747,23 +3345,27 @@ namespace MultiTerminal.Docking
                 _debugLogService?.Trace("TerminalDocument", $"UpdateStatusBar: _messageBroker is null, updating with name only: {terminalName}");
             }
 
-            // Look up project by working directory path. If the folder isn't a
-            // registered MT project, fall back to the folder's leaf name so Row 1
-            // still shows something meaningful (not the agent name).
+            // Look up the project that CONTAINS the working directory, so a task worktree
+            // (<root>\.claude\worktrees\<id>\...) shows its project rather than the worktree's
+            // folder name (task 19a26090). The statusline drift block already resolved this way;
+            // this exact-path match was the one place that did not. If the folder isn't under a
+            // registered MT project, fall back to the folder's leaf name so Row 1 still shows
+            // something meaningful (not the agent name).
             string projectName = null;
+            string projectId = null;
             string projectDescription = null;
             string workDir = GetWorkingDirectory();
+            List<MultiTerminal.Models.ProjectRegistryEntry> projects = null;
             if (_messageBroker?.ProjectService != null && !string.IsNullOrEmpty(workDir))
             {
                 try
                 {
-                    var projects = _messageBroker.ProjectService.GetAllRegisteredProjects();
-                    var matchedEntry = projects.FirstOrDefault(p =>
-                        !string.IsNullOrEmpty(p.Path) &&
-                        string.Equals(p.Path.TrimEnd('\\', '/'), workDir.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase));
+                    projects = _messageBroker.ProjectService.GetAllRegisteredProjects();
+                    var matchedEntry = MultiTerminal.Services.ProjectPathResolver.ResolveByContainment(projects, workDir);
                     if (matchedEntry != null)
                     {
                         projectName = matchedEntry.Name;
+                        projectId = matchedEntry.Id;
                         // Load full project for description
                         var fullProject = _messageBroker.ProjectService.LoadProject(matchedEntry.Path);
                         if (fullProject != null)
@@ -2777,6 +3379,37 @@ namespace MultiTerminal.Docking
                 projectName = System.IO.Path.GetFileName(workDir.TrimEnd('\\', '/'));
             }
 
+            // "Working on: X" when the active task belongs to another project (Owner decision,
+            // task 19a26090). Keyed by the stable identity, not the displayed title, for the same
+            // reason the statusline is. The Attention card reads these two properties rather than
+            // recomputing them, so the header and the card cannot describe this pane differently.
+            string workingOn = null;
+            if (_messageBroker != null)
+            {
+                try
+                {
+                    // The registry list fetched above (the same source GetProjectsList reads), so
+                    // the header does not load the registry twice per refresh.
+                    projects ??= _messageBroker.ProjectService?.GetAllRegisteredProjects();
+                    tasks ??= _messageBroker.GetTasks();
+                    workingOn = MultiTerminal.Services.WorkingOnProject.Resolve(
+                        tasks, _originalAgentName ?? terminalName, projectId, projectName,
+                        MultiTerminal.Services.WorkingOnProject.NameIndex(projects?.Select(p => (p?.Id, p?.Name))));
+                }
+                catch (Exception ex)
+                {
+                    // Non-critical — the marker is simply omitted, but say why.
+                    _debugLogService?.Trace("TerminalDocument", $"UpdateStatusBar: working-on marker skipped: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+            HeaderProjectName = projectName;
+            HeaderWorkingOnProject = workingOn;
+            string previousSettingsProjectId = SettingsProjectId;
+            SettingsProjectId = projectId ?? _launchProjectId;
+            _statusBar.SetProjectSettingsAvailable(!string.IsNullOrEmpty(SettingsProjectId));
+            if (!string.Equals(previousSettingsProjectId, SettingsProjectId, StringComparison.Ordinal))
+                SettingsProjectChanged?.Invoke(this, SettingsProjectId);
+
             _debugLogService?.Trace("TerminalDocument", $"UpdateStatusBar: Calling _statusBar.UpdateStatus with:");
             _debugLogService?.Trace("TerminalDocument", $"  - terminalName: '{terminalName}'");
             _debugLogService?.Trace("TerminalDocument", $"  - avatarUrl: '{avatarUrl}'");
@@ -2786,10 +3419,87 @@ namespace MultiTerminal.Docking
             _debugLogService?.Trace("TerminalDocument", $"  - status: '{status}'");
             _debugLogService?.Trace("TerminalDocument", $"  - projectName: '{projectName}'");
 
-            _statusBar.UpdateStatus(terminalName, avatarUrl, activityDescription, taskTitle, taskId, status, projectName, projectDescription);
+            _statusBar.UpdateStatus(terminalName, avatarUrl, activityDescription, taskTitle, taskId, status, projectName, projectDescription, workingOn);
 
             _debugLogService?.Trace("TerminalDocument", "_statusBar.UpdateStatus call completed");
         }
+
+        /// <summary>
+        /// The project this pane's header last showed: the registered project containing the
+        /// session's folder, else the folder's name. Null until the header has rendered once.
+        /// Read by the Attention panel so its card names the same project (task 19a26090).
+        /// </summary>
+        public string HeaderProjectName { get; private set; }
+
+        /// <summary>
+        /// The header's "working on" project — the active task's project when it differs from
+        /// <see cref="HeaderProjectName"/> — or null (task 19a26090).
+        /// </summary>
+        public string HeaderWorkingOnProject { get; private set; }
+
+        /// <summary>
+        /// The agent this pane belongs to: the stable identity once promoted, else the displayed
+        /// title. What the Attention panel matches a card's agent against.
+        /// </summary>
+        public string PaneAgentName => StatusLineIdentity;
+
+        /// <summary>
+        /// This pane's stable key (task d71bb221). Minted once per pane and saved with the session,
+        /// unlike <see cref="DocId"/>, which is re-minted every run and so cannot carry a link from
+        /// one run to the next. The Attention rail uses it to remember which pane spawned a helper.
+        /// </summary>
+        public string PaneKey { get; private set; } = Guid.NewGuid().ToString("N");
+
+        /// <summary>
+        /// The agent name this pane's helper link was recorded under, or null when the pane is not
+        /// a known helper. See <see cref="SetHelperLink"/>.
+        /// </summary>
+        public string HelperLinkName { get; private set; }
+
+        /// <summary>
+        /// The <see cref="PaneKey"/> of the pane that spawned this helper, proven at spawn time, or
+        /// null when the spawner was not proven (a helper whose PM is unknown).
+        /// </summary>
+        public string HelperLinkSpawnerPaneKey { get; private set; }
+
+        /// <summary>
+        /// The agent name the spawner pane was running when the link was stamped, or null when the
+        /// spawner was unproven (pipeline Run 1). The spawner pane counts as the PM only while it
+        /// still runs under this name: a pane is reused and restored, so its key alone does not say
+        /// who the PM was.
+        /// </summary>
+        public string HelperLinkSpawnerName { get; private set; }
+
+        /// <summary>
+        /// Restores the key a saved session recorded. Ignores an empty value. The session reader has
+        /// already checked it is a well-formed GUID that no other restored pane holds.
+        /// </summary>
+        internal void RestorePaneKey(string paneKey)
+        {
+            if (!string.IsNullOrWhiteSpace(paneKey)) PaneKey = paneKey;
+        }
+
+        /// <summary>
+        /// Records that this pane is a helper running as <paramref name="helperName"/>, spawned by the
+        /// pane keyed <paramref name="spawnerPaneKey"/> while it ran as <paramref name="spawnerName"/>
+        /// (both null = unproven). A null helper name clears the whole link.
+        /// </summary>
+        internal void SetHelperLink(string helperName, string spawnerPaneKey, string spawnerName)
+        {
+            HelperLinkName = string.IsNullOrWhiteSpace(helperName) ? null : helperName;
+            HelperLinkSpawnerPaneKey = HelperLinkName == null || string.IsNullOrWhiteSpace(spawnerPaneKey) ? null : spawnerPaneKey;
+            HelperLinkSpawnerName = HelperLinkName == null || string.IsNullOrWhiteSpace(spawnerName) ? null : spawnerName;
+        }
+
+        /// <summary>True when this pane's CURRENT launch was a <c>spawn_helper</c> spawn.</summary>
+        internal bool LaunchedAsHelper => _terminalRole == MultiTerminal.Terminal.TerminalRole.Helper;
+
+        /// <summary>
+        /// The role this pane's tab shows right now, so the Attention rail's PM tag and the tab's
+        /// "(PM)" are one decision (task d71bb221).
+        /// </summary>
+        internal MultiTerminal.Terminal.TerminalRole DisplayedRole =>
+            MultiTerminal.Terminal.TerminalRoles.ForDisplay(_terminalRole, _launchProjectId, _currentProjectId, _currentProjectKnown);
 
         /// <summary>
         /// Pre-writes a fallback statusline JSON file containing just the folder path
@@ -2839,58 +3549,70 @@ namespace MultiTerminal.Docking
         }
 
         /// <summary>
-        /// Resolves which statusline temp file to read for this terminal. Prefers the
-        /// docId-scoped file (<c>mt-statusline-{name}-{_docId}.json</c>) written for a
-        /// freshly spawned child. If that's missing — the restore/re-adopt case where the
-        /// child keeps writing under a prior instance's docId while this TerminalDocument
-        /// minted a new random <c>_docId</c> — returns the newest
-        /// <c>mt-statusline-{name}-*.json</c> by its embedded <c>timestamp</c> so the
-        /// restored terminal's banner picks up live data instead of staying blank. Returns
-        /// <c>null</c> when no candidate exists. Mirrors the name-based fallback the REST
-        /// stats endpoint already uses (StatusLineStatsReader.FindNewestPerTerminalFile),
-        /// including its skip of future-dated (clock-skewed/planted) files.
-        ///
-        /// <para>Freshness floor (task 1ba59334): glob candidates older than this
-        /// terminal's launch (<see cref="_launchedAtMs"/>) are rejected, so a terminal can
-        /// never adopt a PRIOR run's or a foreign same-named terminal's frozen value (the
-        /// symptom: a restored terminal whose child uses a project statusLine override —
-        /// e.g. a Clarion-addin terminal — writes no fresh mt-statusline file, and the
-        /// banner stuck on a stale file). A legitimately restored MT child keeps writing
-        /// fresh files (timestamp &gt; floor) so it is still adopted; only stale files are
-        /// dropped, leaving the fresh blank placeholder rather than a misleading number.</para>
+        /// Resolves which statusline temp file this pane reads; the rules live on
+        /// <see cref="PickStatusLineFile"/>. Returns <c>null</c> when no candidate exists.
         /// </summary>
         private string ResolveStatusLineFilePath(string terminalName)
         {
-            // Strict per-instance binding (task d14048ef, item C): the docId-scoped file is
-            // unique to THIS TerminalDocument (each instance mints its own random _docId), so a
-            // live terminal always reads its own banner data and never a same-named sibling's.
-            // The glob fallback below is reached ONLY when this instance has no own file yet —
-            // the re-adopt-after-restart path — and is bounded by the freshness floor so it can't
-            // latch a prior run's / a removed duplicate's frozen file.
-            string exact = Path.Combine(Path.GetTempPath(), $"mt-statusline-{terminalName}-{_docId}.json");
-            if (File.Exists(exact))
+            var pick = PickStatusLineFile(Path.GetTempPath(), terminalName, _docId,
+                _launchedAtMs - StatuslineFreshnessGraceMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            NoteResolvedStatusLinePath(pick.Path, viaFallback: !pick.OwnPane);
+            return pick.Path;
+        }
+
+        /// <summary>
+        /// The statusline file choice, pure over a directory so it is unit-testable (task 19a26090).
+        ///
+        /// <para><b>1. This pane's own files, found by docId alone.</b> <c>mt-statusline-*-{docId}.json</c>,
+        /// most recently written. The docId is minted per pane and injected only into that pane's child,
+        /// which writes it into the file name, so these files can only have come from this pane. The
+        /// agent-name segment is deliberately NOT part of this match: on 2026-10-01 two panes had the
+        /// wrong name and each polled <c>{wrong name}-{own docId}</c>, missed, and fell through to the
+        /// name glob below, which handed them a SIBLING's file. Their own correctly named files were
+        /// sitting next to it the whole time. A pane relaunched as another agent leaves two own files;
+        /// the live one is the most recently written, because the previous agent's process has exited.
+        /// Ranked by write time rather than the embedded timestamp so a torn mid-rename read can never
+        /// drop the pane's only own file and push it onto the foreign fallback.</para>
+        ///
+        /// <para><b>2. Only if the pane has no file of its own:</b> the newest
+        /// <c>mt-statusline-{name}-*.json</c> by embedded timestamp, above the freshness floor (task
+        /// 1ba59334). This is the re-adopt case: after an MT restart a restored pane mints a new docId
+        /// while its child keeps writing under the old one. It is the only path that can read another
+        /// pane's file, which is why it is last and bounded.</para>
+        /// </summary>
+        internal static (string Path, bool OwnPane) PickStatusLineFile(string directory, string terminalName, string docId, long freshnessFloorMs, long nowMs)
+        {
+            if (IsSafeStatusLineSegment(docId))
             {
-                NoteResolvedStatusLinePath(exact, viaFallback: false);
-                return exact;
+                try
+                {
+                    string own = Directory.GetFiles(directory, $"mt-statusline-*-{docId}.json")
+                        .OrderByDescending(File.GetLastWriteTimeUtc)
+                        .FirstOrDefault();
+                    if (own != null) return (own, true);
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    // Fall through to the name-based fallback.
+                }
             }
 
-            // Only the fallback glob needs a safe segment; reject names that could widen
+            // Only the fallback glob needs a safe name segment; reject names that could widen
             // the search beyond the intended mt-statusline-{name}-*.json shape.
-            if (!IsSafeStatusLineSegment(terminalName)) return null;
+            if (!IsSafeStatusLineSegment(terminalName)) return (null, false);
 
             string[] candidates;
             try
             {
-                candidates = Directory.GetFiles(Path.GetTempPath(), $"mt-statusline-{terminalName}-*.json");
+                candidates = Directory.GetFiles(directory, $"mt-statusline-{terminalName}-*.json");
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             {
-                return null;
+                return (null, false);
             }
 
             string newest = null;
             long newestTs = long.MinValue;
-            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             foreach (var path in candidates)
             {
                 try
@@ -2903,12 +3625,12 @@ namespace MultiTerminal.Docking
                     long ts = tsEl.GetInt64();
                     if (ts > nowMs) continue;          // ignore future-dated (skewed/planted) files
                     // Reject stale prior-run / foreign files (task 1ba59334): never show a frozen
-                    // value from before this terminal launched. A grace window admits a render that
-                    // landed just before an MT restart/re-adopt — so a RESTORED IDLE terminal (whose
-                    // child may not re-render after re-adopt, codex adversary MEDIUM) still shows its
-                    // last-known data instead of a permanent blank — while hours-old stale files are
-                    // still rejected.
-                    if (ts < _launchedAtMs - StatuslineFreshnessGraceMs) continue;
+                    // value from before this terminal launched. The caller's floor includes a grace
+                    // window that admits a render landing just before an MT restart/re-adopt — so a
+                    // RESTORED IDLE terminal (whose child may not re-render after re-adopt, codex
+                    // adversary MEDIUM) still shows its last-known data — while hours-old stale files
+                    // are still rejected.
+                    if (ts < freshnessFloorMs) continue;
                     if (ts > newestTs) { newestTs = ts; newest = path; }
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is JsonException)
@@ -2916,8 +3638,7 @@ namespace MultiTerminal.Docking
                     // Torn/corrupt/locked sibling — skip it, keep scanning.
                 }
             }
-            NoteResolvedStatusLinePath(newest, viaFallback: true);
-            return newest;
+            return (newest, false);
         }
 
         // Last statusline file this instance resolved to — used purely to log the re-adopt
@@ -2981,9 +3702,8 @@ namespace MultiTerminal.Docking
             if (string.IsNullOrEmpty(s)) return false;
             foreach (char c in s)
             {
-                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-                    || (c >= '0' && c <= '9') || c == '-' || c == '_';
-                if (!ok) return false;
+                // The same alphabet a project-derived identity is built from (6a8d029f).
+                if (!MultiTerminal.Services.ProjectLaunchIdentity.IsIdentityChar(c)) return false;
             }
             return true;
         }
@@ -3007,124 +3727,14 @@ namespace MultiTerminal.Docking
         }
 
         /// <summary>
-        /// Resolves the canonical, registered project path for the Notes/Sessions
-        /// HUD panes (which are keyed per-project, not per-folder). Prefers a lookup
-        /// by projectId; falls back to matching the folder against the registered
-        /// project list. Returns null when the project can't be resolved to a
-        /// registered entry (caller decides the fallback). Never returns a raw
-        /// worktree path — that's the whole point: worktree paths have no notes and
-        /// cause an empty pane plus an orphan auto-created note-tab row.
-        ///
-        /// The canonical key is <c>SourcePath ?? Path</c> — the SAME precedence the
-        /// launcher uses to pick a terminal's working directory (LaunchCommandBuilder
-        /// "SourcePath → Path", Project.cs "Use SourcePath as the canonical field").
-        /// Historical note tabs were keyed by that working directory, so resolving by
-        /// Path alone would re-key Notes to a different path than the data lives under
-        /// for any project whose SourcePath and Path diverge — re-introducing the
-        /// empty pane this fix is meant to eliminate. We also match the folder against
-        /// BOTH identity fields so either one locates the project.
+        /// The canonical registered project path the Notes/Sessions HUD panes key on, or null when
+        /// the project can't be resolved (caller decides the fallback). The logic lives in
+        /// <see cref="ProjectNoteKeys.TryResolve"/>, shared with the agent-notes REST endpoint so
+        /// both resolve a project to the same note-tab key (task 5d94ac91).
         /// </summary>
         private string TryResolveCanonicalProjectPath(string projectId, string folder)
-        {
-            try
-            {
-                if (!string.IsNullOrEmpty(projectId))
-                {
-                    // GetRichProject (not GetProject): only the rich Models.Project
-                    // carries SourcePath; the lightweight MCPServer.Models.Project doesn't.
-                    string canon = CanonicalProjectKey(_messageBroker?.ProjectDatabase?.GetRichProject(projectId));
-                    if (!string.IsNullOrEmpty(canon)) return canon;
-                }
-
-                if (!string.IsNullOrEmpty(folder))
-                {
-                    string normFolder = NormalizeProjectPath(folder);
-                    // Use the rich project list (carries SourcePath) so the folder
-                    // match can consider both identity fields. Ambiguity guard: if the
-                    // folder matches more than one DISTINCT project key (e.g. project
-                    // A's SourcePath == project B's Path, since the schema enforces no
-                    // uniqueness on those fields), DON'T remap — picking the first row
-                    // would silently bind Notes/Sessions to the wrong project's notes.
-                    var projects = _messageBroker?.ProjectDatabase?.GetAllRichProjects();
-                    if (projects != null)
-                    {
-                        string firstMatch = null;
-                        foreach (var p in projects)
-                        {
-                            if (ProjectFieldMatchesFolder(p?.SourcePath, normFolder) ||
-                                ProjectFieldMatchesFolder(p?.Path, normFolder))
-                            {
-                                string canon = CanonicalProjectKey(p);
-                                if (string.IsNullOrEmpty(canon)) continue;
-                                if (firstMatch == null)
-                                {
-                                    firstMatch = canon;
-                                }
-                                // Compare distinctness on the NORMALIZED key so two registry
-                                // rows for the SAME folder that differ only by formatting
-                                // (trailing slash, slash style, case) don't read as an
-                                // ambiguous multi-project match. Only a genuinely different
-                                // folder trips the guard. We still RETURN the raw firstMatch.
-                                else if (!string.Equals(NormalizeProjectPath(firstMatch), NormalizeProjectPath(canon),
-                                                        StringComparison.OrdinalIgnoreCase))
-                                {
-                                    _debugLogService?.Trace("TerminalDocument",
-                                        $"Notes key: folder '{folder}' matches multiple projects — not remapping to avoid cross-project notes");
-                                    return null;
-                                }
-                            }
-                        }
-                        if (!string.IsNullOrEmpty(firstMatch)) return firstMatch;
-                    }
-                }
-            }
-            catch { /* non-critical — caller falls back */ }
-
-            return null;
-        }
-
-        /// <summary>
-        /// The note-tab key for a project: the RAW <c>SourcePath ?? Path</c>, matching the
-        /// launcher's working-dir precedence; null when the project is null or has neither
-        /// field.
-        ///
-        /// Kept raw here for symmetry with launch/folder resolution — the same
-        /// <c>SourcePath ?? Path</c> identity is also matched against both fields during
-        /// folder lookup, where the original spelling matters. Canonicalization of the
-        /// stored key is owned by the persistence layer: <c>TaskDatabase.NormalizeNoteTabPath</c>
-        /// (full path + trailing-separator trim) runs on every note-tab read/write and a
-        /// one-time migration rewrites pre-existing rows, so trailing-slash / slash-style
-        /// spelling differences in the key handed down from here are absorbed downstream —
-        /// this method need not (and must not, to stay symmetric with folder matching)
-        /// normalize. Case-insensitive needs are applied at each comparison site
-        /// (OrdinalIgnoreCase), not baked into the stored key.
-        /// </summary>
-        private static string CanonicalProjectKey(MultiTerminal.Models.Project project)
-        {
-            if (project == null) return null;
-            string raw = !string.IsNullOrEmpty(project.SourcePath) ? project.SourcePath : project.Path;
-            return string.IsNullOrEmpty(raw) ? null : raw;
-        }
-
-        /// <summary>True when a project identity field normalizes to the given folder.</summary>
-        private static bool ProjectFieldMatchesFolder(string projectField, string normalizedFolder)
-        {
-            if (string.IsNullOrEmpty(projectField)) return false;
-            return string.Equals(NormalizeProjectPath(projectField), normalizedFolder,
-                                 StringComparison.OrdinalIgnoreCase);
-        }
-
-        /// <summary>
-        /// Canonicalizes a project path so the same project always maps to one
-        /// note-tab key: full path with trailing separators trimmed. Guards against
-        /// GetFullPath throwing on malformed input by falling back to a simple trim.
-        /// </summary>
-        private static string NormalizeProjectPath(string path)
-        {
-            if (string.IsNullOrEmpty(path)) return path;
-            try { return Path.GetFullPath(path).TrimEnd('\\', '/'); }
-            catch { return path.TrimEnd('\\', '/'); }
-        }
+            => ProjectNoteKeys.TryResolve(_messageBroker?.ProjectDatabase, projectId, folder,
+                message => _debugLogService?.Trace("TerminalDocument", message));
 
         /// <summary>
         /// Starts polling the status line temp file for Claude Code session data.
@@ -3149,6 +3759,9 @@ namespace MultiTerminal.Docking
                     // lookup. The captured generation fences this tick: if the identity
                     // changes mid-tick, the payload is dropped instead of delivered/cached.
                     int identityGen = System.Threading.Volatile.Read(ref _statusLineIdentityGen);
+                    // Launch fence for CurrentClaudeSessionId (task ec2ed636), captured BEFORE the
+                    // file is read so a launch boundary during this tick rejects the adoption.
+                    long claudeLaunchGen = _claudeSession.Generation;
                     string terminalName = StatusLineIdentity;
                     if (string.IsNullOrEmpty(terminalName)) return;
 
@@ -3238,6 +3851,23 @@ namespace MultiTerminal.Docking
                         ? sidEl.GetString() : null;
                     string transcriptPath = root.TryGetProperty("transcriptPath", out var tpEl) && tpEl.ValueKind == JsonValueKind.String
                         ? tpEl.GetString() : null;
+
+                    // CurrentClaudeSessionId (task ec2ed636): only from this pane's OWN file (never the
+                    // same-name fallback, which is another pane's), only a strict identifier, and only
+                    // if the tracker confirms the file was written during the launch still running.
+                    if (!string.IsNullOrEmpty(tokenSessionId) && IsSafeStatusLineSegment(tokenSessionId))
+                    {
+                        long? fileTimestampMs = root.TryGetProperty("timestamp", out var tsEl)
+                            && tsEl.ValueKind == JsonValueKind.Number && tsEl.TryGetInt64(out long tsVal)
+                            ? tsVal : (long?)null;
+                        bool ownPaneFile = !string.IsNullOrEmpty(_docId)
+                            && Path.GetFileName(filePath).EndsWith("-" + _docId + ".json", StringComparison.OrdinalIgnoreCase);
+                        if (_claudeSession.TryAdopt(claudeLaunchGen, tokenSessionId, fileTimestampMs, ownPaneFile, out bool sessionChanged, out string previousSessionId)
+                            && sessionChanged)
+                        {
+                            PostClaudeSessionAdopted(tokenSessionId, previousSessionId, claudeLaunchGen);
+                        }
+                    }
                     // Read account-level quota from the shared file so all terminals
                     // show identical 5h/7d stats regardless of which one was updated last.
                     int? quota5h = null, quota7d = null, pace5h = null, pace7d = null;
@@ -3310,10 +3940,12 @@ namespace MultiTerminal.Docking
                             tokenMeter.ProcessTranscriptFile(tokenSessionId, transcriptPath, false);
 
                             // Subagent rollup: tail {claudeProjectFolder}/{sessionId}/subagents/agent-*.jsonl.
+                            // Looked for only under the profile THIS pane was launched under (ticket
+                            // c8ee0eec): the pane knows its profile, so no other profile's folder is read.
                             try
                             {
-                                string claudeFolder = MultiTerminal.Services.SessionLineageService.GetClaudeProjectFolder(
-                                    folder ?? _startingWorkingDirectory);
+                                string claudeFolder = MultiTerminal.Services.SessionLineageService.GetClaudeProjectFolderForProfile(
+                                    folder ?? _startingWorkingDirectory, LaunchClaudeProfileName);
                                 if (!string.IsNullOrEmpty(claudeFolder))
                                 {
                                     string subDir = Path.Combine(claudeFolder, tokenSessionId, "subagents");
@@ -3533,8 +4165,12 @@ namespace MultiTerminal.Docking
                     // suppressing recovery (pipeline Run-1 debugger HIGH-2). The identity-generation
                     // re-check keeps a stale tick from writing the PRIOR identity's content back over
                     // the cache a rename/promotion just cleared (ab50355f codex-security HIGH).
+                    // Nor across a launch boundary (task ec2ed636): a tick that straddled one had its
+                    // session-id adoption refused, and caching its content would stop the next tick
+                    // re-reading the file, so an idle new session would never be learned.
                     if (perTerminalChanged
-                        && System.Threading.Volatile.Read(ref _statusLineIdentityGen) == identityGen)
+                        && System.Threading.Volatile.Read(ref _statusLineIdentityGen) == identityGen
+                        && _claudeSession.Generation == claudeLaunchGen)
                     {
                         _lastStatusLineContent = content;
                     }
@@ -3559,7 +4195,14 @@ namespace MultiTerminal.Docking
             if (_workingTreeDirtyTimer != null) return;
 
             _workingTreeDirtyTimer = new System.Windows.Forms.Timer { Interval = 10000 };
-            _workingTreeDirtyTimer.Tick += (s, e) => RefreshWorkingTreeDirty();
+
+            // Only a pane the owner can see refreshes on the timer (task 47d8473b): the strip of a
+            // tab behind another tab is not on screen, and becoming the active document refreshes it
+            // through Activated below. Every pane polling every 10s was most of MT's CPU.
+            _workingTreeDirtyTimer.Tick += (s, e) =>
+            {
+                if (IsOnScreenForDirtyStrip()) RefreshWorkingTreeDirty();
+            };
             _workingTreeDirtyTimer.Start();
 
             // On-focus refresh — DockContent is a Form, so Activated fires when
@@ -3588,6 +4231,21 @@ namespace MultiTerminal.Docking
         private void OnDocActivatedForDirtyRefresh(object sender, EventArgs e)
         {
             RefreshWorkingTreeDirty();
+        }
+
+        /// <summary>How old a shared worktree list the dirty strip accepts (task 47d8473b).</summary>
+        private static readonly TimeSpan WorkingTreeListMaxAge = TimeSpan.FromSeconds(30);
+
+        /// <summary>
+        /// Whether this pane's HUD strip is on screen: visible, not minimized with the main window,
+        /// and the selected tab of its dock pane (a floating or sole pane counts as selected).
+        /// </summary>
+        private bool IsOnScreenForDirtyStrip()
+        {
+            if (_isDisposing || IsDisposed || !Visible) return false;
+            if (DockPanel?.FindForm() is Form host && host.WindowState == FormWindowState.Minimized) return false;
+            var pane = Pane;
+            return pane == null || ReferenceEquals(pane.ActiveContent, this);
         }
 
         /// <summary>
@@ -3636,7 +4294,7 @@ namespace MultiTerminal.Docking
                     var wtList = broker.WorktreeList;
                     if (wtList != null)
                     {
-                        var entries = await wtList.GetWorktreesForRepoAsync(folder).ConfigureAwait(false);
+                        var entries = await wtList.GetWorktreesForRepoAsync(folder, WorkingTreeListMaxAge).ConfigureAwait(false);
                         if (entries != null && entries.Count > 0)
                         {
                             int mainDirty = 0;
@@ -3685,7 +4343,7 @@ namespace MultiTerminal.Docking
                 try
                 {
                     _hudTabContainer?.SetWorkingTreeDirty(count, branch, aggregateText);
-                    _hudGit?.RequestRefresh();
+                    _hudGit?.RequestRefresh(WorkingTreeListMaxAge);
                 }
                 catch { }
             });
@@ -3947,10 +4605,13 @@ namespace MultiTerminal.Docking
                     _terminal.TitleChanged -= OnTerminalTitleChanged;
                     _terminal.ProcessExited -= OnTerminalProcessExited;
                     _terminal.ContextMenuRequested -= OnTerminalContextMenuRequested;
+                    _terminal.ContextMenuDismissRequested -= OnTerminalContextMenuDismissRequested;
                     _terminal.Stop();
                     _terminal.Dispose();
                     _terminal = null;
                 }
+
+                _claudeSession.EndLaunch();   // task ec2ed636
             }
             base.Dispose(disposing);
         }
@@ -3961,6 +4622,200 @@ namespace MultiTerminal.Docking
         protected override string GetPersistString()
         {
             return typeof(TerminalDocument).FullName;
+        }
+    }
+
+    /// <summary>
+    /// Which Claude session is running in one pane right now (task ec2ed636), behind
+    /// <see cref="TerminalDocument.CurrentClaudeSessionId"/>. Pure, so the launch fencing is testable
+    /// without a WebView2-backed document.
+    ///
+    /// <para>The statusline poll runs on a thread-pool timer while launches begin and end on the UI
+    /// thread, and the previous process's statusline file stays on disk after it exits. Three
+    /// fences keep a dead session from being reported as running:</para>
+    /// <list type="bullet">
+    /// <item>a generation bumped at every launch boundary, which the poll captures before reading the
+    /// file, so a tick that straddles a boundary adopts nothing;</item>
+    /// <item>an active flag, so a tick that starts after an exit cannot adopt from the leftover file;</item>
+    /// <item>the launch start time, so a new launch cannot adopt the previous process's file before
+    /// its own Claude has written one.</item>
+    /// </list>
+    /// <para>Writes are under one lock; <see cref="SessionId"/> is a volatile read.</para>
+    /// </summary>
+    internal sealed class ClaudeSessionTracker
+    {
+        private readonly object _gate = new object();
+        private long _generation;
+        private bool _launchActive;
+        private long _launchStartedMs;
+        private volatile string _sessionId;
+        private volatile string _pendingResumeId;
+
+        /// <summary>The adopted session id of the running launch, or <c>null</c>.</summary>
+        public string SessionId => _sessionId;
+
+        /// <summary>
+        /// The session the running launch was started to resume (<c>--resume &lt;id&gt;</c>), recorded at
+        /// <see cref="BeginLaunch"/> so the launch prompt treats it as live BEFORE the statusline has
+        /// reported anything (pipeline Run 1: two quick resumes of one old session). Cleared when the
+        /// launch ends, and when a DIFFERENT session id is adopted (the resume forked or the user
+        /// switched session); kept when the same id is adopted.
+        /// </summary>
+        public string PendingResumeSessionId => _pendingResumeId;
+
+        /// <summary>The running launch's start time (Unix ms), or <c>null</c> when no launch is active.</summary>
+        public long? ActiveLaunchStartedMs
+        {
+            get { lock (_gate) { return _launchActive ? _launchStartedMs : (long?)null; } }
+        }
+
+        /// <summary>Changes at every <see cref="BeginLaunch"/> and <see cref="EndLaunch"/>.</summary>
+        public long Generation
+        {
+            get { lock (_gate) { return _generation; } }
+        }
+
+        /// <summary>
+        /// A launch has started at <paramref name="nowMs"/> (Unix ms); no session is known yet. A launch
+        /// that resumes a session passes its id as <paramref name="resumeSessionId"/>.
+        /// </summary>
+        public void BeginLaunch(long nowMs, string resumeSessionId = null)
+        {
+            lock (_gate)
+            {
+                _generation++;
+                _launchActive = true;
+                _launchStartedMs = nowMs;
+                _sessionId = null;
+                _pendingResumeId = string.IsNullOrWhiteSpace(resumeSessionId) ? null : resumeSessionId.Trim();
+            }
+        }
+
+        /// <summary>The launch's process has ended (or is being stopped); no session is running.</summary>
+        public void EndLaunch()
+        {
+            lock (_gate)
+            {
+                _generation++;
+                _launchActive = false;
+                _sessionId = null;
+                _pendingResumeId = null;
+            }
+        }
+
+        /// <summary>
+        /// Adopts <paramref name="sessionId"/> as the running session if, and only if, the generation
+        /// is still <paramref name="observedGeneration"/>, a launch is active, the file is this pane's
+        /// own, and it was written no earlier than the launch started. Returns whether it adopted.
+        /// </summary>
+        public bool TryAdopt(long observedGeneration, string sessionId, long? fileTimestampMs, bool ownPaneFile)
+            => TryAdopt(observedGeneration, sessionId, fileTimestampMs, ownPaneFile, out _, out _);
+
+        /// <summary>
+        /// <see cref="TryAdopt(long, string, long?, bool)"/>, also reporting whether the adoption CHANGED
+        /// the running session (task 7d20e94c item 1). <paramref name="changed"/> is true only when it
+        /// adopted AND the id differs (ordinal-ignore-case, the comparison the resume reservation uses)
+        /// from the one held just before; <paramref name="previousSessionId"/> is that id, which is
+        /// <c>null</c> for the first adoption of a launch because <see cref="BeginLaunch"/> forgets the
+        /// last launch's session. The statusline re-reports the same id on every refresh, so this is
+        /// what lets the pane raise <see cref="TerminalDocument.ClaudeSessionAdopted"/> once per change.
+        /// Both outs are decided under the same lock as the write, so two racing ticks cannot both see
+        /// one change.
+        /// </summary>
+        public bool TryAdopt(long observedGeneration, string sessionId, long? fileTimestampMs, bool ownPaneFile, out bool changed, out string previousSessionId)
+        {
+            changed = false;
+            previousSessionId = null;
+            if (string.IsNullOrEmpty(sessionId) || !ownPaneFile || fileTimestampMs == null) return false;
+            lock (_gate)
+            {
+                if (observedGeneration != _generation || !_launchActive || fileTimestampMs.Value < _launchStartedMs)
+                    return false;
+                previousSessionId = _sessionId;
+                changed = !string.Equals(previousSessionId, sessionId, StringComparison.OrdinalIgnoreCase);
+                _sessionId = sessionId;
+                if (_pendingResumeId != null && !string.Equals(_pendingResumeId, sessionId, StringComparison.OrdinalIgnoreCase))
+                    _pendingResumeId = null;
+                return true;
+            }
+        }
+    }
+
+    /// <summary>Args of <see cref="TerminalDocument.LaunchBegan"/> (task 7d20e94c item 1). Immutable.</summary>
+    public sealed class PaneLaunchBeganEventArgs : EventArgs
+    {
+        /// <summary>The pane's DocId.</summary>
+        public string DocId { get; }
+
+        /// <summary>The launch identity the pane adopted; <c>null</c> when the launch had no name (or the Unassigned placeholder).</summary>
+        public string TerminalName { get; }
+
+        /// <summary>The working directory passed to StartTerminal, as given (may be null).</summary>
+        public string WorkingDirectory { get; }
+
+        /// <summary>The project id the launch carried; <c>null</c> for a launch with no project (e.g. "Launch as...").</summary>
+        public string ProjectId { get; }
+
+        /// <summary>A <see cref="PaneLaunchKind"/> value.</summary>
+        public string Kind { get; }
+
+        /// <summary>The session this launch resumes (trimmed), or <c>null</c> for a new session.</summary>
+        public string ResumeSessionId { get; }
+
+        /// <summary>
+        /// The pane's Claude-session launch generation for this launch (pipeline Run 1): a
+        /// <see cref="ClaudeSessionAdoptedEventArgs"/> carrying another generation belongs to another launch.
+        /// </summary>
+        public long LaunchGeneration { get; }
+
+        public PaneLaunchBeganEventArgs(string docId, string terminalName, string workingDirectory, string projectId, string kind, string resumeSessionId, long launchGeneration)
+        {
+            DocId = docId;
+            TerminalName = terminalName;
+            WorkingDirectory = workingDirectory;
+            ProjectId = projectId;
+            Kind = kind;
+            ResumeSessionId = resumeSessionId;
+            LaunchGeneration = launchGeneration;
+        }
+    }
+
+    /// <summary>Args of <see cref="TerminalDocument.BatchCloseRequested"/> (task 7d20e94c item 8 review fix). Immutable.</summary>
+    public sealed class PaneBatchCloseRequestedEventArgs : EventArgs
+    {
+        public PaneBatchCloseRequestedEventArgs(IReadOnlyList<TerminalDocument> panes)
+        {
+            Panes = panes ?? Array.Empty<TerminalDocument>();
+        }
+
+        /// <summary>The panes to close, in tab order.</summary>
+        public IReadOnlyList<TerminalDocument> Panes { get; }
+    }
+
+    /// <summary>Args of <see cref="TerminalDocument.ClaudeSessionAdopted"/> (task 7d20e94c item 1). Immutable.</summary>
+    public sealed class ClaudeSessionAdoptedEventArgs : EventArgs
+    {
+        /// <summary>The pane's DocId.</summary>
+        public string DocId { get; }
+
+        /// <summary>The newly adopted session id (never null or empty).</summary>
+        public string SessionId { get; }
+
+        /// <summary>The id held just before within the same launch; <c>null</c> for a launch's first adoption.</summary>
+        public string PreviousSessionId { get; }
+
+        /// <summary>
+        /// The launch generation the adoption was made under (pipeline Run 1). The event is posted, so a
+        /// subscriber compares this with the launch it holds and drops an adoption of an earlier launch.
+        /// </summary>
+        public long LaunchGeneration { get; }
+
+        public ClaudeSessionAdoptedEventArgs(string docId, string sessionId, string previousSessionId, long launchGeneration)
+        {
+            DocId = docId;
+            SessionId = sessionId;
+            PreviousSessionId = previousSessionId;
+            LaunchGeneration = launchGeneration;
         }
     }
 

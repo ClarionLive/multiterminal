@@ -100,7 +100,11 @@ namespace MultiTerminal.Tests
             {
                 "OnChatInjectRequested",          // Chat panel + board Inject button
                 "OnChatReplyRequested",           // reply prompt (see ticket 1fcb266c)
-                "OnBrokerTerminalInjectRequested",// the self-clear submit tool
+                "OnBrokerTerminalInjectRequested",// the agent submit tool (not /clear)
+                "StartAgentClearWhenIdle",        // clear_my_context's /clear, typed once the pane is idle (ticket f7b472c9)
+                // InjectCompactWhenLineClearAsync (compact_my_context) left this path in ticket 354f1efa: it goes
+                // through TerminalControl.InjectAndSubmitUnlessTypedAsync, whose Enter the page sends only if
+                // nobody typed since the write (GuardedSubmit).
                 "ProcessNextMessage",             // message-injection fallback (tier 3)
                 "OnStartScreenNewProject",        // /new-project onboarding
                 "OnTaskDroppedOnTerminal",        // drag a card onto a pane

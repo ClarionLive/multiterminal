@@ -13,10 +13,12 @@ namespace MultiTerminal.API.Controllers
     public class MessagingController : ControllerBase
     {
         private readonly MessageBroker _broker;
+        private readonly MessagingCredentialStore _credentials;
 
-        public MessagingController(MessageBroker broker)
+        public MessagingController(MessageBroker broker, MessagingCredentialStore credentials)
         {
             _broker = broker;
+            _credentials = credentials;
         }
 
         /// <summary>
@@ -56,7 +58,11 @@ namespace MultiTerminal.API.Controllers
             if (string.IsNullOrEmpty(name))
                 return NotFound();
 
-            return Ok(new { name });
+            // nativeRoute (ticket 587152ca): whether MT holds this name's native messaging ingress. A yes/no,
+            // never the socket or token. The session's MCP server re-posts its credentials when it reads false,
+            // so a pane whose startup post never landed (Vela-2, 2026-11-30) heals instead of being reached
+            // only through the inbox file all day.
+            return Ok(new { name, nativeRoute = _credentials.Has(name) });
         }
 
         /// <summary>
@@ -143,8 +149,92 @@ namespace MultiTerminal.API.Controllers
             if (string.IsNullOrEmpty(request?.Name))
                 return Problem(detail: "Name is required", statusCode: 400);
 
+            // A session's ingress credential dies with the session, and the broker's teardown is what
+            // clears it: DisconnectTerminalByName snapshots the credential under _registrationLock and
+            // compare-and-clears it only when no live row still carries the name. This action used to
+            // clear by name unconditionally BEFORE that call (0ff1b520 item 3), which cut the ingress
+            // of a live same-name session whenever any one of them disconnected, and cleared a
+            // credential a new session had just stored. Removed by ticket 9a731cda item 4; there is
+            // one clear, and it is the guarded one.
             _broker.DisconnectTerminalByName(request.Name);
             return Ok(new { name = request.Name });
+        }
+
+        /// <summary>
+        /// Records a terminal's Claude Code cross-session messaging ingress, posted by the
+        /// SessionStart hook (ticket 0ff1b520, item 3).
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// The body carries a CREDENTIAL. It is held in memory only and never persisted — see
+        /// <see cref="MessagingCredentialStore"/> for why persisting it would be strictly worse than
+        /// useless. The response deliberately echoes nothing back but the name and a boolean: a
+        /// handler that returns what it just stored is the easiest way for a secret to end up in a
+        /// client log nobody was thinking about.
+        /// </para>
+        /// <para>
+        /// Format validation is intentionally minimal here because the hook already refuses malformed
+        /// values at the source, where the environment is visible. This end checks only that the
+        /// fields are present, so that a future non-hook caller cannot store blanks.
+        /// </para>
+        /// <para>
+        /// ORIGIN is checked (ticket 9a731cda item 3), by the broker, against the connected row that
+        /// holds the name: 409 when no live row holds it, when a pid-held row's owner pid is not
+        /// presented, or when a nonce-held row gets a different nonce. See
+        /// <see cref="MessageBroker.TryStoreMessagingCredentials"/> for the rules. Refusals are
+        /// logged by name and verdict only, never with the body.
+        /// </para>
+        /// </remarks>
+        /// <summary>
+        /// A caller-supplied name as it may appear in a log line: control characters out, at most 64 characters
+        /// (ticket 587152ca security review), so a refused post cannot forge extra log lines.
+        /// </summary>
+        private static string LogSafeName(string name)
+        {
+            string clean = new string((name ?? string.Empty).Where(c => !char.IsControl(c)).ToArray());
+            return clean.Length > 64 ? clean.Substring(0, 64) + "…" : clean;
+        }
+
+        [HttpPost("credentials")]
+        public IActionResult StoreMessagingCredentials([FromBody] StoreMessagingCredentialsRequest request)
+        {
+            if (string.IsNullOrWhiteSpace(request?.Name))
+                return Problem(detail: "Name is required", statusCode: 400);
+            if (string.IsNullOrWhiteSpace(request.Socket) || string.IsNullOrWhiteSpace(request.Token))
+                return Problem(detail: "Socket and token are required", statusCode: 400);
+
+            CredentialPostVerdict verdict = _broker.TryStoreMessagingCredentials(
+                _credentials, request.Name, request.SessionId, request.Socket, request.Token, request.OwnerPid, request.Nonce);
+
+            if (verdict != CredentialPostVerdict.Accepted)
+            {
+                _broker.DebugLogService?.Warning("MessagingController",
+                    $"Credential post for '{LogSafeName(request.Name)}' refused: {verdict}. ticket 9a731cda");
+            }
+
+            switch (verdict)
+            {
+                case CredentialPostVerdict.Accepted:
+                    break;
+                case CredentialPostVerdict.NotConnected:
+                    return Problem(detail: $"'{request.Name}' is not registered as a connected terminal", statusCode: 409);
+                case CredentialPostVerdict.OwnerPidMismatch:
+                    return Problem(detail: "Credentials must come from the terminal's owning process", statusCode: 409);
+                case CredentialPostVerdict.NonceMismatch:
+                    return Problem(detail: "Launch nonce does not match the terminal holding this name", statusCode: 409);
+                default:
+                    return Problem(detail: "Credentials could not be stored", statusCode: 400);
+            }
+
+            // Ticket 587152ca: an accepted post was silent, so "did this pane's credentials ever arrive?" had no
+            // answer in the log. The name and which proofs came with it; never the socket, token or nonce value.
+            _broker.DebugLogService?.Info("MessagingController",
+                $"Native credentials stored for '{LogSafeName(request.Name)}' (ownerPid {(request.OwnerPid != null ? "sent" : "absent")}, nonce {(string.IsNullOrEmpty(request.Nonce) ? "absent" : "sent")}).");
+
+            // Item 15: the name only, never the body. See MessageBroker.MessagingCredentialsStored.
+            _broker.NotifyMessagingCredentialsStored(request.Name);
+
+            return Ok(new { name = request.Name, stored = true });
         }
 
         /// <summary>
@@ -252,6 +342,35 @@ namespace MultiTerminal.API.Controllers
     public class DisconnectTerminalRequest
     {
         public string Name { get; set; }
+    }
+
+    /// <summary>
+    /// Body of <c>POST /api/messaging/credentials</c> (ticket 0ff1b520, item 3).
+    /// <see cref="Token"/> is a credential — do not log this object, and do not echo it back.
+    /// </summary>
+    public class StoreMessagingCredentialsRequest
+    {
+        public string Name { get; set; }
+
+        public string SessionId { get; set; }
+
+        public string Socket { get; set; }
+
+        public string Token { get; set; }
+
+        /// <summary>
+        /// PID of the Claude Code process posting (ticket 9a731cda item 3). Required, and must match,
+        /// when the terminal holding the name is pid-held (bound owner pid, no launch nonce). Ignored
+        /// for other rows.
+        /// </summary>
+        public int? OwnerPid { get; set; }
+
+        /// <summary>
+        /// The session's launch nonce (ticket 9a731cda item 3). When present it must match a
+        /// nonce-held row's nonce. Omitting it is accepted for now so the deployed SessionStart hook,
+        /// which sends none, keeps working; ticket c032a177 section D closes that.
+        /// </summary>
+        public string Nonce { get; set; }
     }
 
     public class UploadMessageImagesRequest

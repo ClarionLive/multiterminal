@@ -41,7 +41,8 @@ namespace MultiTerminal.Services
         private readonly BlockingCollection<DebugLogEntry> _writeQueue;
         private readonly Thread _writerThread;
         private readonly bool _fileLoggingEnabled;
-        private const int WriterFlushIntervalMs = 1000;
+        private const int DefaultWriterFlushIntervalMs = 1000;
+        private readonly int _writerFlushIntervalMs;
         private const int WriteQueueCapacity = 50000;
 
         // Overload telemetry: entries dropped because _writeQueue was full. A silent drop is a log that
@@ -113,9 +114,20 @@ namespace MultiTerminal.Services
         }
 
         public DebugLogService()
+            : this(LogDirectory, DefaultWriterFlushIntervalMs)
         {
+        }
+
+        /// <summary>
+        /// Test seam (task 5e1dea4c): a log directory other than the live one, and a shorter writer
+        /// idle interval so an idle gap can be exercised in milliseconds. Production uses the
+        /// parameterless constructor.
+        /// </summary>
+        internal DebugLogService(string logDir, int writerFlushIntervalMs)
+        {
+            _writerFlushIntervalMs = writerFlushIntervalMs;
+
             // Create log file with session start timestamp
-            string logDir = LogDirectory;
             try
             {
                 Directory.CreateDirectory(logDir);
@@ -178,7 +190,74 @@ namespace MultiTerminal.Services
             }
 
             // Raise event for UI update (subscribers should marshal to UI thread if needed)
-            LogMessageAdded?.Invoke(this, entry);
+            RaiseLogMessageAdded(entry);
+        }
+
+        /// <summary>
+        /// Task d41637ab: one subscriber's exception must never reach the code that called Log. That
+        /// caller is often a FileSystemWatcher or timer callback on a thread-pool thread, where an
+        /// unhandled exception ends the process: on 2026-10-16 a DebugPanel ListView fault, raised
+        /// through CodeGraphWatcher's error logging, took MultiTerminal down. Each subscriber is
+        /// called on its own, so a failing one does not starve the rest. The failure goes to
+        /// Debug.WriteLine, not to Log, which would raise into the same subscriber again.
+        /// </summary>
+        private void RaiseLogMessageAdded(DebugLogEntry entry)
+        {
+            var handlers = LogMessageAdded;
+            if (handlers == null) return;
+            foreach (EventHandler<DebugLogEntry> handler in handlers.GetInvocationList())
+            {
+                try
+                {
+                    handler(this, entry);
+                }
+                catch (Exception ex)
+                {
+                    ReportSubscriberFault(nameof(LogMessageAdded), ex);
+                }
+            }
+        }
+
+        /// <summary>Same isolation for LogCleared, which DebugController raises on a REST thread.</summary>
+        private void RaiseLogCleared()
+        {
+            var handlers = LogCleared;
+            if (handlers == null) return;
+            foreach (EventHandler handler in handlers.GetInvocationList())
+            {
+                try
+                {
+                    handler(this, EventArgs.Empty);
+                }
+                catch (Exception ex)
+                {
+                    ReportSubscriberFault(nameof(LogCleared), ex);
+                }
+            }
+        }
+
+        private const long SubscriberFaultReportIntervalMs = 5000;
+        private long _lastSubscriberFaultReportMs = long.MinValue;
+        private long _subscriberFaultsReported;
+
+        /// <summary>Test seam (InternalsVisibleTo): how many subscriber faults have been written out.</summary>
+        internal long SubscriberFaultsReported => Interlocked.Read(ref _subscriberFaultsReported);
+
+        /// <summary>
+        /// At most one report per <see cref="SubscriberFaultReportIntervalMs"/>. Unlimited reporting
+        /// would loop: with system-wide capture on, Debug.WriteLine from this process comes back as an
+        /// OutputDebugString message, which raises LogMessageAdded again into the subscriber that just
+        /// threw (OutputDebugStringListener does not filter out our own pid).
+        /// </summary>
+        private void ReportSubscriberFault(string eventName, Exception ex)
+        {
+            long now = Environment.TickCount64;
+            long last = Interlocked.Read(ref _lastSubscriberFaultReportMs);
+            if (last != long.MinValue && now - last < SubscriberFaultReportIntervalMs) return;
+            if (Interlocked.CompareExchange(ref _lastSubscriberFaultReportMs, now, last) != last) return;
+
+            Interlocked.Increment(ref _subscriberFaultsReported);
+            System.Diagnostics.Debug.WriteLine($"[DebugLogService] {eventName} subscriber threw: {ex}");
         }
 
         /// <summary>
@@ -227,7 +306,7 @@ namespace MultiTerminal.Services
         public void Clear()
         {
             while (_logQueue.TryDequeue(out _)) { }
-            LogCleared?.Invoke(this, EventArgs.Empty);
+            RaiseLogCleared();
         }
 
         /// <summary>
@@ -362,7 +441,7 @@ namespace MultiTerminal.Services
             }
 
             // Raise event for UI update
-            LogMessageAdded?.Invoke(this, entry);
+            RaiseLogMessageAdded(entry);
         }
 
         /// <summary>
@@ -396,17 +475,28 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Background writer loop. Blocks up to <see cref="WriterFlushIntervalMs"/> for the next
+        /// Background writer loop. Blocks up to the writer interval (<see cref="DefaultWriterFlushIntervalMs"/>
+        /// in production) for the next
         /// entry, then drains every entry currently available and flushes ONCE per batch. This is
         /// what turns N synchronous per-line flushes into one flush per batch (the buffering win).
-        /// Exits when the queue is completed (Dispose) and fully drained.
+        /// Exits ONLY when the queue is completed (Dispose) and fully drained.
+        ///
+        /// <para><b>An idle interval is not the end (task 5e1dea4c).</b> <c>TryTake(out, timeout)</c>
+        /// returns false on a timeout as well as on completion. The loop used to be
+        /// <c>while (TryTake(out e, 1000))</c>, so the first second with nothing to log ended the
+        /// writer thread for the rest of the session: log files stopped a few seconds after
+        /// startup (2026-10-01's at 08:28:40, 15 KB) while the in-memory buffer, which does not go
+        /// through this thread, kept rolling. (The multi-MB files there are, presumably, sessions
+        /// that never went a full second without a log line.) A timeout now just goes round again.</para>
         /// </summary>
         private void WriterLoop()
         {
             try
             {
-                while (_writeQueue.TryTake(out var entry, WriterFlushIntervalMs))
+                while (!_writeQueue.IsCompleted)
                 {
+                    if (!_writeQueue.TryTake(out var entry, _writerFlushIntervalMs)) continue;
+
                     lock (_fileLock)
                     {
                         if (_logWriter == null) continue;

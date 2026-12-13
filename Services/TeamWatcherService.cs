@@ -32,6 +32,31 @@ namespace MultiTerminal.Services
         /// Used to resolve the spawner terminal when SpawnerName is unknown.
         /// </summary>
         public string ParentSessionId { get; set; }
+        /// <summary>
+        /// The Claude config directory (canonical, trailing separator) this team or transcript was
+        /// found under. Roots come only from <see cref="ClaudeProfileResolver.GetAllRoots()"/>.
+        /// </summary>
+        public string ConfigRoot { get; set; }
+        /// <summary>
+        /// The team's identity across profiles (see <see cref="TeamWatcherService.BuildTeamKey"/>):
+        /// the bare team name under the Default root, name plus root under any other. Subscribers
+        /// that key anything on a team must use this, never <see cref="TeamName"/>, because the same
+        /// team name can exist under two profiles. Null for a non-team subagent.
+        /// </summary>
+        public string TeamKey { get; set; }
+        /// <summary>
+        /// For a non-team subagent: the key of its panel
+        /// (<see cref="TeamWatcherService.BuildSubagentPanelKey"/>), which carries the config root for
+        /// any profile but Default, so two profiles can each have a subagent of the same name. Null
+        /// for a team member.
+        /// </summary>
+        public string SubagentPanelKey { get; set; }
+        /// <summary>
+        /// True when a member that had completed got new work (268acc24): a message woke it, in the
+        /// same transcript or a new one. Its card may still be on screen (On Complete = Keep open), and
+        /// then it is re-attached rather than duplicated; otherwise a new card is made.
+        /// </summary>
+        public bool IsWake { get; set; }
     }
 
     /// <summary>
@@ -46,10 +71,28 @@ namespace MultiTerminal.Services
         /// Used by MainForm to find and clean up orphan panels by transcript path match.
         /// </summary>
         public List<string> TranscriptPaths { get; set; } = new();
+        /// <summary>The Claude config directory (canonical, trailing separator) the team lived under.</summary>
+        public string ConfigRoot { get; set; }
+        /// <summary>True when <see cref="ConfigRoot"/> is the Default profile's directory (its subagent
+        /// panel keys carry no root; see <see cref="TeamWatcherService.BuildSubagentPanelKey"/>).</summary>
+        public bool IsDefaultRoot { get; set; }
+        /// <summary>The team's identity across profiles; see <see cref="TeammateDiscoveredEventArgs.TeamKey"/>.</summary>
+        public string TeamKey { get; set; }
     }
 
+    /// <summary>One Claude config directory the team watcher covers, and the folders it watches there.</summary>
+    /// <param name="Root">The config directory, canonical with a trailing separator.</param>
+    /// <param name="TeamsDir">The root's teams folder.</param>
+    /// <param name="ProjectsDir">The root's projects folder.</param>
+    /// <param name="AppProjectDir">The folder under ProjectsDir for the slug of MT's own working directory.</param>
+    /// <param name="IsDefault">True for the Default profile's directory.</param>
+    internal sealed record TeamWatchRoot(string Root, string TeamsDir, string ProjectsDir, string AppProjectDir, bool IsDefault);
+
+    /// <summary>What the watcher is told to cover: every configured root, and which one is Default's.</summary>
+    internal sealed record TeamWatchRootSet(IReadOnlyList<string> Roots, string DefaultRoot);
+
     /// <summary>
-    /// Watches ~/.claude/teams/ for native Claude Code agent teams and creates
+    /// Watches teams/ under every configured Claude profile folder for native Claude Code agent teams and creates
     /// TranscriptTailer instances for each discovered teammate. This is the
     /// "tmux replacement" — making invisible in-process teammates visible
     /// in MultiTerminal's Agent Panel.
@@ -58,29 +101,57 @@ namespace MultiTerminal.Services
     ///   ~/.claude/teams/{team-name}/config.json     → team config with members
     ///   ~/.claude/teams/{team-name}/inboxes/{name}.json → per-agent inbox
     ///   ~/.claude/projects/{slug}/{session}/subagents/agent-{id}.jsonl → transcripts
+    ///
+    /// Ticket c8ee0eec item 12: "~/.claude" above stands for EACH root in
+    /// <see cref="ClaudeProfileResolver.GetAllRoots()"/>. A pane running under a second profile writes
+    /// its teams and projects folders under that profile's folder. Rules:
+    ///   - Roots come only from the resolver; nothing else is ever watched. The set is re-read every
+    ///     <see cref="DefaultRefreshInterval"/> (there is no settings-changed signal to hook), which is
+    ///     also what picks up a profile folder that did not exist yet and drops a removed profile.
+    ///   - A team is keyed on (root, name), never on the name alone: see <see cref="BuildTeamKey"/>.
+    ///   - A team's transcripts are looked for under the SAME root its config.json was found in. The
+    ///     lead's Claude Code process wrote both, so that root is the lead pane's profile by
+    ///     construction; no terminal lookup is involved.
     /// </summary>
     public class TeamWatcherService : IDisposable
     {
-        private readonly string _teamsDir;
-        private readonly string _projectDir;
-        private readonly Dictionary<string, TeamState> _activeTeams = new Dictionary<string, TeamState>();
-        private FileSystemWatcher _teamsRootWatcher;
+        /// <summary>How often the configured root set is re-read from the resolver.</summary>
+        internal static readonly TimeSpan DefaultRefreshInterval = TimeSpan.FromSeconds(30);
 
-        private bool _disposed;
+        private readonly string _projectSlug;
+        private readonly Func<TeamWatchRootSet> _rootsProvider;
+        private readonly TimeSpan _refreshInterval;
+
+        // Guards _roots and the add/remove of whole roots. Order: _rootsLock, then RootState.Sync,
+        // then _trackedSubagentFiles. Watcher callbacks take only the last two.
+        private readonly object _rootsLock = new object();
+        private readonly Dictionary<string, RootState> _roots = new Dictionary<string, RootState>(StringComparer.OrdinalIgnoreCase);
+        private Timer _refreshTimer;
+        private volatile bool _started;
+
+        // Keyed on BuildTeamKey(root, name), NOT the team name: two profiles can each have a team
+        // called "review", and they must never share a TeamState. Concurrent because each root's
+        // watchers call in on their own threads: two roots can add a team at the same instant.
+        // That covers THIS MAP ONLY (adding, finding and removing a TeamState). The collections inside
+        // a TeamState are plain ones, read and changed only under that team's ConfigReadLock (925c8cff;
+        // see "A team's state and its lock" near WithTeamLock).
+        private readonly ConcurrentDictionary<string, TeamState> _activeTeams = new ConcurrentDictionary<string, TeamState>();
+
+        private volatile bool _disposed;
 
         // Project-level subagent watching (non-team agents)
         private readonly HashSet<string> _trackedSubagentFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, TranscriptTailer> _orphanTailers = new Dictionary<string, TranscriptTailer>(StringComparer.OrdinalIgnoreCase);
-        private readonly List<FileSystemWatcher> _projectWatchers = new List<FileSystemWatcher>();
+        private readonly OrphanSubagentRegistry _orphanRegistry = new OrphanSubagentRegistry();
         private readonly HashSet<string> _watchedProjectDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // Track agent names from recently-deleted teams to prevent orphan watcher from
-        // creating stale panels. Entries auto-expire after 60 seconds.
+        // creating stale panels. Entries auto-expire after 60 seconds. Keyed on RetiredKey(root, name):
+        // a team deleted under one profile must not hide a same-named subagent of another.
         private readonly ConcurrentDictionary<string, DateTime> _retiredTeamAgentNames = new(StringComparer.OrdinalIgnoreCase);
 
         public event EventHandler<TeammateDiscoveredEventArgs> TeammateDiscovered;
         public event EventHandler<TeamRemovedEventArgs> TeamRemoved;
-        public event EventHandler<(string TeamName, string MemberName)> MemberRemoved;
+        public event EventHandler<(string TeamName, string MemberName, string TeamKey)> MemberRemoved;
         public event EventHandler<TeammateDiscoveredEventArgs> SubagentDiscovered;
         public event EventHandler<(string TeamName, string MemberName, AgentMessage Message, string SpawnerName)> TeamMessageSent;
 
@@ -99,186 +170,944 @@ namespace MultiTerminal.Services
             DebugLogService?.Info("TeamWatcher", msg);
         }
 
+        private void LogWarning(string msg)
+        {
+            DebugLogService?.Warning("TeamWatcher", msg);
+        }
+
         private void LogError(string msg)
         {
             DebugLogService?.Error("TeamWatcher", msg);
         }
 
-        public TeamWatcherService(string projectSlug)
-        {
-            string userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-            _teamsDir = Path.Combine(userHome, ".claude", "teams");
-            _projectDir = Path.Combine(userHome, ".claude", "projects", projectSlug);
+        // ── A team's state and its lock ───────────────────────────────────────
+        //
+        // 925c8cff: every read and change of a TeamState's member collections (TrackedMembers,
+        // MemberTailers, MatchedTranscripts, KnownMembers, Watchers, WatchedSubagentDirs, ConfigWatcher)
+        // happens under that team's ConfigReadLock. Nothing that raises an event or runs a tailer's
+        // read (a tailer's start, AddTranscriptFile, Dispose) runs under it: those go into a "deferred"
+        // list that the holder runs after releasing the lock (RunDeferred).
+        //
+        // Lock order: a thread holds at most ONE team's ConfigReadLock, and takes it holding no lock of
+        // a tailer. Under it, these may be taken: _trackedSubagentFiles, the orphan registry's lock,
+        // _watchedProjectDirs, root.ProjectWatchers. None of those is held while a ConfigReadLock is
+        // taken. root.Sync and _rootsLock may be held when one is taken (StartRoot reaches
+        // IsFileClaimedByTeam; StopRoot reaches CleanupTeam), and are never taken under one.
+        // IsFileClaimedByTeam takes each team's lock in turn, which is why the orphan-subagent watching
+        // that a config read starts is deferred rather than run under the reading team's lock.
 
-            Log($"Teams dir: {_teamsDir}");
-            Log($"Project dir: {_projectDir}");
+        /// <summary>
+        /// Run <paramref name="body"/> under the team's lock if the state is still the team's current
+        /// one, then run what it deferred with the lock released. False when the state was not current.
+        /// </summary>
+        private bool WithTeamLock(TeamState state, Action<List<Action>> body)
+        {
+            var deferred = new List<Action>();
+            lock (state.ConfigReadLock)
+            {
+                if (!IsCurrentTeamState(state)) return false;
+                body(deferred);
+            }
+            RunDeferred(deferred);
+            return true;
+        }
+
+        /// <summary>Run work deferred out of a team's lock, in order; one failure does not stop the rest.</summary>
+        private void RunDeferred(List<Action> deferred)
+        {
+            foreach (var work in deferred)
+            {
+                try
+                {
+                    work();
+                }
+#pragma warning disable CA1031 // Runs on watcher and pool threads: log, as the code it was deferred from did.
+                catch (Exception ex)
+#pragma warning restore CA1031
+                {
+                    LogError($"Deferred team work failed: {ex.Message}");
+                }
+            }
+        }
+
+        public TeamWatcherService(string projectSlug)
+            : this(projectSlug, ResolverRoots, DefaultRefreshInterval)
+        {
         }
 
         /// <summary>
-        /// Start watching for native agent teams.
-        /// Scans existing teams on startup and watches for new team directories.
+        /// Test seam (InternalsVisibleTo): the root set comes from <paramref name="rootsProvider"/>
+        /// instead of the resolver, and a zero <paramref name="refreshInterval"/> means no timer (the
+        /// test calls <see cref="RefreshRoots"/> itself).
+        /// </summary>
+        internal TeamWatcherService(string projectSlug, Func<TeamWatchRootSet> rootsProvider, TimeSpan refreshInterval)
+        {
+            _projectSlug = projectSlug;
+            _rootsProvider = rootsProvider ?? throw new ArgumentNullException(nameof(rootsProvider));
+            _refreshInterval = refreshInterval;
+        }
+
+        /// <summary>The production root set: every configured profile folder, from the resolver only.</summary>
+        private static TeamWatchRootSet ResolverRoots()
+        {
+            string defaultDir = ClaudeProfileResolver.GetConfigDir(null);
+            return new TeamWatchRootSet(
+                ClaudeProfileResolver.GetAllRoots(),
+                defaultDir == null ? null : defaultDir + Path.DirectorySeparatorChar);
+        }
+
+        // ── Pure decisions (unit-tested) ──────────────────────────────────────
+
+        /// <summary>
+        /// Pure: the folders to watch for a list of config roots. Blank roots are dropped, a missing
+        /// trailing separator is added, and duplicates (case-insensitive) collapse to the first. Nothing
+        /// is added that is not in <paramref name="roots"/>.
+        /// </summary>
+        internal static IReadOnlyList<TeamWatchRoot> BuildWatchPlan(IReadOnlyList<string> roots, string defaultRoot, string projectSlug)
+        {
+            var plan = new List<TeamWatchRoot>();
+            if (roots == null) return plan;
+
+            string normalizedDefault = WithTrailingSeparator(defaultRoot);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string raw in roots)
+            {
+                string root = WithTrailingSeparator(raw);
+                if (root == null || !seen.Add(root)) continue;
+
+                string projectsDir = Path.Combine(root, "projects");
+                plan.Add(new TeamWatchRoot(
+                    root,
+                    Path.Combine(root, "teams"),
+                    projectsDir,
+                    Path.Combine(projectsDir, projectSlug ?? "unknown"),
+                    normalizedDefault != null && string.Equals(root, normalizedDefault, StringComparison.OrdinalIgnoreCase)));
+            }
+            return plan;
+        }
+
+        /// <summary>
+        /// Pure: a team's identity. Under the Default root it is the bare team name, so everything
+        /// keyed on it behaves exactly as it did before profiles existed. Under any other root it is
+        /// <c>name|root</c>. '|' cannot appear in a Windows folder name, so a non-default key can
+        /// never equal a default one.
+        /// </summary>
+        internal static string BuildTeamKey(string root, string teamName, bool isDefaultRoot) =>
+            isDefaultRoot ? teamName : teamName + "|" + root;
+
+        /// <summary>Prefix of every non-team subagent panel key.</summary>
+        internal const string SubagentPanelPrefix = "subagent:";
+
+        /// <summary>
+        /// Pure: the panel key of a non-team subagent. The same (root, name) rule as
+        /// <see cref="BuildTeamKey"/>: <c>subagent:name</c> under the Default root (as before profiles
+        /// existed), <c>subagent:name|root</c> under any other, so a same-named subagent under a second
+        /// profile gets its own panel instead of being taken for the first one's.
+        /// </summary>
+        internal static string BuildSubagentPanelKey(string root, string memberName, bool isDefaultRoot) =>
+            SubagentPanelPrefix + BuildTeamKey(root, memberName, isDefaultRoot);
+
+        /// <summary>
+        /// Pure: when <paramref name="panelKey"/> is a subagent panel key that belongs to
+        /// <paramref name="root"/>, its subagent name; else null. A key with no root part belongs to
+        /// the Default root and to no other. The root is what follows the LAST '|': a root cannot
+        /// contain one, a name could. (A Default-root subagent whose name contains '|' therefore reads
+        /// as belonging to no configured root and is matched by nothing here; a removed team still
+        /// finds its panel by transcript path.)
+        /// </summary>
+        internal static string SubagentNameIfUnderRoot(string panelKey, string root, bool isDefaultRoot)
+        {
+            if (panelKey == null || !panelKey.StartsWith(SubagentPanelPrefix, StringComparison.Ordinal))
+                return null;
+
+            string rest = panelKey.Substring(SubagentPanelPrefix.Length);
+            int bar = rest.LastIndexOf('|');
+            if (bar < 0)
+                return isDefaultRoot ? rest : null;
+
+            return !isDefaultRoot && string.Equals(rest.Substring(bar + 1), root, StringComparison.OrdinalIgnoreCase)
+                ? rest.Substring(0, bar)
+                : null;
+        }
+
+        /// <summary>
+        /// Pure: which orphan subagent panels a removed team takes with it. Only panels under the
+        /// team's OWN root (<see cref="SubagentNameIfUnderRoot"/>) are candidates, so removing one
+        /// profile's team never closes another profile's subagent panels. Within the root a panel
+        /// matches a member by name, in either direction and ignoring case ("Agent Alice" for member
+        /// "Alice", or the reverse), as it did before profiles existed.
+        /// </summary>
+        internal static List<string> SelectOrphanSubagentPanels(IEnumerable<string> panelKeys, IEnumerable<string> memberNames, string root, bool isDefaultRoot)
+        {
+            var selected = new List<string>();
+            var names = (memberNames ?? Enumerable.Empty<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
+            if (names.Count == 0 || panelKeys == null)
+                return selected;
+
+            foreach (string key in panelKeys)
+            {
+                string orphanName = SubagentNameIfUnderRoot(key, root, isDefaultRoot);
+                if (string.IsNullOrEmpty(orphanName))
+                    continue;
+
+                if (names.Any(name => orphanName.Contains(name, StringComparison.OrdinalIgnoreCase)
+                                      || name.Contains(orphanName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    selected.Add(key);
+                }
+            }
+
+            return selected;
+        }
+
+        /// <summary>
+        /// Pure: where the transcripts of a session started in <paramref name="leadCwd"/> live for the
+        /// profile whose config directory is <paramref name="root"/>.
+        /// </summary>
+        internal static string GetLeadProjectDir(string root, string leadCwd) =>
+            Path.Combine(root, "projects", GetClaudeProjectSlug(leadCwd));
+
+        /// <summary>
+        /// The project folder that holds the lead session's transcripts NOW (GH #89). The team config
+        /// records the lead's cwd when the team was created, but Claude Code moves a session's folder
+        /// to the project folder of its current directory, so a lead that has since entered a worktree
+        /// keeps its session (and its teammates' transcripts) under that worktree's folder instead, and
+        /// may leave the old folder behind. Returns the project folder (the starting one included) whose
+        /// copy of the session was written most recently, judged by the session folder and its
+        /// <c>subagents</c> folder (a new teammate's file updates the latter); ties keep
+        /// <paramref name="projectDir"/>, and so does a session found nowhere.
+        /// </summary>
+        internal static string FindLeadSessionProjectDir(string projectDir, string leadSessionId)
+        {
+            if (string.IsNullOrEmpty(projectDir) || string.IsNullOrEmpty(leadSessionId))
+                return projectDir;
+
+            string projectsDir = Path.GetDirectoryName(projectDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            if (string.IsNullOrEmpty(projectsDir) || !Directory.Exists(projectsDir))
+                return projectDir;
+
+            static DateTime? LastWrite(string folder, string sessionId)
+            {
+                var sessionDir = new DirectoryInfo(Path.Combine(folder, sessionId));
+                if (!sessionDir.Exists) return null;
+                var subagentsDir = new DirectoryInfo(Path.Combine(sessionDir.FullName, "subagents"));
+                return subagentsDir.Exists && subagentsDir.LastWriteTimeUtc > sessionDir.LastWriteTimeUtc
+                    ? subagentsDir.LastWriteTimeUtc
+                    : sessionDir.LastWriteTimeUtc;
+            }
+
+            try
+            {
+                string best = null;
+                DateTime bestWrite = DateTime.MinValue;
+                if (LastWrite(projectDir, leadSessionId) is DateTime startWrite)
+                {
+                    best = projectDir;
+                    bestWrite = startWrite;
+                }
+
+                foreach (var candidate in Directory.EnumerateDirectories(projectsDir))
+                {
+                    if (LastWrite(candidate, leadSessionId) is DateTime write && write > bestWrite)
+                    {
+                        best = candidate;
+                        bestWrite = write;
+                    }
+                }
+
+                return best ?? projectDir;
+            }
+            catch (IOException) { return projectDir; }
+            catch (UnauthorizedAccessException) { return projectDir; }
+        }
+
+        /// <summary>
+        /// The config root (trailing separator) of the profile a pane was launched under, for comparing
+        /// with an event's ConfigRoot. Null or blank = Default. Returns null when that profile cannot be
+        /// resolved (removed from Settings, folder gone): the caller must then treat the pane as
+        /// belonging to no known root rather than to Default.
+        /// <para>The pane-to-folder answer is <see cref="ClaudeProfileDataRoots.ForProfileName(string)"/>,
+        /// the one resolver every session-data reader uses (it also requires the folder to exist and
+        /// logs a skip once); this only adds the separator the watcher's roots carry.</para>
+        /// </summary>
+        public static string GetConfigRootForProfileName(string profileName) =>
+            GetConfigRootForProfileName(profileName, ClaudeProfileResolver.CurrentContext());
+
+        internal static string GetConfigRootForProfileName(string profileName, ClaudeProfileContext ctx)
+        {
+            var root = ClaudeProfileDataRoots.ForProfileName(profileName, ctx);
+            return root == null ? null : root.ConfigDir + Path.DirectorySeparatorChar;
+        }
+
+        private static string WithTrailingSeparator(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            return Path.EndsInDirectorySeparator(path) ? path : path + Path.DirectorySeparatorChar;
+        }
+
+        private static string RetiredKey(RootState root, string agentName) => root.Plan.Root + "\n" + agentName;
+
+        private bool Gone(RootState root) => _disposed || root.Stopped;
+
+        private static bool IsUnder(RootState root, string path) =>
+            path != null && path.StartsWith(root.Plan.Root, StringComparison.OrdinalIgnoreCase);
+
+        // ── Root lifecycle ────────────────────────────────────────────────────
+
+        /// <summary>
+        /// Start watching for native agent teams under every configured root, and keep the root set
+        /// current. Only NEW team directories are reacted to; nothing from a previous session is restored.
         /// </summary>
         public void StartWatching()
         {
             if (_disposed) return;
+            _started = true;
 
-            // Ensure teams directory exists
-            if (!Directory.Exists(_teamsDir))
-            {
-                Log($" Teams directory does not exist yet: {_teamsDir}");
-                // Watch for the directory to be created
-                string parentDir = Path.GetDirectoryName(_teamsDir);
-                if (parentDir != null && Directory.Exists(parentDir))
-                {
-                    _teamsRootWatcher = new FileSystemWatcher(parentDir)
-                    {
-                        Filter = "teams",
-                        NotifyFilter = NotifyFilters.DirectoryName,
-                        EnableRaisingEvents = true
-                    };
-                    _teamsRootWatcher.Created += (s, e) =>
-                    {
-                        _teamsRootWatcher?.Dispose();
-                        _teamsRootWatcher = null;
-                        StartWatchingTeamsDir();
-                    };
-                }
-                // Still watch for non-team subagents even when no teams dir exists
-                StartProjectSubagentWatching();
-                return;
-            }
+            RefreshRoots();
 
-            StartWatchingTeamsDir();
-
-            // Also watch for non-team subagents at the project level
-            StartProjectSubagentWatching();
+            if (_refreshInterval > TimeSpan.Zero && _refreshTimer == null)
+                _refreshTimer = new Timer(_ => RefreshRootsFromTimer(), null, _refreshInterval, _refreshInterval);
         }
 
-        private void StartWatchingTeamsDir()
+        /// <summary>
+        /// The timer's entry point. An exception that leaves a timer callback ends the process, so
+        /// whatever a refresh throws (a subscriber of TeamRemoved, a watcher that will not dispose) is
+        /// logged here and the next tick tries again.
+        /// </summary>
+        private void RefreshRootsFromTimer()
         {
-            if (!Directory.Exists(_teamsDir)) return;
+            try
+            {
+                RefreshRoots();
+            }
+#pragma warning disable CA1031 // Timer thread: any escape terminates MultiTerminal.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                LogError($"Refreshing the Claude profile folders failed; will retry: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Raise TeamRemoved for teams taken down while <c>_rootsLock</c> was held, now that it is not:
+        /// a subscriber must not run inside the lock. One failing subscriber does not stop the rest.
+        /// </summary>
+        private void RaiseTeamsRemoved(List<TeamRemovedEventArgs> removed)
+        {
+            foreach (var args in removed)
+            {
+                try
+                {
+                    TeamRemoved?.Invoke(this, args);
+                }
+#pragma warning disable CA1031 // A subscriber's failure must not leave the other removed teams' panels open, nor reach the timer thread.
+                catch (Exception ex)
+#pragma warning restore CA1031
+                {
+                    LogError($"A TeamRemoved subscriber failed for team '{args.TeamName}': {ex.Message}");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Re-read the configured roots and reconcile: stop watching a root that is no longer
+        /// configured (its teams are removed and its panels closed), start a new one, and retry the
+        /// parts of a known root whose folders did not exist last time. Runs on a timer; safe to call
+        /// directly (e.g. from a future settings-changed signal). A run that overlaps another is skipped.
+        /// </summary>
+        public void RefreshRoots()
+        {
+            if (_disposed || !_started) return;
+            if (!Monitor.TryEnter(_rootsLock)) return;
+            var removed = new List<TeamRemovedEventArgs>();
+            try
+            {
+                if (_disposed || !_started) return;
+
+                IReadOnlyList<TeamWatchRoot> plan;
+                try
+                {
+                    var set = _rootsProvider();
+                    plan = BuildWatchPlan(set?.Roots, set?.DefaultRoot, _projectSlug);
+                }
+                catch (Exception ex)
+                {
+                    // Keep what we have: a settings read that failed says nothing about which roots exist.
+                    LogError($"Could not read the Claude profile folders; keeping the current set: {ex.Message}");
+                    return;
+                }
+
+                var wanted = new HashSet<string>(plan.Select(p => p.Root), StringComparer.OrdinalIgnoreCase);
+                foreach (var stale in _roots.Values.Where(r => !wanted.Contains(r.Plan.Root)).ToList())
+                {
+                    _roots.Remove(stale.Plan.Root);
+                    try
+                    {
+                        StopRoot(stale, removed);
+                        LogInfo($"Stopped watching (no longer a configured Claude profile folder): {stale.Plan.Root}");
+                    }
+#pragma warning disable CA1031 // One root that will not stop cleanly must not keep the others from being reconciled (or reach the timer thread).
+                    catch (Exception ex)
+#pragma warning restore CA1031
+                    {
+                        LogError($"Error while stopping the watchers for '{stale.Plan.Root}': {ex.Message}");
+                    }
+                }
+
+                foreach (var entry in plan)
+                {
+                    if (!_roots.TryGetValue(entry.Root, out var root))
+                    {
+                        root = new RootState(entry);
+                        _roots[entry.Root] = root;
+                        Log($"Teams dir: {entry.TeamsDir}");
+                        Log($"Project dir: {entry.AppProjectDir}");
+                    }
+                    StartRoot(root);
+                }
+            }
+            finally
+            {
+                Monitor.Exit(_rootsLock);
+                RaiseTeamsRemoved(removed);
+            }
+        }
+
+        /// <summary>
+        /// Idempotent: start whatever part of this root is not running yet. A root whose folder does not
+        /// exist (a profile never used) is skipped and logged once; the next refresh tries again.
+        /// </summary>
+        private void StartRoot(RootState root)
+        {
+            try
+            {
+                lock (root.Sync)
+                {
+                    if (Gone(root)) return;
+
+                    if (!Directory.Exists(root.Plan.Root))
+                    {
+                        root.TeamsSeenMissingUtc ??= DateTime.UtcNow;
+                        if (!root.MissingLogged)
+                        {
+                            root.MissingLogged = true;
+                            LogInfo($"Claude profile folder does not exist yet; it will be watched once it appears: {root.Plan.Root}");
+                        }
+                        return;
+                    }
+                    root.MissingLogged = false;
+
+                    EnsureTeamsWatching(root);
+                    EnsureProjectSubagentWatching(root);
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError($"Error starting watchers for '{root.Plan.Root}': {ex.Message}");
+            }
+        }
+
+        /// <summary>Caller holds <c>root.Sync</c>.</summary>
+        private void EnsureTeamsWatching(RootState root)
+        {
+            if (root.TeamsStarted) return;
+            string teamsDir = root.Plan.TeamsDir;
+
+            if (!Directory.Exists(teamsDir))
+            {
+                root.TeamsSeenMissingUtc ??= DateTime.UtcNow;
+                if (root.TeamsRootWatcher != null) return; // already waiting for it
+
+                Log($" Teams directory does not exist yet: {teamsDir}");
+
+                // Watch for the directory to be created
+                var pending = new FileSystemWatcher(Path.TrimEndingDirectorySeparator(root.Plan.Root))
+                {
+                    Filter = "teams",
+                    NotifyFilter = NotifyFilters.DirectoryName
+                };
+                pending.Created += (s, e) =>
+                {
+                    if (Gone(root)) return;
+                    try
+                    {
+                        lock (root.Sync)
+                        {
+                            if (!Gone(root)) EnsureTeamsWatching(root);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        LogError($"Error starting teams watcher for '{teamsDir}': {ex.Message}");
+                    }
+                };
+                root.TeamsRootWatcher = pending;
+                pending.EnableRaisingEvents = true;
+
+                // The folder may have appeared between the check and the watcher going live.
+                if (!Directory.Exists(teamsDir)) return;
+            }
+
+            // The placeholder (if any) has done its job.
+            root.TeamsRootWatcher?.Dispose();
+            root.TeamsRootWatcher = null;
 
             // Watch for new team subdirectories
-            _teamsRootWatcher = new FileSystemWatcher(_teamsDir)
+            var watcher = new FileSystemWatcher(teamsDir)
             {
-                NotifyFilter = NotifyFilters.DirectoryName,
-                EnableRaisingEvents = true
+                NotifyFilter = NotifyFilters.DirectoryName
             };
-            _teamsRootWatcher.Created += OnTeamDirectoryCreated;
-            _teamsRootWatcher.Deleted += OnTeamDirectoryDeleted;
+            watcher.Created += (s, e) => OnTeamDirectoryCreated(root, e);
+            watcher.Deleted += (s, e) => OnTeamDirectoryDeleted(root, e);
+            root.TeamsRootWatcher = watcher;
+            root.TeamsStarted = true;
+            watcher.EnableRaisingEvents = true;
 
-            LogInfo($"Started watching: {_teamsDir}");
-
+            LogInfo($"Started watching: {teamsDir}");
 
             // Never restore old agent panels from previous sessions.
             // Only react to NEW team directories created during this session via the FileSystemWatcher.
+            //
+            // One exception, which is not a restore: a teams folder this service SAW MISSING (or whose
+            // profile folder it saw missing) and that exists now. Claude Code makes teams\ and the first
+            // team's folder in one go, so that team is already inside by the time this watcher goes live
+            // and no Created event will ever come for it. Look once.
+            //
+            // "Exists now" does not mean "created this session": a folder that was only unavailable
+            // (an unmounted or network drive, a folder renamed away and back) reappears with the teams
+            // of earlier sessions in it. So the look takes only team folders whose creation time is
+            // not earlier than the moment the folder was first seen missing; see
+            // IsTeamFolderFromThisAbsence.
+            if (root.TeamsSeenMissingUtc is DateTime seenMissingUtc)
+            {
+                root.TeamsSeenMissingUtc = null;
+                ScanTeamsCreatedBeforeWatching(root, teamsDir, seenMissingUtc);
+            }
         }
 
-        private void OnTeamDirectoryCreated(object sender, FileSystemEventArgs e)
+        /// <summary>
+        /// Pure: whether a team folder found in a teams folder that has just appeared was made while
+        /// that folder was missing, going by its creation time. A team folder created before
+        /// <paramref name="seenMissingUtc"/> (when the teams folder was first seen missing) belongs to
+        /// an earlier session and is not adopted.
+        /// <para><see cref="TeamCreationTolerance"/> is allowed for, because the two times do not come
+        /// from one clock reading: a file system stamps a coarser time than <c>DateTime.UtcNow</c>
+        /// returns, so a folder made just after the check can carry a slightly earlier time.</para>
+        /// <para>The limit of this: it trusts the file system's creation time. A copy or an archive
+        /// extraction stamps the time of the copy, so old teams brought back that way look new; a move
+        /// or rename on the same volume, and a drive coming back, keep the original time. A share
+        /// whose server clock is behind this machine's by more than the tolerance makes a new team
+        /// look old, and it is then not shown.</para>
+        /// </summary>
+        internal static bool IsTeamFolderFromThisAbsence(DateTime teamDirCreatedUtc, DateTime seenMissingUtc) =>
+            teamDirCreatedUtc >= seenMissingUtc - TeamCreationTolerance;
+
+        /// <summary>See <see cref="IsTeamFolderFromThisAbsence"/>.</summary>
+        internal static readonly TimeSpan TeamCreationTolerance = TimeSpan.FromSeconds(2);
+
+        /// <summary>
+        /// Process the team folders that are in <paramref name="teamsDir"/> at the moment its watcher
+        /// goes live and that were created since <paramref name="seenMissingUtc"/>
+        /// (<see cref="IsTeamFolderFromThisAbsence"/>). The listing is taken NOW, on the caller's thread
+        /// (anything created later gets a Created event); the processing happens off it, at once, in a
+        /// task the service keeps until it ends (<see cref="WhenTeamScansDoneAsync"/>).
+        /// <para>A folder that appeared in the instant between the watcher going live and the listing
+        /// is processed twice, by this scan and by its Created event, in either order. That is safe:
+        /// processing a team twice is idempotent (one config watcher, members tracked once, both under
+        /// the team's lock; 925c8cff). The earlier version instead waited 600 ms and skipped a team
+        /// whose state existed, betting that the event's 200 ms wait had run by then.</para>
+        /// </summary>
+        private void ScanTeamsCreatedBeforeWatching(RootState root, string teamsDir, DateTime seenMissingUtc)
+        {
+            string[] present;
+            try
+            {
+                var fresh = new List<string>();
+                foreach (string dir in Directory.GetDirectories(teamsDir))
+                {
+                    if (IsTeamFolderFromThisAbsence(Directory.GetCreationTimeUtc(dir), seenMissingUtc))
+                        fresh.Add(dir);
+                    else
+                        LogInfo($"Team directory not adopted (created before its teams folder went missing): {Path.GetFileName(dir)} ({root.Plan.Root})");
+                }
+                present = fresh.ToArray();
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                LogError($"Could not list '{teamsDir}' for teams created before it was watched: {ex.Message}");
+                return;
+            }
+
+            if (present.Length == 0) return;
+
+            RunTrackedTeamScan(() =>
+            {
+                try
+                {
+                    foreach (string teamDir in present)
+                    {
+                        if (Gone(root)) return;
+                        string teamName = Path.GetFileName(teamDir);
+                        if (!Directory.Exists(teamDir)) continue;
+
+                        LogInfo($"Team directory found in a teams folder that appeared this session: {teamName} ({root.Plan.Root})");
+                        ProcessTeamDirectory(root, teamName);
+                    }
+                }
+#pragma warning disable CA1031 // Pool thread: log, as ProcessTeamDirectory does for a single team.
+                catch (Exception ex)
+#pragma warning restore CA1031
+                {
+                    LogError($"Error scanning '{teamsDir}' for teams created before it was watched: {ex.Message}");
+                }
+            });
+        }
+
+        /// <summary>The one-off team scans that have not ended yet (<see cref="ScanTeamsCreatedBeforeWatching"/>).</summary>
+        private readonly ConcurrentDictionary<Task, byte> _teamScans = new ConcurrentDictionary<Task, byte>();
+
+        /// <summary>Run a scan on the pool, tracked from before it starts until it has ended.</summary>
+        private void RunTrackedTeamScan(Action scan)
+        {
+            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _teamScans[done.Task] = 0;
+            Task.Run(() =>
+            {
+                try
+                {
+                    scan();
+                }
+                finally
+                {
+                    _teamScans.TryRemove(done.Task, out _);
+                    done.TrySetResult(true);
+                }
+            });
+        }
+
+        /// <summary>
+        /// Test seam (InternalsVisibleTo): completes when every one-off team scan started so far has
+        /// ended. A scan processes its teams synchronously, so a team it found has been read, and
+        /// its members announced, by then.
+        /// </summary>
+        internal Task WhenTeamScansDoneAsync() => Task.WhenAll(_teamScans.Keys.ToArray());
+
+        /// <summary>
+        /// Stop everything under one root: its watchers, its teams (TeamRemoved is raised for each, so
+        /// their panels close) and its orphan tailers. Caller holds <c>_rootsLock</c> and has already
+        /// taken the root out of <c>_roots</c>.
+        /// <para>TeamRemoved is NOT raised here: each removed team's event is added to
+        /// <paramref name="removed"/>, and the caller raises them (<see cref="RaiseTeamsRemoved"/>)
+        /// after it has released <c>_rootsLock</c>.</para>
+        /// </summary>
+        private void StopRoot(RootState root, List<TeamRemovedEventArgs> removed)
+        {
+            // Set BEFORE the sweep below: a delayed callback that adds a TeamState after the sweep
+            // re-checks this flag in GetOrAddTeam and takes its own entry out again.
+            root.Stopped = true;
+
+            lock (root.Sync)
+            {
+                try { root.TeamsRootWatcher?.Dispose(); } catch { }
+                root.TeamsRootWatcher = null;
+                root.TeamsStarted = false;
+                root.ProjectsStarted = false;
+            }
+
+            DisposeProjectWatchers(root);
+
+            foreach (var kvp in _activeTeams.Where(k => ReferenceEquals(k.Value.Root, root)).ToList())
+            {
+                if (!_activeTeams.TryRemove(kvp)) continue;
+                try
+                {
+                    CleanupTeam(kvp.Value.TeamName, kvp.Value, removed);
+                }
+#pragma warning disable CA1031 // One team that will not clean up must not leave the root's other teams and tailers running.
+                catch (Exception ex)
+#pragma warning restore CA1031
+                {
+                    LogError($"Error cleaning up team '{kvp.Value.TeamName}' under '{root.Plan.Root}': {ex.Message}");
+                }
+            }
+
+            var orphans = _orphanRegistry.TakeWhere((path, orphan) => IsUnder(root, path));
+            lock (_trackedSubagentFiles)
+            {
+                // Includes the "<dir>:watching" markers, so a root that comes back is watched afresh.
+                _trackedSubagentFiles.RemoveWhere(p => IsUnder(root, p));
+            }
+            foreach (var tailer in orphans)
+            {
+                try { tailer.Dispose(); } catch { }
+            }
+
+            lock (_watchedProjectDirs)
+            {
+                _watchedProjectDirs.RemoveWhere(p => IsUnder(root, p));
+            }
+        }
+
+        private void OnTeamDirectoryCreated(RootState root, FileSystemEventArgs e)
         {
             if (!Directory.Exists(e.FullPath)) return;
             string teamName = Path.GetFileName(e.FullPath);
-            LogInfo($"New team directory detected: {teamName}");
+            LogInfo($"New team directory detected: {teamName} ({root.Plan.Root})");
 
             // Async delay to let config.json be written, without blocking FSW thread
             Task.Run(async () =>
             {
                 await Task.Delay(200);
-                if (_disposed) return;
-                ProcessTeamDirectory(teamName);
+                if (Gone(root)) return;
+                ProcessTeamDirectory(root, teamName);
             });
         }
 
-        private void OnTeamDirectoryDeleted(object sender, FileSystemEventArgs e)
+        private void OnTeamDirectoryDeleted(RootState root, FileSystemEventArgs e)
         {
             string teamName = Path.GetFileName(e.FullPath);
-            LogInfo($"Team directory deleted: {teamName}");
+            LogInfo($"Team directory deleted: {teamName} ({root.Plan.Root})");
 
-            if (_activeTeams.TryGetValue(teamName, out var state))
+            string teamKey = BuildTeamKey(root.Plan.Root, teamName, root.Plan.IsDefault);
+            if (_activeTeams.TryRemove(teamKey, out var state))
             {
                 CleanupTeam(teamName, state);
-                _activeTeams.Remove(teamName);
             }
+        }
+
+        /// <summary>
+        /// The state for (root, team name), created on first use; NULL when <paramref name="root"/> is
+        /// no longer watched (every caller returns on null).
+        /// <para>Callers are delayed callbacks that checked <see cref="Gone"/> some time ago. StopRoot
+        /// may have swept the root's teams since, and an entry added after that sweep would never be
+        /// cleaned up: worse, if the same folder is configured again it gets a NEW RootState but the
+        /// same key, and would be handed this entry, bound for good to the stopped one. So the stopped
+        /// flag is checked again AFTER the add (StopRoot sets it before it sweeps, so one of the two
+        /// always sees the other), and an entry that belongs to another RootState than the live one
+        /// asking is replaced.</para>
+        /// <para>A caller that got its state just before the sweep can still hold it after the sweep
+        /// cleaned it up. Since 925c8cff that caller changes nothing in it: every change to a team's
+        /// collections is made under the team's lock after checking the state is still current
+        /// (<see cref="IsCurrentTeamState"/>), and the cleanup takes the same lock.</para>
+        /// </summary>
+        private TeamState GetOrAddTeam(RootState root, string teamName)
+        {
+            string teamKey = BuildTeamKey(root.Plan.Root, teamName, root.Plan.IsDefault);
+            if (Gone(root)) return null;
+
+            TeamState state;
+            while (true)
+            {
+                state = _activeTeams.GetOrAdd(teamKey, key => new TeamState { TeamName = teamName, TeamKey = key, Root = root });
+                if (ReferenceEquals(state.Root, root)) break;
+
+                // Same key, another RootState. The caller's root is live (checked above and below), so
+                // the entry is a leftover of a stopped one. Swap it out; if somebody else changed the
+                // entry first, look again.
+                var fresh = new TeamState { TeamName = teamName, TeamKey = teamKey, Root = root };
+                if (_activeTeams.TryUpdate(teamKey, fresh, state))
+                {
+                    LogInfo($"Replaced the state of team '{teamName}' left by a stopped watcher of '{root.Plan.Root}'");
+                    CleanupTeam(state.TeamName, state);
+                    state = fresh;
+                    break;
+                }
+            }
+
+            if (Gone(root))
+            {
+                // Only this exact entry: a concurrent replacement is not ours to remove.
+                if (_activeTeams.TryRemove(new KeyValuePair<string, TeamState>(teamKey, state)))
+                    CleanupTeam(state.TeamName, state);
+                return null;
+            }
+
+            return state;
         }
 
 
         /// <summary>
         /// Process a team directory: read config.json, discover members, create tailers.
         /// </summary>
-        private void ProcessTeamDirectory(string teamName)
+        private void ProcessTeamDirectory(RootState root, string teamName)
         {
             try
             {
-                string configPath = Path.Combine(_teamsDir, teamName, "config.json");
+                if (Gone(root)) return;
+                ProcessTeamHook?.Invoke("start", teamName);
+                string configPath = Path.Combine(root.Plan.TeamsDir, teamName, "config.json");
 
                 if (!File.Exists(configPath))
                 {
                     // Watch for config.json creation
-                    WatchForConfigFile(teamName);
+                    WatchForConfigFile(root, teamName);
                     return;
                 }
 
-                ReadAndProcessConfig(teamName, configPath);
+                var firstRead = ReadAndProcessConfig(root, teamName, configPath, wait: true);
 
                 // Watch config.json for changes (new members added)
-                if (!_activeTeams.ContainsKey(teamName))
-                    _activeTeams[teamName] = new TeamState { TeamName = teamName };
+                var state = GetOrAddTeam(root, teamName);
+                if (state == null) return; // the root stopped being watched meanwhile
 
-                var state = _activeTeams[teamName];
-                if (state.ConfigWatcher == null)
+                // Under the team's lock: two passes over one team (its Created event and the one-off
+                // scan of a teams folder that appeared) set up one config watcher, and a team removed
+                // meanwhile (its cleanup takes the lock) gets none.
+                bool current = WithTeamLock(state, _ =>
                 {
-                    string teamDir = Path.Combine(_teamsDir, teamName);
+                    if (state.ConfigWatcher != null) return;
+                    string teamDir = Path.Combine(root.Plan.TeamsDir, teamName);
                     state.ConfigWatcher = new FileSystemWatcher(teamDir)
                     {
                         Filter = "config.json",
                         NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size,
                         EnableRaisingEvents = true
                     };
-                    state.ConfigWatcher.Changed += (s, e) =>
-                    {
-                        // Debounce
-                        var now = DateTime.Now;
-                        if ((now - state.LastConfigChange).TotalMilliseconds < 500) return;
-                        state.LastConfigChange = now;
+                    state.ConfigWatcher.Changed += (s, e) => RequestConfigRead(root, teamName, configPath, state);
+                });
+                if (!current) return;
 
-                        Task.Run(async () =>
-                        {
-                            await Task.Delay(100);
-                            if (_disposed) return;
-                            ReadAndProcessConfig(teamName, configPath);
-                        });
-                    };
-                }
+                // The first read caught config.json mid-write: read it again once it settles.
+                if (firstRead == ConfigReadResult.Retry)
+                    RequestConfigRead(root, teamName, configPath, state);
             }
             catch (Exception ex)
             {
                 LogError($"Error processing team '{teamName}': {ex.Message}");
             }
+            finally
+            {
+                ProcessTeamHook?.Invoke("end", teamName);
+            }
         }
 
-        private void WatchForConfigFile(string teamName)
+        /// <summary>What one read of a team's config.json came to.</summary>
+        private enum ConfigReadResult
         {
-            string teamDir = Path.Combine(_teamsDir, teamName);
+            /// <summary>Read and acted on, or nothing to act on that another read would change.</summary>
+            Done,
+            /// <summary>Empty, unparseable or locked: probably caught mid-write, worth reading again.</summary>
+            Retry,
+            /// <summary>Another read of this team was running (only when not waiting for it).</summary>
+            Busy
+        }
+
+        /// <summary>
+        /// config.json changed: read it once it has gone <see cref="ConfigDebounceMs"/> without changing.
+        /// <para>Each change bumps a counter and the one waiting reader starts its wait again, so a
+        /// burst of writes (a lead stopping three agents at once) is read once, after its last write.
+        /// The old handler read 100 ms after the first change and dropped the rest of the burst, and
+        /// only the first of three removals was ever seen (268acc24).</para>
+        /// <para>At most one reader waits per team. It stops waiting just before it reads, so a change
+        /// during the read gets a new reader. A read that finds the file empty, invalid or incomplete
+        /// (<see cref="TryParseTeamConfig"/>), or the team's lock held, waits and reads again instead of
+        /// dropping the change: such content is retried at most <see cref="MaxConfigRetries"/> times,
+        /// a held lock at most <see cref="MaxConfigBusyRetries"/> times, so a reader always ends.</para>
+        /// </summary>
+        private void RequestConfigRead(RootState root, string teamName, string configPath, TeamState state)
+        {
+            Interlocked.Increment(ref state.ConfigChangeCount);
+            if (Interlocked.Exchange(ref state.ConfigReaderWaiting, 1) != 0) return;
+            Task.Run(() => RunConfigReaderAsync(root, teamName, configPath, state));
+        }
+
+        /// <summary>How long config.json must go without changing before a debounced read of it.</summary>
+        private const int ConfigDebounceMs = 500;
+
+        /// <summary>How many times a debounced read re-reads a config.json it found empty or invalid.</summary>
+        private const int MaxConfigRetries = 3;
+
+        /// <summary>How many times a debounced read tries again when the team's lock was held (Busy), at <see cref="ConfigDebounceMs"/> apart.</summary>
+        private const int MaxConfigBusyRetries = 40;
+
+        private async Task RunConfigReaderAsync(RootState root, string teamName, string configPath, TeamState state)
+        {
+            int retries = 0;
+            int busy = 0;
+            while (true)
+            {
+                int seen;
+                do
+                {
+                    seen = Volatile.Read(ref state.ConfigChangeCount);
+                    await Task.Delay(ConfigDebounceMs).ConfigureAwait(false);
+                }
+                while (Volatile.Read(ref state.ConfigChangeCount) != seen && !Gone(root));
+
+                Interlocked.Exchange(ref state.ConfigReaderWaiting, 0);
+                if (Gone(root)) return;
+
+                // Reads only into the state it was started for: a team deleted while it waited stays deleted.
+                var result = ReadAndProcessConfig(root, teamName, configPath, wait: false, expected: state);
+                ConfigReadHook?.Invoke(teamName);
+                if (result == ConfigReadResult.Done) return;
+                if (result == ConfigReadResult.Retry && ++retries > MaxConfigRetries)
+                {
+                    LogError($"Gave up re-reading config for team '{teamName}' after {MaxConfigRetries} retries; the next change will read it again");
+                    return;
+                }
+
+                // Busy: another holder of the team's lock (a first read, a transcript match, a cleanup)
+                // was running. Each holds it for one bounded pass, so this normally ends at the next
+                // try; the count stops a lock that never comes free from keeping a reader looping.
+                if (result == ConfigReadResult.Busy && ++busy > MaxConfigBusyRetries)
+                {
+                    LogError($"Gave up waiting to read config for team '{teamName}': its lock stayed busy for {MaxConfigBusyRetries} tries; the next change will read it again");
+                    return;
+                }
+
+                // Wait and read again, unless a change meanwhile already started a reader that will.
+                if (Interlocked.Exchange(ref state.ConfigReaderWaiting, 1) != 0) return;
+            }
+        }
+
+        /// <summary>
+        /// Test seam (InternalsVisibleTo), null in production: called with the team name after each
+        /// debounced config.json read, whatever it found. Lets a test change the file only once a read
+        /// has really happened, which no fixed delay can promise.
+        /// </summary>
+        internal Action<string> ConfigReadHook { get; set; }
+
+        /// <summary>
+        /// Test seam (InternalsVisibleTo), null in production: called with "start" when a team folder
+        /// is about to be processed (after the stopped check) and with "end" when that pass is over,
+        /// on the processing thread. It lets a test stop the root at exactly the point a delayed
+        /// callback has got past its check, which no amount of waiting can arrange.
+        /// </summary>
+        internal Action<string, string> ProcessTeamHook { get; set; }
+
+        /// <summary>Test seam (InternalsVisibleTo): how many teams the service is holding state for.</summary>
+        internal int ActiveTeamCount => _activeTeams.Count;
+
+        private void WatchForConfigFile(RootState root, string teamName)
+        {
+            string teamDir = Path.Combine(root.Plan.TeamsDir, teamName);
             if (!Directory.Exists(teamDir)) return;
 
             // Ensure the TeamState exists so the watcher is owned by state.Watchers
             // and CleanupTeam/StopWatching dispose it deterministically — even if
             // the Created event never fires (no config.json ever appears).
-            if (!_activeTeams.ContainsKey(teamName))
-                _activeTeams[teamName] = new TeamState { TeamName = teamName };
-            var state = _activeTeams[teamName];
+            var state = GetOrAddTeam(root, teamName);
+            if (state == null) return; // the root stopped being watched meanwhile
 
             // Construct with events OFF so we can wire the Created handler before
             // any event can fire. This closes the construct-to-subscribe race
             // where an event could be raised and lost between construction and
             // `watcher.Created += handler`.
+#pragma warning disable CA2000 // Owned by state.Watchers once added under the team's lock (CleanupTeam disposes it); disposed below when the add is refused.
             var watcher = new FileSystemWatcher(teamDir)
             {
                 Filter = "config.json",
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.CreationTime,
                 EnableRaisingEvents = false
             };
-            state.Watchers.Add(watcher);
+#pragma warning restore CA2000
+            if (!WithTeamLock(state, _ => state.Watchers.Add(watcher)))
+            {
+                // Removed meanwhile: its cleanup has run, and would not see this watcher.
+                watcher.Dispose();
+                return;
+            }
 
             // Interlocked guard: FileSystemWatcher can raise Created multiple times
             // for one file, and we must not Dispose() twice or re-enqueue processing.
@@ -299,13 +1128,13 @@ namespace MultiTerminal.Services
                 try { watcher.EnableRaisingEvents = false; } catch { }
                 try { watcher.Dispose(); } catch { }
 
-                if (_disposed) return;
+                if (Gone(root)) return;
 
                 Task.Run(async () =>
                 {
                     await Task.Delay(100);
-                    if (_disposed) return;
-                    ProcessTeamDirectory(teamName);
+                    if (Gone(root)) return;
+                    ProcessTeamDirectory(root, teamName);
                 });
             };
             watcher.Created += handler;
@@ -329,8 +1158,142 @@ namespace MultiTerminal.Services
         /// <summary>
         /// Read config.json and discover new team members.
         /// For each new member, watch for their transcript JSONL file and create a TranscriptTailer.
+        /// Every caller goes through here, so every read holds the team's
+        /// <see cref="TeamState.ConfigReadLock"/>: two reads of one team never run at once. With
+        /// <paramref name="wait"/> false a read already running makes this return
+        /// <see cref="ConfigReadResult.Busy"/> instead of blocking.
+        /// <para>With <paramref name="expected"/> (a debounced read) the read is into that state only,
+        /// and only while it is still the team's current one: no <c>GetOrAddTeam</c>, which would bring
+        /// back a team deleted while the read waited. Without it, the team's state is got or made.</para>
         /// </summary>
-        private void ReadAndProcessConfig(string teamName, string configPath)
+        private ConfigReadResult ReadAndProcessConfig(RootState root, string teamName, string configPath, bool wait, TeamState expected = null)
+        {
+            var state = expected ?? GetOrAddTeam(root, teamName);
+            if (state == null) return ConfigReadResult.Done; // the root stopped being watched meanwhile
+
+            if (!Monitor.TryEnter(state.ConfigReadLock, wait ? Timeout.Infinite : 0))
+                return ConfigReadResult.Busy;
+            var deferred = new List<Action>();
+            ConfigReadResult result;
+            try
+            {
+                // Checked under the lock, so a removal that lands first is always seen. Also for a
+                // read that got its state from GetOrAddTeam just now: a team removed since then is not
+                // filled in again (925c8cff).
+                if (!IsCurrentTeamState(state))
+                {
+                    Log($" Skipping config read for team '{teamName}': the team was removed while the read waited");
+                    return ConfigReadResult.Done;
+                }
+
+                result = ReadAndProcessConfigLocked(root, teamName, configPath, state, deferred);
+            }
+            finally
+            {
+                Monitor.Exit(state.ConfigReadLock);
+            }
+
+            // Events, tailer starts and tailer disposals the read decided on, now that the lock is free.
+            RunDeferred(deferred);
+            return result;
+        }
+
+        /// <summary>One member entry of a team's config.json, as <see cref="TryParseTeamConfig"/> read it.</summary>
+        internal readonly record struct TeamConfigMember(string Name, string AgentType, string Cwd, long JoinedAt);
+
+        /// <summary>A config.json that passed every check of <see cref="TryParseTeamConfig"/>.</summary>
+        internal sealed record TeamConfigSnapshot(string LeadSessionId, IReadOnlyList<TeamConfigMember> Members);
+
+        /// <summary>
+        /// Pure: read a team's config.json text into a snapshot, or null with the reason when it is
+        /// not a complete config (925c8cff). Complete means: JSON whose root is an object, with a
+        /// non-empty string <c>leadSessionId</c> and a <c>members</c> array whose every element is an
+        /// object, with <c>name</c>, <c>agentType</c> and <c>cwd</c> each absent, null or a string and
+        /// <c>joinedAt</c> absent, null or an integer. A member with no name is kept here and skipped
+        /// by the caller, as before.
+        /// <para>Claude Code rewrites the file in place, so a read can catch it empty, cut off, or
+        /// cut off at a point that still parses (<c>{}</c>). Every one of those comes back null, and
+        /// the caller reads again (<see cref="ConfigReadResult.Retry"/>) instead of acting on part of
+        /// a file: an empty member list taken at face value would remove every member.</para>
+        /// </summary>
+        internal static TeamConfigSnapshot TryParseTeamConfig(string json, out string problem)
+        {
+            problem = null;
+            if (string.IsNullOrWhiteSpace(json)) { problem = "empty"; return null; }
+
+            JsonDocument doc;
+            try
+            {
+                doc = JsonDocument.Parse(json);
+            }
+            catch (JsonException ex)
+            {
+                problem = "not valid JSON: " + ex.Message;
+                return null;
+            }
+
+            using (doc)
+            {
+                var config = doc.RootElement;
+                if (config.ValueKind != JsonValueKind.Object) { problem = "root is not an object"; return null; }
+
+                if (!config.TryGetProperty("leadSessionId", out var ls) || ls.ValueKind != JsonValueKind.String || string.IsNullOrEmpty(ls.GetString()))
+                {
+                    problem = "leadSessionId missing or not a non-empty string";
+                    return null;
+                }
+
+                if (!config.TryGetProperty("members", out var arr) || arr.ValueKind != JsonValueKind.Array)
+                {
+                    problem = "members missing or not an array";
+                    return null;
+                }
+
+                var members = new List<TeamConfigMember>();
+                foreach (var m in arr.EnumerateArray())
+                {
+                    if (m.ValueKind != JsonValueKind.Object) { problem = "a member is not an object"; return null; }
+                    if (!TryOptionalString(m, "name", out var name) || !TryOptionalString(m, "agentType", out var type) || !TryOptionalString(m, "cwd", out var cwd))
+                    {
+                        problem = "a member's name, agentType or cwd is not a string";
+                        return null;
+                    }
+
+                    long joinedAt = 0;
+                    if (m.TryGetProperty("joinedAt", out var j) && j.ValueKind != JsonValueKind.Null && !(j.ValueKind == JsonValueKind.Number && j.TryGetInt64(out joinedAt)))
+                    {
+                        problem = "a member's joinedAt is not an integer";
+                        return null;
+                    }
+
+                    members.Add(new TeamConfigMember(name, type, cwd, joinedAt));
+                }
+
+                return new TeamConfigSnapshot(ls.GetString(), members);
+            }
+        }
+
+        private static bool TryOptionalString(JsonElement obj, string property, out string value)
+        {
+            value = null;
+            if (!obj.TryGetProperty(property, out var p) || p.ValueKind == JsonValueKind.Null) return true;
+            if (p.ValueKind != JsonValueKind.String) return false;
+            value = p.GetString();
+            return true;
+        }
+
+        /// <summary>The team <paramref name="state"/> is for is being watched, and this is still its state.</summary>
+        private bool IsCurrentTeamState(TeamState state) =>
+            !state.Root.Stopped && _activeTeams.TryGetValue(state.TeamKey, out var current) && ReferenceEquals(current, state);
+
+        /// <summary>
+        /// The body of a config read. Caller holds <see cref="TeamState.ConfigReadLock"/>. Changes the
+        /// team's state only from a snapshot that passed <see cref="TryParseTeamConfig"/>. Anything
+        /// that raises an event or runs a tailer's read (member announcements, removals, tailer starts
+        /// and disposals, the orphan-subagent watching) is added to <paramref name="deferred"/> for the
+        /// caller to run once the lock is released.
+        /// </summary>
+        private ConfigReadResult ReadAndProcessConfigLocked(RootState root, string teamName, string configPath, TeamState state, List<Action> deferred)
         {
             try
             {
@@ -341,46 +1304,39 @@ namespace MultiTerminal.Services
                     json = reader.ReadToEnd();
                 }
 
-                if (string.IsNullOrWhiteSpace(json)) return;
-
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
-
-                string leadSessionId = root.TryGetProperty("leadSessionId", out var lsProp) ? lsProp.GetString() : null;
-                if (string.IsNullOrEmpty(leadSessionId))
+                var config = TryParseTeamConfig(json, out string problem);
+                if (config == null)
                 {
-                    LogError($"No leadSessionId in config for team '{teamName}'");
-                    return;
+                    // Expected while Claude Code is part-way through rewriting the file: read it again.
+                    LogWarning($"Config for team '{teamName}' is not complete yet ({problem}); it will be read again");
+                    return ConfigReadResult.Retry;
                 }
 
-                if (!_activeTeams.ContainsKey(teamName))
-                    _activeTeams[teamName] = new TeamState { TeamName = teamName };
-
-                var state = _activeTeams[teamName];
+                string leadSessionId = config.LeadSessionId;
                 state.LeadSessionId = leadSessionId;
-
-                if (!root.TryGetProperty("members", out var membersArr)) return;
 
                 // Derive the correct project directory from the lead member's cwd
                 // (MultiTerminal's own CWD may differ from the Claude Code project path)
-                string projectDir = _projectDir;
-                foreach (var member in membersArr.EnumerateArray())
+                string projectDir = root.Plan.AppProjectDir;
+                foreach (var member in config.Members)
                 {
-                    string agentType = member.TryGetProperty("agentType", out var tp) ? tp.GetString() : null;
-                    if (agentType == "team-lead")
+                    if (member.AgentType == "team-lead")
                     {
-                        string leadCwd = member.TryGetProperty("cwd", out var cwdProp) ? cwdProp.GetString() : null;
+                        string leadCwd = member.Cwd;
                         if (!string.IsNullOrEmpty(leadCwd))
                         {
                             state.LeadCwd = leadCwd;
-                            string leadSlug = GetClaudeProjectSlug(leadCwd);
-                            string userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                            projectDir = Path.Combine(userHome, ".claude", "projects", leadSlug);
+                            // The lead's transcripts are under the SAME config root as this team's
+                            // config.json (one Claude Code process wrote both), never another profile's.
+                            projectDir = GetLeadProjectDir(root.Plan.Root, leadCwd);
                             Log($" Derived project dir from lead cwd: {projectDir}");
 
                             // Also start orphan subagent watching on this project dir
-                            // (the app's CWD may differ from where terminals are running)
-                            StartProjectSubagentWatchingForDir(projectDir);
+                            // (the app's CWD may differ from where terminals are running). Deferred:
+                            // its scan asks every team's state whether a file is claimed, under that
+                            // team's lock, and must not do so while this one is held.
+                            string dirToWatch = projectDir;
+                            deferred.Add(() => StartProjectSubagentWatchingForDir(root, dirToWatch));
                         }
                         break;
                     }
@@ -390,7 +1346,7 @@ namespace MultiTerminal.Services
                 // Used by CreateTailerForMember and message routing.
                 if (string.IsNullOrEmpty(state.SpawnerName))
                 {
-                    state.SpawnerName = LookupTeamSpawner(teamName);
+                    state.SpawnerName = LookupTeamSpawner(state);
                     if (!string.IsNullOrEmpty(state.SpawnerName))
                         LogInfo($"Cached spawner for team '{teamName}': {state.SpawnerName}");
                 }
@@ -399,19 +1355,15 @@ namespace MultiTerminal.Services
                 // and identify which are new (not yet tracked)
                 var allMembers = new List<(string name, long joinedAt)>();
                 var newMembers = new List<(string name, long joinedAt)>();
-                foreach (var member in membersArr.EnumerateArray())
+                foreach (var member in config.Members)
                 {
-                    string memberName = member.TryGetProperty("name", out var nameProp) ? nameProp.GetString() : null;
-                    string agentType = member.TryGetProperty("agentType", out var typeProp) ? typeProp.GetString() : null;
+                    if (string.IsNullOrEmpty(member.Name)) continue;
+                    if (member.AgentType == "team-lead") continue;
 
-                    if (string.IsNullOrEmpty(memberName)) continue;
-                    if (agentType == "team-lead") continue;
+                    allMembers.Add((member.Name, member.JoinedAt));
 
-                    long joinedAt = member.TryGetProperty("joinedAt", out var jProp) ? jProp.GetInt64() : 0;
-                    allMembers.Add((memberName, joinedAt));
-
-                    if (!state.TrackedMembers.Contains(memberName))
-                        newMembers.Add((memberName, joinedAt));
+                    if (!state.TrackedMembers.Contains(member.Name))
+                        newMembers.Add((member.Name, member.JoinedAt));
                 }
                 state.KnownMembers = allMembers;
 
@@ -422,16 +1374,32 @@ namespace MultiTerminal.Services
                 {
                     LogInfo($"Member '{removed}' removed from team '{teamName}' config — cleaning up");
                     state.TrackedMembers.Remove(removed);
-                    if (state.MemberTailers.TryGetValue(removed, out var tailer))
+                    state.MemberTailers.TryGetValue(removed, out var removedTailer);
+                    state.MemberTailers.Remove(removed);
+
+                    // Out of the state now, so a wake on its way announces nothing (CreateTailerForMember).
+                    // Disposed before MemberRemoved is raised: a late announcement of this tailer that
+                    // reaches MainForm after the removal finds it shut down and makes no card.
+                    string removedName = removed;
+                    deferred.Add(() =>
                     {
-                        try { tailer.Dispose(); } catch { }
-                        state.MemberTailers.Remove(removed);
-                    }
-                    MemberRemoved?.Invoke(this, (teamName, removed));
+                        if (removedTailer != null)
+                        {
+                            try { removedTailer.Dispose(); } catch { }
+                        }
+                        MemberRemoved?.Invoke(this, (teamName, removedName, state.TeamKey));
+                    });
                 }
 
-                // Build subagents directory path (needed for watching even if no new members)
-                string subagentsDir = Path.Combine(projectDir, leadSessionId, "subagents");
+                // Build subagents directory path (needed for watching even if no new members).
+                // Re-resolved on every config read: the lead may have moved into a worktree since (GH #89).
+                string sessionProjectDir = FindLeadSessionProjectDir(projectDir, leadSessionId);
+                if (!string.Equals(sessionProjectDir, projectDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    LogInfo($"Team '{teamName}': lead session lives under {sessionProjectDir}, not its starting folder {projectDir}");
+                    deferred.Add(() => StartProjectSubagentWatchingForDir(root, sessionProjectDir));
+                }
+                string subagentsDir = Path.Combine(sessionProjectDir, leadSessionId, "subagents");
 
                 if (newMembers.Count > 0)
                 {
@@ -471,7 +1439,7 @@ namespace MultiTerminal.Services
                         }
 
                         // Try to match existing files to new members
-                        MatchExistingTranscripts(teamName, subagentsDir, newMembers, state);
+                        MatchExistingTranscripts(teamName, subagentsDir, newMembers, state, deferred);
                     }
 
                     // Release pre-claimed files that weren't matched to any team member,
@@ -489,19 +1457,33 @@ namespace MultiTerminal.Services
                 // Always ensure the subagents directory watcher is running.
                 // This picks up new JSONL files created when agents wake up for subsequent turns,
                 // even after all members have been initially matched.
-                WatchForNewTranscripts(teamName, subagentsDir, newMembers, state);
+                WatchForNewTranscripts(teamName, subagentsDir, newMembers, state, deferred);
+                return ConfigReadResult.Done;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException || ex is DirectoryNotFoundException)
+            {
+                // The team was deleted: nothing to read again. Its folder watcher reports the removal.
+                Log($" Config for team '{teamName}' is gone: {ex.Message}");
+                return ConfigReadResult.Done;
+            }
+            catch (IOException ex)
+            {
+                // Locked (Claude Code is writing it): worth another read.
+                LogWarning($"Config for team '{teamName}' not readable yet: {ex.Message}");
+                return ConfigReadResult.Retry;
             }
             catch (Exception ex)
             {
                 LogError($"Error reading config for team '{teamName}': {ex.Message}");
+                return ConfigReadResult.Done;
             }
         }
 
         /// <summary>
-        /// Match existing transcript files to new members by creation time.
+        /// Match existing transcript files to new members by creation time. Caller holds the team's lock.
         /// </summary>
         private void MatchExistingTranscripts(string teamName, string subagentsDir,
-            List<(string name, long joinedAt)> newMembers, TeamState state)
+            List<(string name, long joinedAt)> newMembers, TeamState state, List<Action> deferred)
         {
             var files = Directory.GetFiles(subagentsDir, "agent-*.jsonl")
                 .Select(f => new FileInfo(f))
@@ -528,7 +1510,7 @@ namespace MultiTerminal.Services
                 {
                     LogInfo($"MATCHED '{member.name}' -> {matchingFile.Name} (created={matchingFile.CreationTimeUtc:HH:mm:ss.fff}, delta={Math.Abs((matchingFile.CreationTimeUtc - memberJoinedUtc).TotalSeconds):F1}s)");
                     state.MatchedTranscripts.Add(matchingFile.FullName);
-                    CreateTailerForMember(teamName, member.name, matchingFile.FullName, state);
+                    CreateTailerForMember(teamName, member.name, matchingFile.FullName, state, deferred);
                 }
                 else
                 {
@@ -546,9 +1528,10 @@ namespace MultiTerminal.Services
         /// Watch the subagents directory for new transcript files.
         /// Initially matches files to untracked members by timing, then continues watching
         /// permanently to pick up new JSONL files created when agents wake up for subsequent turns.
+        /// Caller holds the team's lock; the watchers' callbacks take it themselves.
         /// </summary>
         private void WatchForNewTranscripts(string teamName, string subagentsDir,
-            List<(string name, long joinedAt)> newMembers, TeamState state)
+            List<(string name, long joinedAt)> newMembers, TeamState state, List<Action> deferred)
         {
             // Ensure directory exists
             if (!Directory.Exists(subagentsDir))
@@ -578,9 +1561,9 @@ namespace MultiTerminal.Services
                             Task.Run(async () =>
                             {
                                 await Task.Delay(100);
-                                if (_disposed) return;
+                                if (Gone(state.Root)) return;
                                 LogInfo($"Session dir appeared: {e.FullPath} — chaining to subagents watcher");
-                                WatchForNewTranscripts(teamName, subagentsDir, newMembers, state);
+                                WithTeamLock(state, later => WatchForNewTranscripts(teamName, subagentsDir, newMembers, state, later));
                             });
                         };
                     }
@@ -605,8 +1588,8 @@ namespace MultiTerminal.Services
                         Task.Run(async () =>
                         {
                             await Task.Delay(100);
-                            if (_disposed) return;
-                            WatchForNewTranscripts(teamName, subagentsDir, newMembers, state);
+                            if (Gone(state.Root)) return;
+                            WithTeamLock(state, later => WatchForNewTranscripts(teamName, subagentsDir, newMembers, state, later));
                         });
                     };
                     return;
@@ -614,8 +1597,9 @@ namespace MultiTerminal.Services
                 return;
             }
 
-            // Don't add duplicate watchers for the same directory
-            if (state.HasSubagentsDirWatcher)
+            // Don't add duplicate watchers for the same directory (a different one, after the lead
+            // moved worktree, gets its own watcher below).
+            if (state.WatchedSubagentDirs.Contains(NormalizeTranscriptPath(subagentsDir)))
             {
                 // Watcher already running, but scan for files that may have been created
                 // before the watcher started (e.g., directory and file created simultaneously).
@@ -627,7 +1611,7 @@ namespace MultiTerminal.Services
                 if (untrackedMembers.Count > 0)
                 {
                     LogInfo($"Re-scanning for {untrackedMembers.Count} untracked member(s) in team '{teamName}'");
-                    MatchExistingTranscripts(teamName, subagentsDir, untrackedMembers, state);
+                    MatchExistingTranscripts(teamName, subagentsDir, untrackedMembers, state, deferred);
                 }
                 return;
             }
@@ -639,7 +1623,7 @@ namespace MultiTerminal.Services
                 EnableRaisingEvents = true
             };
             state.Watchers.Add(watcher);
-            state.HasSubagentsDirWatcher = true;
+            state.WatchedSubagentDirs.Add(NormalizeTranscriptPath(subagentsDir));
 
             watcher.Created += (s, e) =>
             {
@@ -649,82 +1633,23 @@ namespace MultiTerminal.Services
                 // can't race us and create a duplicate panel.
                 lock (_trackedSubagentFiles) { _trackedSubagentFiles.Add(fullPath); }
 
-                // Async delay to let file be initialized, without blocking FSW thread
+                // Async delay to let file be initialized, without blocking FSW thread. The matching
+                // reads and changes the team's state, so it runs under the team's lock (925c8cff).
                 Task.Run(async () =>
                 {
                     await Task.Delay(500);
-                    if (_disposed) return;
-
-                if (state.MatchedTranscripts.Contains(fullPath))
-                    return;
-
-                // First: try to match to an untracked member from the latest config
-                // (use state.KnownMembers which is updated on each config read, not the captured newMembers list)
-                // Validate timing to avoid greedily claiming non-team subagent files (Explore, Plan)
-                var nextMember = state.KnownMembers.FirstOrDefault(m => !state.TrackedMembers.Contains(m.name));
-                if (nextMember.name != null)
-                {
-                    var memberJoinedUtc = DateTimeOffset.FromUnixTimeMilliseconds(nextMember.joinedAt).UtcDateTime;
-                    var fileCreatedUtc = new FileInfo(fullPath).CreationTimeUtc;
-                    var timingDelta = Math.Abs((fileCreatedUtc - memberJoinedUtc).TotalSeconds);
-
-                    if (timingDelta < 30)
+                    if (Gone(state.Root)) return;
+                    try
                     {
-                        LogInfo($"Watcher matched new file to untracked member '{nextMember.name}': {Path.GetFileName(fullPath)} (delta={timingDelta:F1}s)");
-                        state.MatchedTranscripts.Add(fullPath);
-                        CreateTailerForMember(teamName, nextMember.name, fullPath, state);
-                        return;
+                        WithTeamLock(state, deferred => OnTeamTranscriptCreated(teamName, fullPath, state, deferred));
                     }
-                    else
+#pragma warning disable CA1031 // Pool thread: an escape would be an unobserved task exception.
+                    catch (Exception ex)
+#pragma warning restore CA1031
                     {
-                        Log($"Timing mismatch for untracked member '{nextMember.name}': delta={timingDelta:F1}s, skipping greedy match for {Path.GetFileName(fullPath)}");
+                        LogError($"Error matching new transcript {Path.GetFileName(fullPath)} in team '{teamName}': {ex.Message}");
                     }
-                }
-
-                // All members already tracked (or timing didn't match) — check if this
-                // is actually a team agent transcript before trying heuristic matching.
-                // Non-team subagents (Explore, Plan) won't have teammate-message markers.
-                if (!LooksLikeTeamTranscript(fullPath))
-                {
-                    // Not a team transcript — release our early claim so orphan watcher can adopt it
-                    lock (_trackedSubagentFiles) { _trackedSubagentFiles.Remove(fullPath); }
-                    Log($"Non-team subagent transcript (no team markers), released claim: {Path.GetFileName(fullPath)}");
-                    return;
-                }
-
-                // This is a subsequent wake-up file for a team agent.
-                // Identify which member it belongs to and add to their existing tailer.
-                string ownerName = IdentifyFileOwner(fullPath, state);
-
-                // Fallback: if content matching failed, try inbox-based matching.
-                // The agent that just woke up is the one whose inbox was most recently modified.
-                if (ownerName == null)
-                {
-                    ownerName = IdentifyByInboxTiming(fullPath, teamName, state);
-                }
-
-                // Fallback: if only one member recently sent a message via Agent Panel,
-                // the wake-up file likely belongs to them.
-                if (ownerName == null)
-                {
-                    ownerName = IdentifyByRecentSend(state);
-                }
-
-                if (ownerName != null && state.MemberTailers.TryGetValue(ownerName, out var existingTailer))
-                {
-                    state.MatchedTranscripts.Add(fullPath);
-                    // _trackedSubagentFiles already added synchronously before Task.Run
-                    existingTailer.AddTranscriptFile(fullPath);
-                    LogInfo($"Added subsequent transcript to {ownerName}: {Path.GetFileName(fullPath)}");
-                }
-                else
-                {
-                    // Has team markers but couldn't identify owner — log for debugging.
-                    // File already claimed in _trackedSubagentFiles (pre-Task.Run), so orphan watcher is blocked.
-                    state.MatchedTranscripts.Add(fullPath);
-                    Log($"Unmatched team transcript (blocked orphan adoption): {Path.GetFileName(fullPath)}");
-                }
-                }); // end Task.Run
+                });
             };
 
             Log($" Watching for new transcripts in: {subagentsDir}");
@@ -737,7 +1662,90 @@ namespace MultiTerminal.Services
                 .ToList();
             if (untrackedAfterSetup.Count > 0)
             {
-                MatchExistingTranscripts(teamName, subagentsDir, untrackedAfterSetup, state);
+                MatchExistingTranscripts(teamName, subagentsDir, untrackedAfterSetup, state, deferred);
+            }
+        }
+
+        /// <summary>
+        /// A new transcript appeared in a team's subagents folder: give it to an untracked member,
+        /// or to the member it is a wake-up file of, or keep it from the orphan watcher. Caller holds
+        /// the team's lock; the tailer work goes into <paramref name="deferred"/>.
+        /// </summary>
+        private void OnTeamTranscriptCreated(string teamName, string fullPath, TeamState state, List<Action> deferred)
+        {
+            if (state.MatchedTranscripts.Contains(fullPath))
+                return;
+
+            // First: try to match to an untracked member from the latest config
+            // (use state.KnownMembers which is updated on each config read, not the captured newMembers list)
+            // Validate timing to avoid greedily claiming non-team subagent files (Explore, Plan)
+            var nextMember = state.KnownMembers.FirstOrDefault(m => !state.TrackedMembers.Contains(m.name));
+            if (nextMember.name != null)
+            {
+                var memberJoinedUtc = DateTimeOffset.FromUnixTimeMilliseconds(nextMember.joinedAt).UtcDateTime;
+                var fileCreatedUtc = new FileInfo(fullPath).CreationTimeUtc;
+                var timingDelta = Math.Abs((fileCreatedUtc - memberJoinedUtc).TotalSeconds);
+
+                if (timingDelta < 30)
+                {
+                    LogInfo($"Watcher matched new file to untracked member '{nextMember.name}': {Path.GetFileName(fullPath)} (delta={timingDelta:F1}s)");
+                    state.MatchedTranscripts.Add(fullPath);
+                    CreateTailerForMember(teamName, nextMember.name, fullPath, state, deferred);
+                    return;
+                }
+                else
+                {
+                    Log($"Timing mismatch for untracked member '{nextMember.name}': delta={timingDelta:F1}s, skipping greedy match for {Path.GetFileName(fullPath)}");
+                }
+            }
+
+            // All members already tracked (or timing didn't match) — check if this
+            // is actually a team agent transcript before trying heuristic matching.
+            // Non-team subagents (Explore, Plan) won't have teammate-message markers.
+            if (!LooksLikeTeamTranscript(fullPath))
+            {
+                // Not a team transcript — release our early claim so orphan watcher can adopt it
+                lock (_trackedSubagentFiles) { _trackedSubagentFiles.Remove(fullPath); }
+                Log($"Non-team subagent transcript (no team markers), released claim: {Path.GetFileName(fullPath)}");
+                return;
+            }
+
+            // This is a subsequent wake-up file for a team agent.
+            // Identify which member it belongs to and add to their existing tailer.
+            string ownerName = IdentifyFileOwner(fullPath, state);
+
+            // Fallback: if content matching failed, try inbox-based matching.
+            // The agent that just woke up is the one whose inbox was most recently modified.
+            if (ownerName == null)
+            {
+                ownerName = IdentifyByInboxTiming(fullPath, teamName, state);
+            }
+
+            // Fallback: if only one member recently sent a message via Agent Panel,
+            // the wake-up file likely belongs to them.
+            if (ownerName == null)
+            {
+                ownerName = IdentifyByRecentSend(state);
+            }
+
+            if (ownerName != null && state.MemberTailers.TryGetValue(ownerName, out var existingTailer))
+            {
+                state.MatchedTranscripts.Add(fullPath);
+                // _trackedSubagentFiles already added synchronously before Task.Run.
+                // Deferred: the tailer's catch-up read raises events (a wake announces the card).
+                string owner = ownerName;
+                deferred.Add(() =>
+                {
+                    existingTailer.AddTranscriptFile(fullPath);
+                    LogInfo($"Added subsequent transcript to {owner}: {Path.GetFileName(fullPath)}");
+                });
+            }
+            else
+            {
+                // Has team markers but couldn't identify owner — log for debugging.
+                // File already claimed in _trackedSubagentFiles (pre-Task.Run), so orphan watcher is blocked.
+                state.MatchedTranscripts.Add(fullPath);
+                Log($"Unmatched team transcript (blocked orphan adoption): {Path.GetFileName(fullPath)}");
             }
         }
 
@@ -990,7 +1998,7 @@ namespace MultiTerminal.Services
                     if (memberName == "team-lead") continue;
 
                     string inboxFileName = memberName.Replace(" ", "-") + ".json";
-                    string inboxPath = Path.Combine(_teamsDir, teamName, "inboxes", inboxFileName);
+                    string inboxPath = Path.Combine(state.Root.Plan.TeamsDir, teamName, "inboxes", inboxFileName);
 
                     if (!File.Exists(inboxPath)) continue;
 
@@ -1044,39 +2052,58 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Create a TranscriptTailer for a team member and fire the TeammateDiscovered event.
+        /// True for the team Claude Code gives every session on its own: named <c>session-</c> plus the
+        /// first 8 characters of its lead session id (<c>session-554a88f1</c> for lead session
+        /// <c>554a88f1-9a09-…</c>). Every named Agent call joins it as an in-process member, and Claude
+        /// Code leaves the member in config.json after it has finished (it is removed only when the lead
+        /// stops it), so its card cannot wait for a removal to close (268acc24).
+        /// <para>The name is the test, not <c>backendType: "in-process"</c>: a team somebody creates
+        /// can run in-process too, and its members are meant to idle until told to stop. A created team
+        /// would have to be named after its own lead's session id to be mistaken for this one.</para>
         /// </summary>
-        private void CreateTailerForMember(string teamName, string memberName, string transcriptPath, TeamState state)
+        internal static bool IsImplicitSessionTeam(string teamName, string leadSessionId)
+        {
+            const int IdLength = 8;
+            if (string.IsNullOrEmpty(teamName) || string.IsNullOrEmpty(leadSessionId) || leadSessionId.Length < IdLength)
+                return false;
+            return string.Equals(teamName, ImplicitSessionTeamPrefix + leadSessionId.Substring(0, IdLength), StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>The start of the name of the team Claude Code makes for each session (see <see cref="IsImplicitSessionTeam"/>).</summary>
+        internal const string ImplicitSessionTeamPrefix = "session-";
+
+        /// <summary>
+        /// Create a TranscriptTailer for a team member and fire the TeammateDiscovered event.
+        /// <para>Caller holds the team's lock (925c8cff). The member is registered in the state here;
+        /// the orphan tailer it replaces is disposed, the tailer started and the member announced from
+        /// <paramref name="deferred"/>, once the lock is released.</para>
+        /// </summary>
+        private void CreateTailerForMember(string teamName, string memberName, string transcriptPath, TeamState state, List<Action> deferred)
         {
             try
             {
                 // Reclaim from orphan watcher: if an orphan tailer already exists for this
                 // transcript file, dispose it so the orphan panel is auto-removed from MainForm.
                 // This happens when the orphan watcher's sync scan beats the team watcher.
-                ReclaimFromOrphan(transcriptPath);
+                var orphan = _orphanRegistry.TakeByPath(transcriptPath);
+                if (orphan != null)
+                    deferred.Add(() => DisposeReclaimedOrphan(orphan, transcriptPath));
 
                 // Claude Code uses dashes in inbox filenames (e.g. "Agent-Alpha.json" not "Agent Alpha.json")
                 string inboxFileName = memberName.Replace(" ", "-") + ".json";
-                string inboxPath = Path.Combine(_teamsDir, teamName, "inboxes", inboxFileName);
+                string inboxPath = Path.Combine(state.Root.Plan.TeamsDir, teamName, "inboxes", inboxFileName);
 
                 var tailer = new TranscriptTailer(transcriptPath, inboxPath, memberName);
                 tailer.IsTeamAgent = true; // Don't auto-stop on Result — team agents stay alive between turns
+
+                // A member of the team Claude Code made for the session itself finishes like a subagent (268acc24).
+                tailer.IsImplicitTeamMember = IsImplicitSessionTeam(teamName, state.LeadSessionId);
                 state.TrackedMembers.Add(memberName);
                 state.MemberTailers[memberName] = tailer;
+                MemberRegisteredHook?.Invoke(state.TeamKey, memberName);
 
                 // Mark as claimed so project-level watcher skips it
                 lock (_trackedSubagentFiles) { _trackedSubagentFiles.Add(transcriptPath); }
-
-                // Start tailing (catches up on existing content)
-                tailer.StartAsync();
-
-                LogInfo($"Created tailer for '{memberName}' in team '{teamName}': {Path.GetFileName(transcriptPath)}");
-
-                // Bridge team agent SendMessage calls to ChatPanel
-                tailer.TeamMessageSent += (s, msg) =>
-                {
-                    TeamMessageSent?.Invoke(this, (teamName, memberName, msg, state.SpawnerName));
-                };
 
                 // Look up spawner and task metadata from the office hook tracking file
                 var tracking = LookupFromTrackingByPath(transcriptPath);
@@ -1090,7 +2117,7 @@ namespace MultiTerminal.Services
                     resolvedSpawner = tracking.SpawnerName;
                 if (string.IsNullOrEmpty(resolvedSpawner))
                 {
-                    resolvedSpawner = LookupTeamSpawner(teamName);
+                    resolvedSpawner = LookupTeamSpawner(state);
                     if (!string.IsNullOrEmpty(resolvedSpawner))
                     {
                         state.SpawnerName = resolvedSpawner;
@@ -1098,7 +2125,7 @@ namespace MultiTerminal.Services
                     }
                 }
 
-                TeammateDiscovered?.Invoke(this, new TeammateDiscoveredEventArgs
+                TeammateDiscoveredEventArgs Args(bool isWake) => new TeammateDiscoveredEventArgs
                 {
                     TeamName = teamName,
                     MemberName = memberName,
@@ -1106,7 +2133,79 @@ namespace MultiTerminal.Services
                     SpawnerName = resolvedSpawner,
                     TaskDescription = tracking.TaskDescription,
                     SubagentType = tracking.SubagentType,
-                    LeadCwd = state.LeadCwd
+                    LeadCwd = state.LeadCwd,
+                    ConfigRoot = state.Root.Plan.Root,
+                    TeamKey = state.TeamKey,
+                    IsWake = isWake
+                };
+
+                // This tailer is still the member's: the team is current and nobody removed or
+                // replaced the member. Caller holds the team's lock.
+                bool IsStillMember() =>
+                    IsCurrentTeamState(state) && state.MemberTailers.TryGetValue(memberName, out var current) && ReferenceEquals(current, tailer);
+
+                // How many of the tailer's wakes an announcement already covers (925c8cff). -1 until the
+                // first decision below; guarded by the team's lock. A wake between the start and that
+                // decision leaves the tailer active, so the decision announces it; its Reactivated,
+                // raised before or after, finds it covered: one announcement, not two.
+                int announcedWakes = -1;
+
+                // A completed implicit-team member that gets new work is announced again, so it has a
+                // card while it works (268acc24). Subscribed before StartAsync starts the file watchers,
+                // so no wake can come before it. Only while this tailer is still the member's: a wake
+                // racing the member's removal (or a newer tailer for the name) announces nothing.
+                tailer.Reactivated += (s, e) =>
+                {
+                    bool announce;
+                    lock (state.ConfigReadLock) // a member's removal (a config read) changes MemberTailers under it
+                    {
+                        var (_, wakes) = tailer.ReadCompletion();
+                        announce = announcedWakes >= 0 && wakes > announcedWakes && IsStillMember();
+                        if (announce) announcedWakes = wakes;
+                    }
+                    if (!announce || Gone(state.Root) || tailer.IsShutDown) return;
+                    LogInfo($"Completed member '{memberName}' of team '{teamName}' has new work: showing its card again");
+                    TeammateDiscovered?.Invoke(this, Args(isWake: true));
+                };
+
+                deferred.Add(() =>
+                {
+                    // Start tailing (catches up on existing content). StartAsync does nothing for a
+                    // tailer disposed meanwhile (its member removed before this ran).
+                    tailer.StartAsync();
+
+                    LogInfo($"Created tailer for '{memberName}' in team '{teamName}': {Path.GetFileName(transcriptPath)}");
+
+                    // Bridge team agent SendMessage calls to ChatPanel. Deliberately after the catch-up read:
+                    // subscribing first would re-send every SendMessage already in the transcript to the
+                    // chat each time MT restarts.
+                    tailer.TeamMessageSent += (s, msg) =>
+                    {
+                        TeamMessageSent?.Invoke(this, (teamName, memberName, msg, state.SpawnerName));
+                    };
+
+                    MemberStartedHook?.Invoke(memberName, tailer);
+
+                    bool completedAtStart, stillMember;
+                    lock (state.ConfigReadLock)
+                    {
+                        var (completed, wakes) = tailer.ReadCompletion();
+                        completedAtStart = completed;
+                        announcedWakes = wakes;
+                        stillMember = IsStillMember();
+                    }
+                    if (!stillMember || tailer.IsShutDown) return;
+
+                    // A member whose work was already finished when it was found (after an MT restart, a
+                    // session-* team keeps every member it ever had) gets no card for that old work. It
+                    // stays watched, and a wake announces it above.
+                    if (completedAtStart)
+                    {
+                        LogInfo($"Member '{memberName}' of team '{teamName}' had already finished: no card unless it gets new work");
+                        return;
+                    }
+
+                    TeammateDiscovered?.Invoke(this, Args(isWake: false));
                 });
             }
             catch (Exception ex)
@@ -1116,16 +2215,48 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Watch the project's session directories for non-team subagent JSONL files.
+        /// Test seam (InternalsVisibleTo), null in production: called with the member name and its new
+        /// tailer after the tailer has started and before the watcher decides whether to announce it,
+        /// holding no lock. Lets a test wake the member in exactly that window.
+        /// </summary>
+        internal Action<string, TranscriptTailer> MemberStartedHook { get; set; }
+
+        /// <summary>
+        /// Test seam (InternalsVisibleTo), null in production: called with the team key and member
+        /// name on the thread that has just added the member to its team's state, before it releases
+        /// whatever it holds. With <see cref="TeamLockFor"/> a test can see whether that was the team's lock.
+        /// </summary>
+        internal Action<string, string> MemberRegisteredHook { get; set; }
+
+        /// <summary>Test seam (InternalsVisibleTo): the lock of the team with this key, or null when there is no such team.</summary>
+        internal object TeamLockFor(string teamKey) =>
+            _activeTeams.TryGetValue(teamKey, out var state) ? state.ConfigReadLock : null;
+
+        /// <summary>
+        /// Watch one root's session directories for non-team subagent JSONL files.
         /// This catches agents spawned via Task tool that don't belong to any team.
         /// Scans all project dirs with recent activity, not just the app's CWD project.
+        /// Caller holds <c>root.Sync</c>. Idempotent; a root with no projects folder yet is retried
+        /// at the next refresh.
         /// </summary>
-        private void StartProjectSubagentWatching()
+        private void EnsureProjectSubagentWatching(RootState root)
         {
-            // Always watch the app's own project dir
-            StartProjectSubagentWatchingForDir(_projectDir);
+            if (root.ProjectsStarted) return;
 
-            string projectsRoot = Path.GetDirectoryName(_projectDir);
+            string projectsRoot = root.Plan.ProjectsDir;
+            if (!Directory.Exists(projectsRoot))
+            {
+                if (!root.ProjectsMissingLogged)
+                {
+                    root.ProjectsMissingLogged = true;
+                    Log($" Projects directory does not exist yet: {projectsRoot}");
+                }
+                return;
+            }
+            root.ProjectsStarted = true;
+
+            // Always watch the app's own project dir
+            StartProjectSubagentWatchingForDir(root, root.Plan.AppProjectDir);
 
             // Scan all project dirs for recent session-level activity.
             // We check session directories INSIDE each project (not just the project dir's
@@ -1133,18 +2264,15 @@ namespace MultiTerminal.Services
             // not when transcript files are written inside existing sessions).
             try
             {
-                if (projectsRoot != null && Directory.Exists(projectsRoot))
+                var cutoff = DateTime.UtcNow.AddHours(-2);
+                foreach (var projDir in Directory.GetDirectories(projectsRoot))
                 {
-                    var cutoff = DateTime.UtcNow.AddHours(-2);
-                    foreach (var projDir in Directory.GetDirectories(projectsRoot))
-                    {
-                        if (string.Equals(projDir, _projectDir, StringComparison.OrdinalIgnoreCase))
-                            continue;
+                    if (string.Equals(projDir, root.Plan.AppProjectDir, StringComparison.OrdinalIgnoreCase))
+                        continue;
 
-                        if (HasRecentSessionActivity(projDir, cutoff))
-                        {
-                            StartProjectSubagentWatchingForDir(projDir);
-                        }
+                    if (HasRecentSessionActivity(projDir, cutoff))
+                    {
+                        StartProjectSubagentWatchingForDir(root, projDir);
                     }
                 }
             }
@@ -1153,48 +2281,46 @@ namespace MultiTerminal.Services
                 Log($" Error scanning project dirs for subagent watching: {ex.Message}");
             }
 
-            // Global catch-all: watch ALL of ~/.claude/projects/ recursively for agent-*.jsonl
+            // Global catch-all: watch ALL of this root's projects/ recursively for agent-*.jsonl
             // files. This handles projects that become active after the app starts, or projects
             // the scan above missed. The _trackedSubagentFiles HashSet prevents duplicates with
             // per-project watchers.
             try
             {
-                if (projectsRoot != null && Directory.Exists(projectsRoot))
+                var globalWatcher = new FileSystemWatcher(projectsRoot)
                 {
-                    var globalWatcher = new FileSystemWatcher(projectsRoot)
-                    {
-                        Filter = "agent-*.jsonl",
-                        NotifyFilter = NotifyFilters.FileName,
-                        IncludeSubdirectories = true,
-                        EnableRaisingEvents = true
-                    };
-                    _projectWatchers.Add(globalWatcher);
+                    Filter = "agent-*.jsonl",
+                    NotifyFilter = NotifyFilters.FileName,
+                    IncludeSubdirectories = true,
+                    EnableRaisingEvents = true
+                };
+                lock (root.ProjectWatchers) { root.ProjectWatchers.Add(globalWatcher); }
+                DisposeProjectWatchersIfStopped(root);
 
-                    globalWatcher.Created += (s, e) =>
+                globalWatcher.Created += (s, e) =>
+                {
+                    // Async delay to let team watcher claim files first, without blocking
+                    // the FileSystemWatcher thread pool thread.
+                    var fullPath = e.FullPath;
+                    Task.Run(async () =>
                     {
-                        // Async delay to let team watcher claim files first, without blocking
-                        // the FileSystemWatcher thread pool thread.
-                        var fullPath = e.FullPath;
-                        Task.Run(async () =>
+                        await Task.Delay(2000);
+                        if (Gone(root)) return;
+
+                        if (IsFileClaimedByTeam(root, fullPath)) return;
+
+                        lock (_trackedSubagentFiles)
                         {
-                            await Task.Delay(2000);
-                            if (_disposed) return;
+                            if (_trackedSubagentFiles.Contains(fullPath)) return;
+                            _trackedSubagentFiles.Add(fullPath);
+                        }
 
-                            if (IsFileClaimedByTeam(fullPath)) return;
+                        LogInfo($"Global watcher caught orphan subagent: {Path.GetFileName(fullPath)}");
+                        CreateOrphanSubagentPanel(root, fullPath);
+                    });
+                };
 
-                            lock (_trackedSubagentFiles)
-                            {
-                                if (_trackedSubagentFiles.Contains(fullPath)) return;
-                                _trackedSubagentFiles.Add(fullPath);
-                            }
-
-                            LogInfo($"Global watcher caught orphan subagent: {Path.GetFileName(fullPath)}");
-                            CreateOrphanSubagentPanel(fullPath);
-                        });
-                    };
-
-                    Log($" Global subagent watcher started on: {projectsRoot}");
-                }
+                Log($" Global subagent watcher started on: {projectsRoot}");
             }
             catch (Exception ex)
             {
@@ -1238,8 +2364,9 @@ namespace MultiTerminal.Services
         /// Can be called multiple times for different projects (e.g., when team config reveals
         /// terminals running in a different project than the app's CWD).
         /// </summary>
-        private void StartProjectSubagentWatchingForDir(string projectDir)
+        private void StartProjectSubagentWatchingForDir(RootState root, string projectDir)
         {
+            if (Gone(root)) return;
             if (!Directory.Exists(projectDir))
             {
                 Log($" Project dir not found for subagent watching: {projectDir}");
@@ -1262,15 +2389,16 @@ namespace MultiTerminal.Services
                 NotifyFilter = NotifyFilters.DirectoryName,
                 EnableRaisingEvents = true
             };
-            _projectWatchers.Add(sessionDirWatcher);
+            lock (root.ProjectWatchers) { root.ProjectWatchers.Add(sessionDirWatcher); }
+            DisposeProjectWatchersIfStopped(root);
             sessionDirWatcher.Created += (s, e) =>
             {
                 var fullPath = e.FullPath;
                 Task.Run(async () =>
                 {
                     await Task.Delay(300);
-                    if (_disposed) return;
-                    WatchSessionSubagentsDir(fullPath);
+                    if (Gone(root)) return;
+                    WatchSessionSubagentsDir(root, fullPath);
                 });
             };
 
@@ -1283,7 +2411,7 @@ namespace MultiTerminal.Services
 
             foreach (var session in recentSessions)
             {
-                WatchSessionSubagentsDir(session.FullName);
+                WatchSessionSubagentsDir(root, session.FullName);
             }
 
             LogInfo($"Project-level subagent watching started: {projectDir}");
@@ -1292,7 +2420,7 @@ namespace MultiTerminal.Services
         /// <summary>
         /// Watch a specific session's subagents/ directory for orphan (non-team) agent JSONL files.
         /// </summary>
-        private void WatchSessionSubagentsDir(string sessionDir)
+        private void WatchSessionSubagentsDir(RootState root, string sessionDir)
         {
             if (!Directory.Exists(sessionDir)) return;
 
@@ -1309,15 +2437,16 @@ namespace MultiTerminal.Services
                         NotifyFilter = NotifyFilters.DirectoryName,
                         EnableRaisingEvents = true
                     };
-                    _projectWatchers.Add(dirWatcher);
+                    lock (root.ProjectWatchers) { root.ProjectWatchers.Add(dirWatcher); }
+                    DisposeProjectWatchersIfStopped(root);
                     dirWatcher.Created += (s, e) =>
                     {
                         var fullPath = e.FullPath;
                         Task.Run(async () =>
                         {
                             await Task.Delay(200);
-                            if (_disposed) return;
-                            WatchSubagentsForOrphans(fullPath);
+                            if (Gone(root)) return;
+                            WatchSubagentsForOrphans(root, fullPath);
                         });
                     };
                 }
@@ -1328,15 +2457,39 @@ namespace MultiTerminal.Services
                 return;
             }
 
-            WatchSubagentsForOrphans(subagentsDir);
+            WatchSubagentsForOrphans(root, subagentsDir);
+        }
+
+        /// <summary>
+        /// Called right after a project-level watcher is added to its root: a watcher added by a
+        /// callback that lost the race with StopRoot is disposed here instead of leaking.
+        /// </summary>
+        private static void DisposeProjectWatchersIfStopped(RootState root)
+        {
+            if (root.Stopped) DisposeProjectWatchers(root);
+        }
+
+        private static void DisposeProjectWatchers(RootState root)
+        {
+            List<FileSystemWatcher> watchers;
+            lock (root.ProjectWatchers)
+            {
+                watchers = root.ProjectWatchers.ToList();
+                root.ProjectWatchers.Clear();
+            }
+            foreach (var watcher in watchers)
+            {
+                try { watcher.Dispose(); } catch { }
+            }
         }
 
         /// <summary>
         /// Watch a subagents directory and create panels for any agent-*.jsonl files
         /// not already claimed by a team.
         /// </summary>
-        private void WatchSubagentsForOrphans(string subagentsDir)
+        private void WatchSubagentsForOrphans(RootState root, string subagentsDir)
         {
+            if (Gone(root)) return;
             if (!Directory.Exists(subagentsDir)) return;
 
             // Check if we already have a project-level watcher on this directory
@@ -1355,7 +2508,8 @@ namespace MultiTerminal.Services
                     NotifyFilter = NotifyFilters.FileName | NotifyFilters.CreationTime,
                     EnableRaisingEvents = true
                 };
-                _projectWatchers.Add(watcher);
+                lock (root.ProjectWatchers) { root.ProjectWatchers.Add(watcher); }
+                DisposeProjectWatchersIfStopped(root);
 
                 watcher.Created += (s, e) =>
                 {
@@ -1365,10 +2519,10 @@ namespace MultiTerminal.Services
                     Task.Run(async () =>
                     {
                         await Task.Delay(2000);
-                        if (_disposed) return;
+                        if (Gone(root)) return;
 
                         // Skip if already tracked by a team or already tracked as orphan
-                        if (IsFileClaimedByTeam(fullPath)) return;
+                        if (IsFileClaimedByTeam(root, fullPath)) return;
 
                         lock (_trackedSubagentFiles)
                         {
@@ -1376,7 +2530,7 @@ namespace MultiTerminal.Services
                             _trackedSubagentFiles.Add(fullPath);
                         }
 
-                        CreateOrphanSubagentPanel(fullPath);
+                        CreateOrphanSubagentPanel(root, fullPath);
                     });
                 };
 
@@ -1394,7 +2548,7 @@ namespace MultiTerminal.Services
                     {
                         var fi = new FileInfo(existingFile);
                         if (fi.CreationTimeUtc < cutoff) continue;
-                        if (IsFileClaimedByTeam(existingFile)) continue;
+                        if (IsFileClaimedByTeam(root, existingFile)) continue;
 
                         lock (_trackedSubagentFiles)
                         {
@@ -1403,7 +2557,7 @@ namespace MultiTerminal.Services
                         }
 
                         Log($" Found recent orphan subagent file (created {(DateTime.UtcNow - fi.CreationTimeUtc).TotalSeconds:F1}s ago): {Path.GetFileName(existingFile)}");
-                        CreateOrphanSubagentPanel(existingFile);
+                        CreateOrphanSubagentPanel(root, existingFile);
                     }
                     catch (Exception scanEx)
                     {
@@ -1418,21 +2572,32 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Check if a transcript file is already claimed by any active team.
+        /// Check if a transcript file is already claimed by any active team. The timing heuristic
+        /// only consults teams under the file's own root: a team of another profile cannot be waiting
+        /// for a transcript that was written here.
         /// </summary>
-        private bool IsFileClaimedByTeam(string filePath)
+        private bool IsFileClaimedByTeam(RootState root, string filePath)
         {
             foreach (var state in _activeTeams.Values)
             {
-                if (state.MatchedTranscripts.Contains(filePath))
-                    return true;
+                // Each team's state under its own lock, one team at a time (see the lock order note
+                // near WithTeamLock): the caller holds no team's lock.
+                List<(string name, long joinedAt)> untrackedMembers;
+                lock (state.ConfigReadLock)
+                {
+                    if (state.MatchedTranscripts.Contains(filePath))
+                        return true;
 
-                // Also check if any active team has unmatched members whose joinedAt
-                // timing matches this file. This prevents the orphan watcher from racing
-                // the team watcher when the session dir appears after the team config.
-                var untrackedMembers = state.KnownMembers
-                    .Where(m => !state.TrackedMembers.Contains(m.name))
-                    .ToList();
+                    if (!ReferenceEquals(state.Root, root))
+                        continue;
+
+                    // Also check if any active team has unmatched members whose joinedAt
+                    // timing matches this file. This prevents the orphan watcher from racing
+                    // the team watcher when the session dir appears after the team config.
+                    untrackedMembers = state.KnownMembers
+                        .Where(m => !state.TrackedMembers.Contains(m.name))
+                        .ToList();
+                }
                 if (untrackedMembers.Count > 0)
                 {
                     try
@@ -1529,10 +2694,28 @@ namespace MultiTerminal.Services
         /// <summary>
         /// Create a read-only TranscriptTailer for a non-team subagent and fire SubagentDiscovered.
         /// </summary>
-        private void CreateOrphanSubagentPanel(string transcriptPath)
+        private void CreateOrphanSubagentPanel(RootState root, string transcriptPath)
         {
             try
             {
+                if (Gone(root)) return;
+
+                // GH #89: a subagent keeps writing under a new project folder when its parent session
+                // changes worktree. That file is the same agent, so it joins the agent's panel instead
+                // of opening a second one; a finished agent's file opens nothing. Asked before the
+                // filters below, which would judge a continuation file (it starts mid-conversation)
+                // as if it were a new agent.
+                switch (_orphanRegistry.Classify(transcriptPath, DateTime.UtcNow, out var sameAgent))
+                {
+                    case OrphanSubagentRegistry.ClaimResult.Existing:
+                        LogInfo($"Subagent transcript continues in another folder, following it: {sameAgent.AgentName} ({transcriptPath})");
+                        sameAgent.AddTranscriptFile(transcriptPath);
+                        return;
+                    case OrphanSubagentRegistry.ClaimResult.Finished:
+                        LogInfo($"Ignoring a copy of a finished subagent's transcript: {transcriptPath}");
+                        return;
+                }
+
                 // Filter out Claude Code system agents (compact/summary, etc.)
                 if (LooksLikeSystemAgent(transcriptPath))
                 {
@@ -1566,7 +2749,7 @@ namespace MultiTerminal.Services
 
                 // Filter out agents from recently-deleted teams (prevents orphan panel
                 // from being created after TeamDelete when agent wakes for shutdown)
-                if (_retiredTeamAgentNames.ContainsKey(displayName))
+                if (_retiredTeamAgentNames.ContainsKey(RetiredKey(root, displayName)))
                 {
                     LogInfo($"Skipping retired team agent: {displayName}");
                     return;
@@ -1579,15 +2762,38 @@ namespace MultiTerminal.Services
                     return;
                 }
 
-                // No inbox path — read-only panel
+                // No inbox path — read-only panel.
+                // CA2000: ownership passes to _orphanRegistry on a New claim and is disposed here otherwise;
+                // the registry's takers (StopRoot, CleanupTeam, CreateTailerForMember, StopWatching) dispose it.
+#pragma warning disable CA2000
                 var tailer = new TranscriptTailer(transcriptPath, null, displayName);
+#pragma warning restore CA2000
 
-                lock (_trackedSubagentFiles)
+                // Re-asked here, atomically with the registration, so two watchers reporting the
+                // same agent at once cannot both get past the check at the top.
+                var claim = _orphanRegistry.Claim(transcriptPath, tailer, DateTime.UtcNow, out var claimedBy);
+                if (claim != OrphanSubagentRegistry.ClaimResult.New)
                 {
-                    _orphanTailers[NormalizeTranscriptPath(transcriptPath)] = tailer;
+                    tailer.Dispose();
+                    if (claim == OrphanSubagentRegistry.ClaimResult.Existing)
+                        claimedBy.AddTranscriptFile(transcriptPath);
+                    return;
                 }
 
+                // Every way a tailer ends (its own completion, the SubagentStop hook, a team reclaiming
+                // the file, the root going away) passes through Stopped; a clean finish (exit 0) is
+                // remembered so a later copy of the agent's file opens no new panel.
+                tailer.Stopped += (s, exitCode) => _orphanRegistry.Remove(tailer, finished: exitCode == 0, DateTime.UtcNow);
+
                 tailer.StartAsync();
+
+                // Finished before it was found (the catch-up read reached its finish, e.g. after an MT
+                // restart): its Stopped(0) went to no card, so open none (268acc24).
+                if (tailer.IsCompleted)
+                {
+                    LogInfo($"Orphan subagent had already finished, no panel: {displayName} ({Path.GetFileName(transcriptPath)})");
+                    return;
+                }
 
                 LogInfo($"Orphan subagent detected: {displayName} ({Path.GetFileName(transcriptPath)}), spawner: {tracking.SpawnerName ?? "(unknown)"}, desc: \"{tracking.TaskDescription ?? ""}\"");
 
@@ -1614,7 +2820,9 @@ namespace MultiTerminal.Services
                     SpawnerName = tracking.SpawnerName,
                     TaskDescription = tracking.TaskDescription,
                     SubagentType = tracking.SubagentType,
-                    ParentSessionId = parentSessionId
+                    ParentSessionId = parentSessionId,
+                    ConfigRoot = root.Plan.Root,
+                    SubagentPanelKey = BuildSubagentPanelKey(root.Plan.Root, displayName, root.Plan.IsDefault)
                 });
             }
             catch (Exception ex)
@@ -1738,11 +2946,22 @@ namespace MultiTerminal.Services
         /// <summary>
         /// Look up which terminal (spawner name) created a given team.
         /// Reads the mt-team-spawners.json mapping file written by task-to-agent-hook.js.
+        /// That file is keyed on the team NAME alone (the plugin hook writes it; it knows no profile).
+        /// So while the same name is active under two roots the entry is ambiguous, and it is not
+        /// used for either team: returning null sends the caller to its other fallbacks rather than
+        /// risk attaching one profile's team to the other profile's terminal.
         /// </summary>
-        private string LookupTeamSpawner(string teamName)
+        private string LookupTeamSpawner(TeamState team)
         {
+            string teamName = team.TeamName;
             try
             {
+                if (IsTeamNameSharedAcrossRoots(team))
+                {
+                    Log($" Team name '{teamName}' is active under more than one Claude profile; ignoring the name-keyed spawner mapping");
+                    return null;
+                }
+
                 string mappingPath = Path.Combine(Path.GetTempPath(), "mt-team-spawners.json");
                 if (!File.Exists(mappingPath)) return null;
 
@@ -1768,32 +2987,24 @@ namespace MultiTerminal.Services
             return null;
         }
 
+        private bool IsTeamNameSharedAcrossRoots(TeamState team) =>
+            _activeTeams.Values.Any(other =>
+                !ReferenceEquals(other, team)
+                && !ReferenceEquals(other.Root, team.Root)
+                && string.Equals(other.TeamName, team.TeamName, StringComparison.OrdinalIgnoreCase));
+
         /// <summary>
-        /// Reclaim a transcript file from the orphan watcher. If an orphan tailer already owns
-        /// this file, dispose it so the orphan panel is auto-removed from MainForm (via the
-        /// Stopped event → HandleEmbeddedStopped closure). The team watcher then creates its
-        /// own tailer and panel with the correct team-keyed name.
-        /// This fixes the race where the orphan watcher's sync scan claims a team agent's
-        /// transcript before the team watcher can match it to a member.
+        /// Finish reclaiming a transcript file from the orphan watcher: CreateTailerForMember took the
+        /// orphan tailer out of the registry under the team's lock; this disposes it, with the lock
+        /// released, so the orphan panel is auto-removed from MainForm (via the Stopped event →
+        /// HandleEmbeddedStopped closure). The team watcher then creates its own tailer and panel with
+        /// the correct team-keyed name. This fixes the race where the orphan watcher's sync scan claims
+        /// a team agent's transcript before the team watcher can match it to a member.
         /// </summary>
-        private void ReclaimFromOrphan(string transcriptPath)
+        private void DisposeReclaimedOrphan(TranscriptTailer orphanTailer, string transcriptPath)
         {
-            string normalizedPath = NormalizeTranscriptPath(transcriptPath);
-            TranscriptTailer orphanTailer = null;
-
-            lock (_trackedSubagentFiles)
-            {
-                if (_orphanTailers.TryGetValue(normalizedPath, out orphanTailer))
-                {
-                    _orphanTailers.Remove(normalizedPath);
-                }
-            }
-
-            if (orphanTailer != null)
-            {
-                LogInfo($"Reclaiming orphan tailer for team: {orphanTailer.AgentName} ({Path.GetFileName(transcriptPath)})");
-                try { orphanTailer.Dispose(); } catch { }
-            }
+            LogInfo($"Reclaiming orphan tailer for team: {orphanTailer.AgentName} ({Path.GetFileName(transcriptPath)})");
+            try { orphanTailer.Dispose(); } catch { }
         }
 
         /// <summary>
@@ -1806,21 +3017,15 @@ namespace MultiTerminal.Services
             if (string.IsNullOrEmpty(transcriptPath))
                 return false;
 
-            // Both store and lookup use NormalizeTranscriptPath so keys always match
-            string normalizedPath = NormalizeTranscriptPath(transcriptPath);
-            TranscriptTailer tailer = null;
-            lock (_trackedSubagentFiles)
-            {
-                if (_orphanTailers.TryGetValue(normalizedPath, out tailer))
-                {
-                    _orphanTailers.Remove(normalizedPath);
-                }
-            }
+            // By path, else by agent: the hook may name the other copy of the agent's transcript (GH #89).
+            TranscriptTailer tailer = _orphanRegistry.Find(transcriptPath);
 
             if (tailer != null)
             {
                 LogInfo($"Stopping orphan tailer via hook: {Path.GetFileName(transcriptPath)}");
-                tailer.StopAsync(); // Fires Stopped event → MainForm auto-close
+                // A finish, not a failure: exit 0, so a kept-open panel reads "completed" and the
+                // registry remembers the agent (its Stopped handler removes it).
+                tailer.Complete();
                 return true;
             }
 
@@ -1829,7 +3034,7 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
-        /// Normalize a transcript path so that keys stored and looked up in _orphanTailers
+        /// Normalize a transcript path so that transcript paths compared here
         /// always use the same canonical form, regardless of separator style or relative vs absolute.
         /// </summary>
         private static string NormalizeTranscriptPath(string path)
@@ -1843,104 +3048,137 @@ namespace MultiTerminal.Services
         /// </summary>
         public void StopWatching()
         {
-            foreach (var kvp in _activeTeams.ToList())
+            _started = false;
+            try { _refreshTimer?.Dispose(); } catch { }
+            _refreshTimer = null;
+
+            var removed = new List<TeamRemovedEventArgs>();
+            lock (_rootsLock)
             {
-                CleanupTeam(kvp.Key, kvp.Value);
+                // Each root takes its own watchers, teams and orphan tailers down with it.
+                foreach (var root in _roots.Values.ToList())
+                {
+                    try
+                    {
+                        StopRoot(root, removed);
+                    }
+#pragma warning disable CA1031 // Shutdown: one root that will not stop cleanly must not leave the others running.
+                    catch (Exception ex)
+#pragma warning restore CA1031
+                    {
+                        LogError($"Error while stopping the watchers for '{root.Plan.Root}': {ex.Message}");
+                    }
+                }
+                _roots.Clear();
+
+                foreach (var kvp in _activeTeams.ToArray())
+                {
+                    if (!_activeTeams.TryRemove(kvp)) continue;
+                    try
+                    {
+                        CleanupTeam(kvp.Value.TeamName, kvp.Value, removed);
+                    }
+#pragma warning disable CA1031 // As above.
+                    catch (Exception ex)
+#pragma warning restore CA1031
+                    {
+                        LogError($"Error cleaning up team '{kvp.Value.TeamName}': {ex.Message}");
+                    }
+                }
+
+                List<TranscriptTailer> leftovers;
+                lock (_trackedSubagentFiles)
+                {
+                    leftovers = _orphanRegistry.TakeWhere((path, orphan) => true);
+                    _trackedSubagentFiles.Clear();
+                }
+                foreach (var tailer in leftovers)
+                {
+                    try { tailer.Dispose(); } catch { }
+                }
             }
-            _activeTeams.Clear();
 
-            _teamsRootWatcher?.Dispose();
-            _teamsRootWatcher = null;
-
-
-            // Clean up project-level watchers and orphan tailers
-            foreach (var watcher in _projectWatchers)
-            {
-                try { watcher.Dispose(); } catch { }
-            }
-            _projectWatchers.Clear();
-
-            foreach (var tailer in _orphanTailers.Values)
-            {
-                try { tailer.Dispose(); } catch { }
-            }
-            _orphanTailers.Clear();
-            _trackedSubagentFiles.Clear();
+            RaiseTeamsRemoved(removed);
         }
 
-        private void CleanupTeam(string teamName, TeamState state)
+        /// <param name="deferred">When given, the TeamRemoved event is added to it instead of being
+        /// raised: the caller holds <c>_rootsLock</c> and raises it after releasing the lock.</param>
+        private void CleanupTeam(string teamName, TeamState state, List<TeamRemovedEventArgs> deferred = null)
         {
-            // Collect member names before disposal for panel cleanup and orphan prevention
-            var memberNames = state.KnownMembers.Select(m => m.name).ToList();
+            // The state is already out of _activeTeams. Its collections are taken under its lock
+            // (925c8cff), so a config read or transcript match still running on it finishes first and
+            // anything it added is cleaned up here; one that gets the lock after this finds the state
+            // no longer current and adds nothing. The tailers and watchers are disposed after release.
+            List<string> memberNames;
+            List<string> matchedTranscripts;
+            List<TranscriptTailer> tailers;
+            List<FileSystemWatcher> watchers;
+            FileSystemWatcher configWatcher;
+            lock (state.ConfigReadLock)
+            {
+                // Collect member names before disposal for panel cleanup and orphan prevention
+                memberNames = state.KnownMembers.Select(m => m.name).ToList();
+                matchedTranscripts = state.MatchedTranscripts.ToList();
+                tailers = state.MemberTailers.Values.ToList();
+                state.MemberTailers.Clear();
+                watchers = state.Watchers.ToList();
+                state.Watchers.Clear();
+                configWatcher = state.ConfigWatcher;
+                state.ConfigWatcher = null;
+            }
 
             // Add transcript paths to tracked set so orphan watchers skip them
             lock (_trackedSubagentFiles)
             {
-                foreach (var path in state.MatchedTranscripts)
+                foreach (var path in matchedTranscripts)
                     _trackedSubagentFiles.Add(path);
             }
 
             // Add agent names to retired set so CreateOrphanSubagentPanel skips them
             var now = DateTime.UtcNow;
             foreach (var name in memberNames)
-                _retiredTeamAgentNames[name] = now;
+                _retiredTeamAgentNames[RetiredKey(state.Root, name)] = now;
 
-            foreach (var tailer in state.MemberTailers.Values)
+            foreach (var tailer in tailers)
             {
                 try { tailer.Dispose(); } catch { }
             }
-            state.MemberTailers.Clear();
 
             // Also stop any orphan tailers that share this team's transcript paths
-            // (catches orphan panels created before the team watcher claimed the file)
-            lock (_trackedSubagentFiles)
+            // (catches orphan panels created before the team watcher claimed the file),
+            // or carry a member's name under this team's own root (name-based duplicates; a same-named
+            // subagent of another profile is not this team's).
+            var matchedPaths = new HashSet<string>(matchedTranscripts.Select(NormalizeTranscriptPath), StringComparer.OrdinalIgnoreCase);
+            var teamOrphans = _orphanRegistry.TakeWhere((path, orphan) =>
+                matchedPaths.Contains(path)
+                || (IsUnder(state.Root, path)
+                    && memberNames.Any(name => string.Equals(orphan.AgentName, name, StringComparison.OrdinalIgnoreCase))));
+            foreach (var orphanTailer in teamOrphans)
             {
-                var orphansToRemove = new List<string>();
-                foreach (var kvp in _orphanTailers)
-                {
-                    if (state.MatchedTranscripts.Any(p =>
-                        string.Equals(NormalizeTranscriptPath(p), kvp.Key, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        orphansToRemove.Add(kvp.Key);
-                    }
-                }
-                // Also match orphans by agent name (catches name-based duplicates)
-                foreach (var kvp in _orphanTailers)
-                {
-                    if (!orphansToRemove.Contains(kvp.Key) &&
-                        memberNames.Any(name => string.Equals(kvp.Value.AgentName, name, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        orphansToRemove.Add(kvp.Key);
-                    }
-                }
-                foreach (var key in orphansToRemove)
-                {
-                    // CA2000: orphanTailer retrieved from dictionary via Remove(out); disposed within this scope.
-#pragma warning disable CA2000
-                    if (_orphanTailers.Remove(key, out var orphanTailer))
-                    {
-                        LogInfo($"Stopping orphan tailer for team agent: {orphanTailer.AgentName}");
-                        try { orphanTailer.Dispose(); } catch { }
-                    }
-#pragma warning restore CA2000
-                }
+                LogInfo($"Stopping orphan tailer for team agent: {orphanTailer.AgentName}");
+                try { orphanTailer.Dispose(); } catch { }
             }
 
-            state.ConfigWatcher?.Dispose();
-            state.ConfigWatcher = null;
+            try { configWatcher?.Dispose(); } catch { }
 
-            foreach (var watcher in state.Watchers)
+            foreach (var watcher in watchers)
             {
                 try { watcher.Dispose(); } catch { }
             }
-            state.Watchers.Clear();
 
-            TeamRemoved?.Invoke(this, new TeamRemovedEventArgs
+            var removedArgs = new TeamRemovedEventArgs
             {
                 TeamName = teamName,
                 MemberNames = memberNames,
-                TranscriptPaths = state.MatchedTranscripts.ToList()
-            });
+                TranscriptPaths = matchedTranscripts,
+                ConfigRoot = state.Root.Plan.Root,
+                IsDefaultRoot = state.Root.Plan.IsDefault,
+                TeamKey = state.TeamKey
+            };
+            if (deferred != null)
+                deferred.Add(removedArgs);
+            else
+                TeamRemoved?.Invoke(this, removedArgs);
 
             // Prune expired retired names (older than 60 seconds)
             var cutoff = now.AddSeconds(-60);
@@ -1971,7 +3209,7 @@ namespace MultiTerminal.Services
         /// Convert a project path to Claude's slug format.
         /// E.g., H:\DevLaptop\Foo\Bar → H--DevLaptop-Foo-Bar
         /// </summary>
-        private static string GetClaudeProjectSlug(string projectPath)
+        internal static string GetClaudeProjectSlug(string projectPath)
         {
             if (string.IsNullOrEmpty(projectPath)) return "unknown";
 
@@ -2006,6 +3244,10 @@ namespace MultiTerminal.Services
         private class TeamState
         {
             public string TeamName;
+            /// <summary>BuildTeamKey(root, name): the key in _activeTeams and in raised events.</summary>
+            public string TeamKey;
+            /// <summary>The config root this team's config.json lives under. Never null.</summary>
+            public RootState Root;
             public string LeadSessionId;
             public string SpawnerName;
             public string LeadCwd;
@@ -2015,8 +3257,48 @@ namespace MultiTerminal.Services
             public Dictionary<string, TranscriptTailer> MemberTailers = new Dictionary<string, TranscriptTailer>();
             public FileSystemWatcher ConfigWatcher;
             public List<FileSystemWatcher> Watchers = new List<FileSystemWatcher>();
-            public DateTime LastConfigChange;
-            public bool HasSubagentsDirWatcher;
+            /// <summary>Bumped on every config.json change; a waiting reader starts its wait again when it moves.</summary>
+            public int ConfigChangeCount;
+            /// <summary>1 while a reader is waiting to read config.json (at most one per team).</summary>
+            public int ConfigReaderWaiting;
+            /// <summary>Held for every read of this team's config.json, whoever starts it.</summary>
+            public readonly object ConfigReadLock = new object();
+            /// <summary>
+            /// The subagents folders a transcript watcher is running on. More than one when the lead
+            /// session moved into another worktree's project folder after the team started (GH #89):
+            /// a single "already watching" flag kept the team on its first folder, so teammates that
+            /// joined after the move never got a panel.
+            /// </summary>
+            public HashSet<string> WatchedSubagentDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Everything the service holds for one Claude config directory.</summary>
+        private sealed class RootState
+        {
+            public RootState(TeamWatchRoot plan)
+            {
+                Plan = plan;
+            }
+
+            public readonly TeamWatchRoot Plan;
+            public readonly object Sync = new object();
+
+            /// <summary>Set once, when the root stops being watched; delayed callbacks check it.</summary>
+            public volatile bool Stopped;
+
+            /// <summary>The teams watcher, or (before the teams folder exists) the one waiting for it to appear.</summary>
+            public FileSystemWatcher TeamsRootWatcher;
+            public bool TeamsStarted;
+            public bool ProjectsStarted;
+            public bool MissingLogged;
+            public bool ProjectsMissingLogged;
+
+            /// <summary>When (UTC) this root's teams folder, or the root itself, was first seen NOT to
+            /// exist; null when it has not been, or once the one-off look has been taken. A team folder
+            /// found when it appears is adopted only if it was created at or after this time: the folder
+            /// may only have been unavailable, with earlier sessions' teams still in it. Guarded by Sync.</summary>
+            public DateTime? TeamsSeenMissingUtc;
+            public readonly List<FileSystemWatcher> ProjectWatchers = new List<FileSystemWatcher>();
         }
     }
 }
