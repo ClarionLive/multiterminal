@@ -324,6 +324,7 @@ namespace MultiTerminal.Dialogs
             HomeViewCombo.SelectedIndex = Math.Max(0, Array.IndexOf(HomeViewChoice, _settings.GetStartScreenHomeView()));
             ConfirmExitCheck.IsChecked = _settings.GetConfirmExit();
             RemoteControlAllCheck.IsChecked = _settings.GetRemoteControlAllTerminals();
+            ShowSubagentPanelCheck.IsChecked = _settings.GetShowSubagentPanel();
 
             var models = _settings.GetClaudeModelSettings();
             LoadModelPick(ProjectModelCombo, ProjectModelText, models.GlobalProjectModel, ClaudeModelLaunchPolicy.BuiltInProjectModel);
@@ -385,6 +386,7 @@ namespace MultiTerminal.Dialogs
                 _settings.SetStartScreenHomeView(HomeViewChoice[Math.Max(0, HomeViewCombo.SelectedIndex)]);
                 _settings.SetConfirmExit(ConfirmExitCheck.IsChecked == true);
                 _settings.SetRemoteControlAllTerminals(RemoteControlAllCheck.IsChecked == true);
+                _settings.SetShowSubagentPanel(ShowSubagentPanelCheck.IsChecked == true);
                 _settings.SetClaudeModelSettings(_modelsToSaveProject, _modelsToSaveHelper, _modelsToSaveSubagent);
 
                 _settings.SetWorktreeMode(

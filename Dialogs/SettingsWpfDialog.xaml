@@ -524,6 +524,18 @@
                         <TextBlock Text="Terminals started from now on. The session can run tools, as the terminal can; only your claude.ai account sees it."
                                    Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
                                    TextWrapping="Wrap" Margin="20,2,0,0"/>
+                        <!-- Subagent cards beside a terminal (ticket df722d0d) -->
+                        <CheckBox x:Name="ShowSubagentPanelCheck"
+                                  Content="Display subagents in a side panel"
+                                  Foreground="#E0E0E0"
+                                  FontFamily="Segoe UI"
+                                  FontSize="13"
+                                  Margin="0,12,0,0"
+                                  VerticalContentAlignment="Center"
+                                  ToolTip="Shows a card for each subagent and agent-team member beside the terminal that started it. Claude Code's own terminal now shows subagents working, so this is off unless you turn it on."/>
+                        <TextBlock Text="For subagents started from now on. Agents started with spawn_agent always get their panel."
+                                   Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
+                                   TextWrapping="Wrap" Margin="20,2,0,0"/>
                         <!-- MultiTerminal plugin version and updater (task 4dc459e4) -->
                         <TextBlock x:Name="PluginVersionText"
                                    Text="MultiTerminal plugin: …"

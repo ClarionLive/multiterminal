@@ -342,6 +342,24 @@ namespace MultiTerminal.Services
         internal static bool ParseRemoteControlAllTerminals(string raw) =>
             string.Equals(raw?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
 
+        // ── Subagent side panel (ticket df722d0d) ─────────────────────────────────
+        private const string ShowSubagentPanelKey = "ShowSubagentSidePanel";
+
+        /// <summary>
+        /// Whether a Claude terminal's subagents and agent-team members get a card in the panel beside it.
+        /// Off unless turned on (Owner, 2026-12-17): Claude Code's terminal now shows subagents working, so the
+        /// cards repeat it. Existing installs are off too; whoever wants the cards turns them on. Read when a
+        /// subagent is found: cards already open stay. Agents started with spawn_agent always get their panel,
+        /// since they have no terminal of their own.
+        /// </summary>
+        public bool GetShowSubagentPanel() => ParseShowSubagentPanel(Get(ShowSubagentPanelKey));
+
+        public void SetShowSubagentPanel(bool on) => Set(ShowSubagentPanelKey, on ? "true" : "false");
+
+        /// <summary>Only a stored "true" (any case, trimmed) turns it on; blank or anything else is off.</summary>
+        internal static bool ParseShowSubagentPanel(string raw) =>
+            string.Equals(raw?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+
         // ── Start screen (Home) preferences (ticket e20e2ce0 item 8) ──────────────
         private const string StartScreenHomeViewKey = "StartScreenHomeView";
         private const string StartScreenSortKey = "StartScreenSort";
