@@ -21,6 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit, `spawn_helper` is refused and no pane opens. Only you can change it, and
   terminals you start from your phone don't count. (GitHub #107)
 
+### Changed
+
+- **Subagent cards beside a terminal are now off unless you turn them on.** Claude
+  Code's own terminal shows subagents working, so MT's side panel of cards repeated
+  it. To keep the cards, open Settings and tick **Display subagents in a side
+  panel**. Agents started with `spawn_agent` still get their panel, and the Office
+  pane and the header's subagents count are unchanged.
+
 ### Fixed
 
 - **Text MT types into a pane no longer crawls when the pane is in a background

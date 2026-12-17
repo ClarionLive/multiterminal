@@ -11142,6 +11142,21 @@ namespace MultiTerminal
         /// <c>DetachAgent</c> has just cleared it. Team and subagent tailers are stopped by the watcher
         /// that removed them.</para>
         /// </summary>
+        /// <summary>
+        /// Whether a subagent or agent-team member found by the team watcher gets a new card beside its
+        /// terminal: Settings "Display subagents in a side panel", off by default (ticket df722d0d). Read at
+        /// each discovery, so a change applies to subagents found after it. The watcher still runs either
+        /// way (Office pane, the header's subagents count, idle-subagent reminders) and still stops the
+        /// agent's transcript reader when it finishes. spawn_agent processes do not come through here.
+        /// </summary>
+        private bool SubagentCardsWanted(string agentName)
+        {
+            if (_settings?.GetShowSubagentPanel() == true)
+                return true;
+            _debugLogService?.Trace("MainForm", $"No side card for {agentName}: Display subagents in a side panel is off");
+            return false;
+        }
+
         private static void TearDownAgentCard((AgentPanelControl Control, Panel Slot, TerminalDocument Terminal) card, bool collapseIfEmpty)
         {
             bool controlLive = card.Control != null && !card.Control.IsDisposed;
@@ -11269,6 +11284,11 @@ namespace MultiTerminal
                             _debugLogService?.Info("MainForm", $"Replacing the {(stale ? "stale" : "earlier")} card of {e.MemberName} with the new agent's card");
                         }
 
+                        // Settings "Display subagents in a side panel", off by default (ticket df722d0d): no NEW
+                        // card (a replaced one was removed above). A card already showing keeps being updated.
+                        if (!SubagentCardsWanted(cardName))
+                            return;
+
                         CreateAgentPanel(e.Tailer, cardName, panelKey, resolvedSpawner, e.TaskDescription, e.SubagentType, isTeamAgent: true, preferredTarget: spawnerDoc);
                     }
 
@@ -11348,7 +11368,7 @@ namespace MultiTerminal
                             TearDownAgentCard(finished, collapseIfEmpty: false);
                         }
 
-                        if (!_embeddedAgentMap.ContainsKey(panelKey))
+                        if (!_embeddedAgentMap.ContainsKey(panelKey) && SubagentCardsWanted(e.MemberName))
                             CreateAgentPanel(e.Tailer, e.MemberName, panelKey, resolvedSpawner, e.TaskDescription, e.SubagentType);
                     }
 
