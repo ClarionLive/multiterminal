@@ -30,7 +30,13 @@ namespace MultiTerminal.Tests
             // @xterm/xterm 6.0.0 and @xterm/addon-webgl 0.19.0 were built from the same commit and published
             // together (2025-12-22); 0.18.x is the xterm 5 line.
             Assert.Contains("@xterm/xterm@6.0.0/lib/xterm.min.js", html, StringComparison.Ordinal);
-            Assert.Single(Regex.Matches(html, @"<script src=""[^""]*@xterm/addon-webgl@0\.19\.0/lib/addon-webgl\.min\.js""></script>"));
+            // The npm package's own file, pinned by SHA-384 (Owner decision, ticket 7d3b136e): a changed copy
+            // is refused by the page and the terminal keeps the DOM renderer. jsDelivr's generated .min.js
+            // is not used, because jsDelivr may regenerate it and break the hash for no real change.
+            Assert.Single(Regex.Matches(html,
+                @"<script src=""https://cdn\.jsdelivr\.net/npm/@xterm/addon-webgl@0\.19\.0/lib/addon-webgl\.js""\s+" +
+                @"integrity=""sha384-8/2DNT7OeuMQVc7wBPoMHAQ\+NmEoYSx27k7IdbsItiomGC5D9\+LTrbo8jtY6YZv8""\s+" +
+                @"crossorigin=""anonymous""></script>"));
 
             int xterm = html.IndexOf("@xterm/xterm@6.0.0/lib/xterm.min.js", StringComparison.Ordinal);
             int webgl = html.IndexOf("@xterm/addon-webgl@0.19.0", StringComparison.Ordinal);

@@ -54,7 +54,12 @@
     <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.11.0/lib/addon-fit.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.12.0/lib/addon-web-links.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-unicode11@0.9.0/lib/addon-unicode11.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-webgl@0.19.0/lib/addon-webgl.min.js"></script>
+    <!-- The file published in the npm package (lib/addon-webgl.js, already minified), not jsDelivr's own
+         .min.js, which jsDelivr generates and may regenerate. Pinned by its SHA-384 so a changed copy is
+         refused; the terminal then keeps the DOM renderer. Re-hash when the version changes. -->
+    <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-webgl@0.19.0/lib/addon-webgl.js"
+            integrity="sha384-8/2DNT7OeuMQVc7wBPoMHAQ+NmEoYSx27k7IdbsItiomGC5D9+LTrbo8jtY6YZv8"
+            crossorigin="anonymous"></script>
 
     <script>
         // Theme definitions matching TerminalTheme.cs
@@ -136,6 +141,8 @@
                 addon.onContextLoss(() => {
                     try { addon.dispose(); } catch (e) { }
                     if (webglAddon === addon) webglAddon = null;
+                    // Redraw at once on the DOM renderer rather than waiting for the next output.
+                    try { term.refresh(0, term.rows - 1); } catch (e) { }
                     sendToHost({ type: 'log', level: 'warning', message: 'renderer: webgl context lost, back to dom' });
                 });
                 term.loadAddon(addon);
