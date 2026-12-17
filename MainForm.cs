@@ -10751,19 +10751,6 @@ namespace MultiTerminal
         }
 
         /// <summary>
-        /// Take down one embedded agent card that the caller has already removed from
-        /// <c>_embeddedAgentMap</c> (925c8cff: the one teardown every card-removal path uses). Detaches
-        /// the agent first, so its Stopped cannot reach the card again; then removes the slot, disposes
-        /// the control and, when <paramref name="collapseIfEmpty"/>, collapses the pane's agent panel
-        /// once it holds no card.
-        /// <para>A stale entry is allowed for: a card whose pane or control was already disposed (its
-        /// terminal closed) skips the parts that need it, rather than touching a disposed object.</para>
-        /// <para>Does not stop the agent. The removal paths used to call <c>StopAgentAsync</c> after
-        /// <c>DetachAgent</c>, which did nothing: <c>StopAgentAsync</c> acts on the attached agent, and
-        /// <c>DetachAgent</c> has just cleared it. Team and subagent tailers are stopped by the watcher
-        /// that removed them.</para>
-        /// </summary>
-        /// <summary>
         /// Whether a subagent or agent-team member found by the team watcher gets a new card beside its
         /// terminal: Settings "Display subagents in a side panel", off by default (ticket df722d0d). Read at
         /// each discovery, so a change applies to subagents found after it. The watcher still runs either
@@ -10778,6 +10765,19 @@ namespace MultiTerminal
             return false;
         }
 
+        /// <summary>
+        /// Take down one embedded agent card that the caller has already removed from
+        /// <c>_embeddedAgentMap</c> (925c8cff: the one teardown every card-removal path uses). Detaches
+        /// the agent first, so its Stopped cannot reach the card again; then removes the slot, disposes
+        /// the control and, when <paramref name="collapseIfEmpty"/>, collapses the pane's agent panel
+        /// once it holds no card.
+        /// <para>A stale entry is allowed for: a card whose pane or control was already disposed (its
+        /// terminal closed) skips the parts that need it, rather than touching a disposed object.</para>
+        /// <para>Does not stop the agent. The removal paths used to call <c>StopAgentAsync</c> after
+        /// <c>DetachAgent</c>, which did nothing: <c>StopAgentAsync</c> acts on the attached agent, and
+        /// <c>DetachAgent</c> has just cleared it. Team and subagent tailers are stopped by the watcher
+        /// that removed them.</para>
+        /// </summary>
         private static void TearDownAgentCard((AgentPanelControl Control, Panel Slot, TerminalDocument Terminal) card, bool collapseIfEmpty)
         {
             bool controlLive = card.Control != null && !card.Control.IsDisposed;
