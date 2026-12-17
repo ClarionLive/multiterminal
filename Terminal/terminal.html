@@ -150,7 +150,13 @@
             fitAddon = new FitAddon.FitAddon();
             term.loadAddon(fitAddon);
 
-            const webLinksAddon = new WebLinksAddon.WebLinksAddon();
+            // A clicked link goes to the host, which opens it in the user's default browser. The
+            // addon's own default opens a new window, which inside WebView2 is a bare pop-up on MT's
+            // own browser profile: no sign-ins, history or extensions, so it looks like InPrivate.
+            const webLinksAddon = new WebLinksAddon.WebLinksAddon((event, uri) => {
+                if (event) event.preventDefault();
+                sendToHost({ type: 'openLink', url: uri });
+            });
             term.loadAddon(webLinksAddon);
 
             // Unicode 11 width tables. xterm.js defaults to Unicode 6, in which

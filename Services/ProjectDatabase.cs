@@ -470,6 +470,9 @@ namespace MultiTerminal.Services
         /// </summary>
         internal void MigrateGitHubWatchRepoKeys()
         {
+            // GATE BEFORE _dbLock, the SqliteWriteGate lock-ordering rule. It runs once at startup, so
+            // holding the gate across the cheap probe below costs nothing.
+            using var writeGate = SqliteWriteGate.EnterWrite("ProjectDatabase.MigrateGitHubWatchRepoKeys", null);
             lock (_dbLock)
             {
                 // Cheap exit for the normal case (already migrated): no row with an upper-case letter in repo.

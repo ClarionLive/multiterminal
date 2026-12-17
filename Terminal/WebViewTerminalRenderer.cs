@@ -252,6 +252,7 @@ namespace MultiTerminal.Terminal
                 // Subscribe to message events
                 _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
                 _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
+                _webView.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
 
                 // Load terminal HTML
                 string htmlPath = GetTerminalHtmlPath();
@@ -346,6 +347,49 @@ namespace MultiTerminal.Terminal
             // The JavaScript will send "ready" message when xterm.js is initialized
         }
 
+        /// <summary>
+        /// Any window.open() from the terminal page. Never let WebView2 open its own pop-up: that
+        /// window runs on MT's browser profile (no sign-ins, history or extensions). A web link goes
+        /// to the default browser instead; anything else is dropped.
+        /// </summary>
+        private void OnNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+        {
+            e.Handled = true;
+            OpenInDefaultBrowser(e.Uri);
+        }
+
+        /// <summary>
+        /// True only for an absolute http or https URL. Everything else (file:, javascript:, a custom
+        /// protocol handler, a relative path) is refused, so a link printed into the terminal cannot
+        /// launch a program or open a local file.
+        /// </summary>
+        internal static bool IsOpenableWebLink(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return false;
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)) return false;
+            return uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps;
+        }
+
+        private void OpenInDefaultBrowser(string url)
+        {
+            if (!IsOpenableWebLink(url))
+            {
+                // Log only the scheme: a URL can carry a token.
+                string scheme = url != null && url.IndexOf(':') > 0 ? url.Substring(0, Math.Min(url.IndexOf(':'), 32)) : "(none)";
+                DebugLogService?.Warning("WebViewTerminalRenderer", "Link not opened (not http/https), scheme: " + scheme);
+                return;
+            }
+            try
+            {
+                string target = new Uri(url.Trim()).AbsoluteUri;
+                using var browser = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(target) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                DebugLogService?.Warning("WebViewTerminalRenderer", "Could not open link in the default browser: " + ex.Message);
+            }
+        }
+
         private void OnWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
         {
             try
@@ -408,6 +452,10 @@ namespace MultiTerminal.Terminal
                     case "enterAck":
                         // Complete ONLY the waiter that asked for this Enter (task f420feeb).
                         OnEnterAcknowledged(message.EnterJobId);
+                        break;
+
+                    case "openLink":
+                        OpenInDefaultBrowser(message.Url);
                         break;
                 }
             }
@@ -1334,6 +1382,7 @@ namespace MultiTerminal.Terminal
                     if (_webView.CoreWebView2 != null)
                     {
                         _webView.CoreWebView2.WebMessageReceived -= OnWebMessageReceived;
+                        _webView.CoreWebView2.NewWindowRequested -= OnNewWindowRequested;
                     }
                     _webView.KeyDown -= OnWebViewKeyDown;
                     _webView.KeyUp -= OnWebViewKeyUp;
@@ -1365,6 +1414,9 @@ namespace MultiTerminal.Terminal
             /// counter would parse as garbage. A string round-trips whatever the counter produces.
             /// </summary>
             public string EnterJobId { get; set; }
+
+            /// <summary>The link the user clicked, from an <c>openLink</c> message.</summary>
+            public string Url { get; set; }
 
             /// <summary>Level and text of a <c>log</c> message from the page.</summary>
             public string Level { get; set; }
@@ -1477,6 +1529,7 @@ namespace MultiTerminal.Terminal
                 case "enterjobid": msg.EnterJobId = value; break;
                 case "level": msg.Level = value; break;
                 case "message": msg.Message = value; break;
+                case "url": msg.Url = value; break;
             }
         }
 
