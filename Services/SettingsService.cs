@@ -326,6 +326,21 @@ namespace MultiTerminal.Services
         internal static bool ParseConfirmExit(string raw) =>
             !string.Equals(raw?.Trim(), "false", StringComparison.OrdinalIgnoreCase);
 
+        // ── Close the tab when its session exits (ticket ec017bcb) ─────────────────
+        private const string CloseTabOnExitKey = "CloseTabOnExit";
+
+        /// <summary>
+        /// Whether a terminal's tab closes when its own session ends (typing exit, for example) instead of going
+        /// back to Home. Off unless turned on. Read at each exit, so it also applies to terminals already open.
+        /// </summary>
+        public bool GetCloseTabOnExit() => ParseCloseTabOnExit(Get(CloseTabOnExitKey));
+
+        public void SetCloseTabOnExit(bool on) => Set(CloseTabOnExitKey, on ? "true" : "false");
+
+        /// <summary>Only a stored "true" (any case, trimmed) turns it on; blank or anything else is off.</summary>
+        internal static bool ParseCloseTabOnExit(string raw) =>
+            string.Equals(raw?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+
         // ── Remote Control for every Claude terminal (ticket d096464f) ─────────────
         private const string RemoteControlAllTerminalsKey = "RemoteControlAllTerminals";
 

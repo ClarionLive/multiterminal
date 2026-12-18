@@ -512,6 +512,15 @@
                                   FontSize="13"
                                   Margin="0,12,0,0"
                                   VerticalContentAlignment="Center"/>
+                        <!-- Close the tab when its session exits (ticket ec017bcb) -->
+                        <CheckBox x:Name="CloseTabOnExitCheck"
+                                  Content="Close the tab when its session exits"
+                                  Foreground="#E0E0E0"
+                                  FontFamily="Segoe UI"
+                                  FontSize="13"
+                                  Margin="0,12,0,0"
+                                  VerticalContentAlignment="Center"
+                                  ToolTip="When a terminal's session ends, for example after typing exit, close its tab instead of showing Home. The Home button still goes Home, and the last terminal tab stays open on Home."/>
                         <!-- Remote Control for every Claude terminal (ticket d096464f) -->
                         <CheckBox x:Name="RemoteControlAllCheck"
                                   Content="Remote Control for every Claude terminal"
