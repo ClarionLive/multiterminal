@@ -229,7 +229,10 @@ namespace MultiTerminal.Services
                 ("claude_extra_args",     "TEXT"),
                 // Max helpers at once for this project (ticket 6294c8d9). No DEFAULT: NULL = use the
                 // global setting (Settings > General), so every existing project follows it.
-                ("max_helpers",           "INTEGER NULL")
+                ("max_helpers",           "INTEGER NULL"),
+                // Permission mode of this project's Claude terminals (ticket f5ba0186): bypass, auto or manual.
+                // NULL = use the global setting. SQLite-only, not in project.json or the SaveRichProject UPSERT.
+                ("claude_permission_mode", "TEXT")
             };
 
             foreach (var (colName, colDef) in newColumns)
@@ -762,7 +765,7 @@ namespace MultiTerminal.Services
             "source_control_account_id", "quiet_start", "claude_profile",
             "github_watch_mode", "github_check_on_start", "github_check_interval",
             "claude_model", "claude_helper_model", "github_extra_repos", "claude_extra_args",
-            "claude_subagent_model", "max_helpers"
+            "claude_subagent_model", "max_helpers", "claude_permission_mode"
         };
 
         // Map camelCase JS field names to snake_case SQLite column names.
@@ -791,6 +794,7 @@ namespace MultiTerminal.Services
             ["gitHubExtraRepos"] = "github_extra_repos",
             ["claudeExtraArgs"] = "claude_extra_args",
             ["maxHelpers"] = "max_helpers",
+            ["claudePermissionMode"] = "claude_permission_mode",
         };
 
         // Fields that map to INTEGER 0/1 booleans in the database.
@@ -1159,7 +1163,7 @@ namespace MultiTerminal.Services
                            claude_profile, launch_mode,
                            github_watch_mode, github_check_on_start, github_check_interval,
                            claude_model, claude_helper_model, github_extra_repos, claude_extra_args,
-                           claude_subagent_model, max_helpers
+                           claude_subagent_model, max_helpers, claude_permission_mode
                     FROM projects
                     WHERE id = @id
                 ";
@@ -1195,7 +1199,7 @@ namespace MultiTerminal.Services
                            claude_profile, launch_mode,
                            github_watch_mode, github_check_on_start, github_check_interval,
                            claude_model, claude_helper_model, github_extra_repos, claude_extra_args,
-                           claude_subagent_model, max_helpers
+                           claude_subagent_model, max_helpers, claude_permission_mode
                     FROM projects
                     ORDER BY is_pinned DESC, created_at DESC
                 ";
@@ -1883,7 +1887,8 @@ namespace MultiTerminal.Services
                 GitHubExtraRepos = reader.IsDBNull(35) ? null : reader.GetString(35),
                 ClaudeExtraArgs = reader.IsDBNull(36) ? null : reader.GetString(36),
                 ClaudeSubagentModel = reader.IsDBNull(37) ? null : reader.GetString(37),
-                MaxHelpers = ReadMaxHelpers(reader, 38)
+                MaxHelpers = ReadMaxHelpers(reader, 38),
+                ClaudePermissionMode = reader.IsDBNull(39) ? null : reader.GetString(39)
             };
         }
 

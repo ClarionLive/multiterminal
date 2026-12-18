@@ -1483,6 +1483,18 @@ namespace MultiTerminal.Services
             SetOrRemoveModel(ClaudeSubagentModelKey, subagentModel);
         }
 
+        private const string ClaudePermissionModeKey = "ClaudePermissionMode";
+
+        /// <summary>
+        /// The stored global permission mode for the Claude terminals MT starts (ticket f5ba0186), or null when it
+        /// was never set, which means Bypass. Returned as stored, so the launch can tell "never set" from a value
+        /// this build does not know (<see cref="ClaudePermissionModePolicy.Decide"/>).
+        /// </summary>
+        public string GetClaudePermissionMode() => ClaudePermissionModePolicy.Normalize(Get(ClaudePermissionModeKey));
+
+        public void SetClaudePermissionMode(ClaudePermissionMode mode) =>
+            Set(ClaudePermissionModeKey, ClaudePermissionModePolicy.ToStorage(mode));
+
         private void SetOrRemoveModel(string key, string value)
         {
             string name = ClaudeModelLaunchPolicy.Normalize(value);

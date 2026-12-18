@@ -2964,7 +2964,7 @@ namespace MultiTerminal
                         var spawnModel = DecideLaunchClaudeModel(ClaudeModelRole.Helper, project?.Id, workingDir, requestedModel, $"helper '{agentName}'");
                         var launchCmd = WithLaunchExtraArgs(
                             Services.LaunchCommandBuilder.BuildCommand(kind, project, workingDirectory: workingDir, model: spawnModel.Model),
-                            kind, project?.Id, workingDir, agentName, $"helper '{agentName}'");
+                            kind, project?.Id, workingDir, agentName, $"helper '{agentName}'", attended: false);
                         if (!string.IsNullOrEmpty(launchCmd.BootstrapError))
                         {
                             // Not HandleBootstrapErrorIfAny: that shows a modal MessageBox, which
@@ -5801,7 +5801,7 @@ namespace MultiTerminal
                 // terminalName the name the broker registered (a held name comes back suffixed, Vella-2), and the
                 // agent row is picked by that name (pipeline Run 1, debugger).
                 if (kind == TerminalKind.ClaudeCode)
-                    autoRunCommand = WithLaunchExtraArgs(autoRunCommand, project.Id, null, terminalName, $"project '{project.Name}'");
+                    autoRunCommand = WithLaunchExtraArgs(autoRunCommand, project.Id, null, terminalName, $"project '{project.Name}'", attended: true);
                 doc.StartTerminal(launchDir, terminalName, autoRunCommand, projectId: project.Id, isTeamLead: isTeamLead, gatewayProfile: gatewayProfile, taskWorktreePath: taskWorktreePath, claudeProfile: claudeProfile,
                     resumeSessionId: resumeSession?.Entry.SessionId, launchKind: Services.PaneLaunchKind.From(kind),
                     subagentModel: kind == TerminalKind.ClaudeCode ? projectModel.SubagentModel : null);
@@ -6414,7 +6414,7 @@ namespace MultiTerminal
                     var resumeModel = DecideLaunchClaudeModel(ClaudeModelRole.Helper, project.Id, null, null, $"resumed helper '{helperName}'");
                     var launchCmd = WithLaunchExtraArgs(
                         Services.LaunchCommandBuilder.BuildCommand(TerminalKind.ClaudeCode, project, check.Cwd, entry.SessionId, resumeModel.Model),
-                        TerminalKind.ClaudeCode, project.Id, null, helperName, $"resumed helper '{helperName}'");
+                        TerminalKind.ClaudeCode, project.Id, null, helperName, $"resumed helper '{helperName}'", attended: false);
                     if (!string.IsNullOrEmpty(launchCmd.BootstrapError))
                     {
                         report.AddSkipped(helperName, $"its launch command could not be built ({launchCmd.BootstrapError.TrimEnd('.')})");
@@ -7085,7 +7085,7 @@ namespace MultiTerminal
                 // belongs to one) is added now, in the place the builder would have put it.
                 var justClaudeModel = DecideLaunchClaudeModel(ClaudeModelRole.ProjectPane, null, workingDir, null, $"Claude in '{workingDir}'");
                 string justClaudeCommand = WithLaunchExtraArgs(
-                    Services.LaunchCommandBuilder.WithModel(launch.AutoRunCommand, justClaudeModel.Model), null, workingDir, terminalName, $"Claude in '{workingDir}'");
+                    Services.LaunchCommandBuilder.WithModel(launch.AutoRunCommand, justClaudeModel.Model), null, workingDir, terminalName, $"Claude in '{workingDir}'", attended: true);
                 doc.StartTerminal(workingDir, terminalName, justClaudeCommand, isTeamLead: isTeamLead, taskWorktreePath: taskWorktreePath, claudeProfile: claudeProfile,
                     launchKind: Services.PaneLaunchKind.Claude, launchQuietStart: true, subagentModel: justClaudeModel.SubagentModel);
 
@@ -7203,7 +7203,7 @@ namespace MultiTerminal
                 var newProjectModel = DecideLaunchClaudeModel(ClaudeModelRole.ProjectPane, project.Id, null, null, $"new project '{project.Name}'");
                 var launchCmd = WithLaunchExtraArgs(
                     Services.LaunchCommandBuilder.BuildCommand(terminalKind, project, model: newProjectModel.Model),
-                    terminalKind, project.Id, null, null, $"new project '{project.Name}'");
+                    terminalKind, project.Id, null, null, $"new project '{project.Name}'", attended: true);
 
                 // Bootstrap gate — tail message tweaked because the project was created
                 // but no terminal started, so the user can retry from the project card.
@@ -7751,6 +7751,49 @@ namespace MultiTerminal
             return decision;
         }
 
+        private readonly HashSet<string> _autoUnavailableTold = new HashSet<string>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Says that Claude will start in Manual because the model cannot use auto mode (ticket f5ba0186), once
+        /// per model while MT runs. Posted, so the terminal starts behind it.
+        /// </summary>
+        private void TellAutoUnavailableOnce(string reason)
+        {
+            if (_autoUnavailableTold.Add(reason))
+                PostUi(() => MessageBox.Show(this,
+                    reason + "\n\nClaude starts in Manual instead and asks before edits and commands.",
+                    "Permission mode", MessageBoxButtons.OK, MessageBoxIcon.Information));
+        }
+
+        /// <summary>
+        /// THE decision of which permission mode a Claude launch uses (ticket f5ba0186); the rules are
+        /// <see cref="ClaudePermissionModePolicy"/>'s. The project is found like the model's
+        /// (<see cref="DecideLaunchClaudeModel"/>) and its row is read fresh, so a change applies at the next
+        /// launch. Never throws: a project that cannot be read does not become Bypass.
+        /// </summary>
+        private ClaudePermissionModeDecision DecideLaunchPermissionMode(string projectId, string folder, bool attended, string launchLabel)
+        {
+            string projectValue = null;
+            bool unreadable = false;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(projectId) && !string.IsNullOrWhiteSpace(folder))
+                    projectId = _projectService?.DiscoverProject(folder)?.Id;
+                projectValue = string.IsNullOrWhiteSpace(projectId) ? null : _sharedProjectDatabase?.GetRichProject(projectId)?.ClaudePermissionMode;
+            }
+            catch (Exception ex)
+            {
+                unreadable = true;
+                _debugLogService?.Warning("ClaudePermissionMode", $"{launchLabel}: project lookup failed: {ex.Message}");
+            }
+
+            var decision = ClaudePermissionModePolicy.Decide(projectValue, _settings?.GetClaudePermissionMode(), attended, unreadable);
+            if (decision.Note != null)
+                _debugLogService?.Warning("ClaudePermissionMode", $"{launchLabel}: {decision.Note}");
+            _debugLogService?.Info("ClaudePermissionMode", $"{launchLabel}: {decision.Mode} (from {decision.Source}).");
+            return decision;
+        }
+
         /// <summary>
         /// THE decision of which extra Claude Code flags a launch gets (ticket 5380b6fb): the project's
         /// <c>claude_extra_args</c>, then the <c>extra_args</c> of the project's agent row for
@@ -7787,11 +7830,15 @@ namespace MultiTerminal
         /// <paramref name="launch"/> with the decided extra Claude flags added (ticket 5380b6fb). Only a Claude
         /// launch that built a command gets them; Codex and PowerShell are returned as they are.
         /// </summary>
-        private Services.LaunchCommand WithLaunchExtraArgs(Services.LaunchCommand launch, Models.TerminalKind kind, string projectId, string folder, string agentName, string launchLabel)
+        private Services.LaunchCommand WithLaunchExtraArgs(Services.LaunchCommand launch, Models.TerminalKind kind, string projectId, string folder, string agentName, string launchLabel, bool attended)
         {
             if (launch == null || kind != Models.TerminalKind.ClaudeCode || string.IsNullOrEmpty(launch.AutoRunCommand) || !string.IsNullOrEmpty(launch.BootstrapError))
                 return launch;
-            launch.AutoRunCommand = WithLaunchExtraArgs(launch.AutoRunCommand, projectId, folder, agentName, launchLabel);
+            launch.AutoRunCommand = WithLaunchExtraArgs(launch.AutoRunCommand, projectId, folder, agentName, launchLabel, attended, out string autoUnavailable);
+            // Nobody is there to answer the prompts Claude would show instead, so a helper is refused with the
+            // reason, through the channel its callers already check, and not left waiting (ticket f5ba0186).
+            if (autoUnavailable != null && !attended)
+                launch.BootstrapError = $"{autoUnavailable} Choose another helper model, or another Permission mode in Settings or the project's settings.";
             return launch;
         }
 
@@ -7799,9 +7846,27 @@ namespace MultiTerminal
         /// A built Claude command with the decided extra flags added; the one place every launch site goes
         /// through. Never throws: a command the builder cannot place them in is launched without them and
         /// logged, like a failed lookup (code review, run 1).
+        /// <para>Since ticket f5ba0186 it also sets the decided permission mode, for the same reason: no launch site
+        /// can forget it. <paramref name="attended"/> (a person opened this terminal at the desk) has no default on
+        /// purpose. That step does throw for a command the builder did not make, rather than start with no checks.</para>
         /// </summary>
-        private string WithLaunchExtraArgs(string autoRunCommand, string projectId, string folder, string agentName, string launchLabel)
+        private string WithLaunchExtraArgs(string autoRunCommand, string projectId, string folder, string agentName, string launchLabel, bool attended) =>
+            WithLaunchExtraArgs(autoRunCommand, projectId, folder, agentName, launchLabel, attended, out _);
+
+        private string WithLaunchExtraArgs(string autoRunCommand, string projectId, string folder, string agentName, string launchLabel, bool attended, out string autoUnavailable)
         {
+            var mode = DecideLaunchPermissionMode(projectId, folder, attended, launchLabel).Mode;
+            autoRunCommand = Services.LaunchCommandBuilder.WithPermissionMode(autoRunCommand, mode);
+
+            autoUnavailable = mode == ClaudePermissionMode.Auto
+                ? ClaudePermissionModePolicy.WhyAutoIsUnavailable(Services.LaunchCommandBuilder.ModelOf(autoRunCommand)) : null;
+            if (autoUnavailable != null)
+            {
+                _debugLogService?.Warning("ClaudePermissionMode", $"{launchLabel}: {autoUnavailable}");
+                if (attended)
+                    TellAutoUnavailableOnce(autoUnavailable);
+            }
+
             var extra = DecideLaunchExtraArgs(projectId, folder, agentName, launchLabel);
             if (extra.Formatted.Length == 0)
                 return autoRunCommand;
@@ -9423,7 +9488,7 @@ namespace MultiTerminal
             var launchAsModel = DecideLaunchClaudeModel(ClaudeModelRole.ProjectPane, null, workingDirectory, null, launchAsLabel);
             string autoRunCommand = LaunchCommandBuilder.BuildClaudeCommand(null, workingDirectory, model: launchAsModel.Model).AutoRunCommand;
             // The registered name (a held name comes back suffixed), not the one asked for (pipeline Run 1).
-            autoRunCommand = WithLaunchExtraArgs(autoRunCommand, null, workingDirectory, terminalName, launchAsLabel);
+            autoRunCommand = WithLaunchExtraArgs(autoRunCommand, null, workingDirectory, terminalName, launchAsLabel, attended: true);
 
             // Quiet start (GitHub #34, pipeline run 1): "Launch as..." is not a project launch, so it passes
             // no projectId (that would also set MULTITERMINAL_PROJECT_PM and the "(PM)" badge, which this

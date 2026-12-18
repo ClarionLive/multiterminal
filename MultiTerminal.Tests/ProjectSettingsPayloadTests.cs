@@ -96,6 +96,7 @@ namespace MultiTerminal.Tests
             project.ClaudeModel = "claude-opus-4-8";
             project.ClaudeHelperModel = null;
             project.ClaudeSubagentModel = "haiku";
+            project.ClaudePermissionMode = "auto";
             var lists = new ProjectContext();
             lists.Agents.Add(new ProjectAgent { AgentName = "Bob", Role = "dev", PreferredModel = "haiku" });
             var options = new ProjectSettingsOptions
@@ -109,6 +110,8 @@ namespace MultiTerminal.Tests
             Assert.Equal("claude-opus-4-8", root.GetProperty("fields").GetProperty("claudeModel").GetString());
             Assert.Equal("", root.GetProperty("fields").GetProperty("claudeHelperModel").GetString());
             Assert.Equal("haiku", root.GetProperty("fields").GetProperty("claudeSubagentModel").GetString());
+            Assert.Equal("auto", root.GetProperty("fields").GetProperty("claudePermissionMode").GetString());
+            Assert.Equal(new[] { "bypass", "auto", "manual" }, root.GetProperty("options").GetProperty("claudePermissionModes").EnumerateArray().Select(o => o.GetProperty("value").GetString()));
             var values = root.GetProperty("options").GetProperty("claudeModels").EnumerateArray()
                 .Select(o => o.GetProperty("value").GetString()).ToList();
             Assert.Contains("opus", values);
@@ -121,6 +124,7 @@ namespace MultiTerminal.Tests
             Assert.Matches(@"data-field=""claudeModel""[^>]*data-options=""claudeModels""", page);
             Assert.Matches(@"data-field=""claudeHelperModel""[^>]*data-options=""claudeModels""", page);
             Assert.Matches(@"data-field=""claudeSubagentModel""[^>]*data-options=""claudeModels""", page);
+            Assert.Matches(@"data-field=""claudePermissionMode""[^>]*data-options=""claudePermissionModes""[^>]*data-none=""Use global""", page);
             Assert.DoesNotContain("label: 'Model'", page);
         }
 

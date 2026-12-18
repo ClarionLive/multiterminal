@@ -209,6 +209,13 @@ namespace MultiTerminal.Models
         public string ClaudeSubagentModel { get; set; }
 
         /// <summary>
+        /// This project's permission mode for its Claude terminals (bypass, auto or manual; ticket f5ba0186), or
+        /// null to use the global one. SQLite-only (<c>projects.claude_permission_mode</c>). Owner-only: agents
+        /// cannot set it through update_project. Rules in <c>ClaudePermissionModePolicy</c>.
+        /// </summary>
+        public string ClaudePermissionMode { get; set; }
+
+        /// <summary>
         /// How many helper terminals this project may run at once (ticket 6294c8d9), or null to use the
         /// global Max helpers at once setting (<c>projects.max_helpers</c>). Rules in <c>Services/MaxHelpersSetting</c>.
         /// </summary>

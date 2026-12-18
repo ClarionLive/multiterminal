@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Choose what Claude may do without asking.** Settings has a Permission mode:
+  Bypass (no checks, as before and still the default), Auto (Claude Code reviews
+  each action and blocks risky ones) or Manual (Claude asks first). A project can
+  set its own in its settings; blank uses the one in Settings. It applies to
+  terminals started afterwards. Helpers use Auto where you would get Manual,
+  because nobody is there to answer. Agents cannot change it.
 - **A project can choose its own Subagent model.** The project settings page has a
   Subagent model beside Model and Helper model. Blank uses the one in Settings.
   It applies the next time a terminal for that project starts. (GitHub #106)

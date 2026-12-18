@@ -84,6 +84,8 @@ namespace MultiTerminal.ProjectSettings
                     projectTypes = ProjectTypes.Select(t => new { value = t, label = t.Length == 0 ? "(none)" : t }),
                     statuses = Project.StatusValues.Select(s => new { value = s.ToLowerInvariant(), label = s }),
                     claudeModels = ClaudeModelChoices.ProjectFormOptions().Select(m => new { value = m.Value, label = m.Label }),
+                    claudePermissionModes = new[] { ClaudePermissionMode.Bypass, ClaudePermissionMode.Auto, ClaudePermissionMode.Manual }
+                        .Select(m => new { value = ClaudePermissionModePolicy.ToStorage(m), label = ClaudePermissionModePolicy.Label(m) }),
                     globalMaxHelpers = options.GlobalMaxHelpers,
                     launchModes = new[]
                     {
