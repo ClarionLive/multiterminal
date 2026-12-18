@@ -97,7 +97,7 @@ namespace MultiTerminal.Services
         public static readonly IReadOnlyCollection<string> LaunchTimeFields = new HashSet<string>(StringComparer.Ordinal)
         {
             "claudeProfile", "launchMode", "defaultTerminal", "quietStart", "launchCommand",
-            "claudeModel", "claudeHelperModel", "claudeSubagentModel", "claudeExtraArgs",
+            "claudeModel", "claudeHelperModel", "claudeSubagentModel", "claudeExtraArgs", "claudePermissionMode",
         };
 
         /// <summary>True when this save changed something running terminals will not pick up until they restart.</summary>
@@ -148,7 +148,7 @@ namespace MultiTerminal.Services
             "launchCommand", "sourcePath", "deployPath", "buildOutputPath", "buildCommand", "deployCommand",
             "gitRepoUrl", "gitDefaultBranch", "sourceControlAccountId", "changeLog",
             "gitHubWatchMode", "gitHubCheckOnStart", "gitHubCheckInterval", "gitHubExtraRepos",
-            "claudeModel", "claudeHelperModel", "claudeSubagentModel", "claudeExtraArgs",
+            "claudeModel", "claudeHelperModel", "claudeSubagentModel", "claudeExtraArgs", "claudePermissionMode",
             "maxHelpers",
         };
 
@@ -217,6 +217,12 @@ namespace MultiTerminal.Services
                 if (colorError != null)
                     return ProjectSettingsSaveResult.Fail(colorError + " Nothing was saved.");
             }
+
+            // Permission mode (ticket f5ba0186): blank = use the global setting, else one of the three.
+            if (normalized.TryGetValue("claudePermissionMode", out var permissionMode) && permissionMode != null
+                && !SameValue("claudePermissionMode", ReadField(current, "claudePermissionMode"), permissionMode)
+                && !ClaudePermissionModePolicy.TryParse(permissionMode, out _))
+                return ProjectSettingsSaveResult.Fail("The permission mode must be bypass, auto or manual. Nothing was saved.");
 
             // Max helpers at once (ticket 6294c8d9): blank = use the global setting, else 1..32.
             if (normalized.TryGetValue("maxHelpers", out var maxHelpers))
@@ -460,6 +466,9 @@ namespace MultiTerminal.Services
                     return ClaudeModelLaunchPolicy.Normalize(value);
                 case "claudeExtraArgs":
                     return NormalizeExtraArgs(value);
+                case "claudePermissionMode":
+                    // Blank means "use the global setting" and is stored as NULL (ticket f5ba0186).
+                    return ClaudePermissionModePolicy.Normalize(value);
                 case "maxHelpers":
                     // Blank means "use the global setting" and is stored as NULL (ticket 6294c8d9).
                     return MaxHelpersSetting.NormalizeProjectValue(value);
@@ -539,6 +548,7 @@ namespace MultiTerminal.Services
                 case "claudeHelperModel": return ClaudeModelLaunchPolicy.Normalize(p.ClaudeHelperModel);
                 case "claudeSubagentModel": return ClaudeModelLaunchPolicy.Normalize(p.ClaudeSubagentModel);
                 case "claudeExtraArgs": return NormalizeExtraArgs(p.ClaudeExtraArgs);
+                case "claudePermissionMode": return ClaudePermissionModePolicy.Normalize(p.ClaudePermissionMode);
                 case "maxHelpers": return p.MaxHelpers.HasValue && MaxHelpersSetting.IsValid(p.MaxHelpers.Value)
                     ? p.MaxHelpers.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
                 case "defaultTerminal": return TerminalKindHelper.Normalize(p.DefaultTerminal);

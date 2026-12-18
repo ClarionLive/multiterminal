@@ -105,12 +105,51 @@ namespace MultiTerminal.Services
         // the match can begin only in the builder's own tail, never inside a quoted value before it: from any
         // position inside a quoted value the rest of the command holds that value's closing quote, which the
         // pattern cannot match.
-        private const string SkipTail = @" --dangerously-skip-permissions; exit\z";
+        // Since ticket f5ba0186 the permission flag is whichever one WithPermissionMode put there.
+        private const string BypassFlag = " --dangerously-skip-permissions";
+        private const string AutoFlag = " --permission-mode auto";
+        // "default" is the documented name of the mode that asks; "manual" is a newer alias for it.
+        private const string ManualFlag = " --permission-mode default";
+        private const string SkipTail = "(?:" + BypassFlag + "|" + AutoFlag + "|" + ManualFlag + @"); exit\z";
+        private static readonly System.Text.RegularExpressions.Regex PermissionTail =
+            new System.Text.RegularExpressions.Regex(SkipTail, System.Text.RegularExpressions.RegexOptions.CultureInvariant);
         private const string ResumePart = @"(?: --resume [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?";
         private static readonly System.Text.RegularExpressions.Regex ResumeTail =
             new System.Text.RegularExpressions.Regex(ResumePart + SkipTail, System.Text.RegularExpressions.RegexOptions.CultureInvariant);
         private static readonly System.Text.RegularExpressions.Regex ModelResumeTail =
             new System.Text.RegularExpressions.Regex(@"(?: --model [^\s'""]+)?" + ResumePart + SkipTail, System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+        /// <summary>The <c>--model</c> name in a command this builder made, or null when it has none.</summary>
+        internal static string ModelOf(string autoRunCommand)
+        {
+            var m = ModelResumeTail.Match(autoRunCommand ?? string.Empty);
+            const string flag = " --model ";
+            if (!m.Success || !m.Value.StartsWith(flag, StringComparison.Ordinal))
+                return null;
+            int end = m.Value.IndexOf(' ', flag.Length);
+            return m.Value.Substring(flag.Length, end - flag.Length);
+        }
+
+        /// <summary>
+        /// A Claude command this builder made, with its permission flag replaced by the one for
+        /// <paramref name="mode"/> (ticket f5ba0186). <see cref="BuildClaudeCommand"/> still writes
+        /// <c>--dangerously-skip-permissions</c>; <c>MainForm.WithLaunchExtraArgs</c>, which every pane launch
+        /// goes through, calls this with the decided mode. Throws for a command this builder did not make:
+        /// returning it unchanged would start a terminal with no checks after somebody chose otherwise.
+        /// </summary>
+        internal static string WithPermissionMode(string autoRunCommand, ClaudePermissionMode mode)
+        {
+            var tail = PermissionTail.Match(autoRunCommand ?? string.Empty);
+            if (!tail.Success || !autoRunCommand.StartsWith("claude", StringComparison.Ordinal))
+                throw new ArgumentException("The command is not a Claude launch built by LaunchCommandBuilder.", nameof(autoRunCommand));
+            string flag = mode switch
+            {
+                ClaudePermissionMode.Auto => AutoFlag,
+                ClaudePermissionMode.Manual => ManualFlag,
+                _ => BypassFlag,
+            };
+            return autoRunCommand.Substring(0, tail.Index) + flag + "; exit";
+        }
 
         /// <summary>
         /// Adds the extra Claude Code flags a <see cref="ClaudeExtraArgsPolicy"/> decision formatted (ticket

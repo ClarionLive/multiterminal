@@ -652,6 +652,17 @@
                         <TextBlock Foreground="#808080" FontFamily="Segoe UI" FontSize="11"
                                    TextWrapping="Wrap" Margin="0,8,0,0"
                                    Text="Applies to terminals started after you save. Terminals already running keep their model."/>
+                        <!-- Permission mode (ticket f5ba0186). Items are in ClaudePermissionMode order. -->
+                        <TextBlock Text="Permission mode"
+                                   Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
+                                   FontWeight="SemiBold" Margin="0,14,0,6"/>
+                        <ComboBox x:Name="PermissionModeCombo"
+                                  Style="{StaticResource DarkComboBox}"
+                                  Height="28"
+                                  ToolTip="What the Claude terminals MultiTerminal starts may do without asking. A project can set its own in its settings."/>
+                        <TextBlock Foreground="#808080" FontFamily="Segoe UI" FontSize="11"
+                                   TextWrapping="Wrap" Margin="0,8,0,0"
+                                   Text="Bypass: no checks. Auto: Claude Code reviews each action and blocks risky ones (where it cannot, it starts in Manual). Manual: Claude asks before edits and commands; helpers use Auto instead, because nobody is there to answer. For terminals started after you save; Shift+Tab changes a running one."/>
                         <TextBlock Text="Max helpers at once"
                                    Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
                                    FontWeight="SemiBold" Margin="0,14,0,6"/>

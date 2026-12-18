@@ -137,6 +137,8 @@ namespace MultiTerminal.API.Controllers
                 // Max helpers at once (ticket 6294c8d9) is the limit on the agents that call this endpoint,
                 // so an agent must not raise its own: Owner-only, like the extra flags above.
                 string fieldError = MaxHelpersFieldError(kvp.Key)
+                    // An agent must not switch off the checks on itself or its project (ticket f5ba0186).
+                    ?? PermissionModeFieldError(kvp.Key)
                     // Icon and Icon colour get the settings form's check (GitHub #77), with the reason.
                     ?? IconFieldError(kvp.Key, kvp.Value);
                 if (fieldError != null)
@@ -186,6 +188,18 @@ namespace MultiTerminal.API.Controllers
                 && !string.Equals(field, "max_helpers", System.StringComparison.OrdinalIgnoreCase))
                 return null;
             return "Max helpers at once is set by the Owner in the project's settings or the New Project window, not here.";
+        }
+
+        /// <summary>
+        /// The refusal for the permission mode on this endpoint (ticket f5ba0186), or null for any other field.
+        /// Every value is refused: the Owner sets it in the project's settings, which do not save through here.
+        /// </summary>
+        internal static string PermissionModeFieldError(string field)
+        {
+            if (!string.Equals(field, "claudePermissionMode", System.StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(field, "claude_permission_mode", System.StringComparison.OrdinalIgnoreCase))
+                return null;
+            return "The permission mode is set by the Owner in the project's settings, not here.";
         }
 
         private static bool IsClaudeProfileField(string field) =>

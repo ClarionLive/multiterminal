@@ -197,6 +197,25 @@ Sonnet for helpers, Sonnet for subagents; they are settings, because Anthropic's
   `--resume`, were not run. Check by resuming a session last run on another model and reading the model
   of its new turns in the transcript.
 
+## Which permission mode a launch uses (ticket f5ba0186)
+
+Owner, 2026-12-18: a global setting and a per-project one that overrides it; a project's default is the global.
+
+- `Services/ClaudePermissionModePolicy.Decide` is the one decision: `projects.claude_permission_mode`, else the
+  setting `ClaudePermissionMode`, else Bypass. Values `bypass`, `auto`, `manual`.
+- `LaunchCommandBuilder.BuildClaudeCommand` still writes `--dangerously-skip-permissions`;
+  `MainForm.WithLaunchExtraArgs`, which every pane launch goes through, replaces it (`WithPermissionMode`). A new
+  launch site must go through it and state `attended` (it has no default). Manual is `--permission-mode default`.
+- `attended: false` (spawn_helper, phone starts, helpers resumed with their PM): Manual becomes Auto.
+- A stored value this build does not know, or a project row that cannot be read, is Manual (attended) or Auto
+  (unattended), never Bypass.
+- A model auto mode does not support: an attended launch goes ahead (Claude Code itself falls back to Manual) and MT
+  says so once per model; an unattended one is refused through `BootstrapError`. An old Claude Code or an
+  administrator's `disableAutoMode` is NOT detected; Claude then starts in Manual, and a helper can wait at a prompt.
+- On `--resume` the flag overrides the mode stored in the session.
+- Owner-only: `PATCH /api/projects` (update_project) refuses the field, so an agent cannot switch off its own checks.
+- NOT covered: the Oracle and headless `spawn_agent` processes keep bypass, as before.
+
 ## Extra Claude flags per project and per agent (ticket 5380b6fb)
 
 Owner request 2026-11-23: one agent working on mrtStudio needs `--plugin-dir "C:\scratch\cc-plugin-1123"`

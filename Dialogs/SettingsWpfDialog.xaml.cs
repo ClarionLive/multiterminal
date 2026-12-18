@@ -331,6 +331,11 @@ namespace MultiTerminal.Dialogs
             LoadModelPick(ProjectModelCombo, ProjectModelText, models.GlobalProjectModel, ClaudeModelLaunchPolicy.BuiltInProjectModel);
             LoadModelPick(HelperModelCombo, HelperModelText, models.GlobalHelperModel, ClaudeModelLaunchPolicy.BuiltInHelperModel);
             LoadModelPick(SubagentModelCombo, SubagentModelText, models.GlobalSubagentModel, ClaudeModelLaunchPolicy.BuiltInSubagentModel);
+            PermissionModeCombo.ItemsSource = Enum.GetValues<ClaudePermissionMode>().Select(ClaudePermissionModePolicy.Label).ToList();
+            // Never set means Bypass; a stored value this build does not know shows as Manual, which is what a launch uses.
+            string storedPermissionMode = _settings.GetClaudePermissionMode();
+            PermissionModeCombo.SelectedIndex = storedPermissionMode == null ? (int)ClaudePermissionMode.Bypass
+                : ClaudePermissionModePolicy.TryParse(storedPermissionMode, out var permissionMode) ? (int)permissionMode : (int)ClaudePermissionMode.Manual;
             MaxHelpersText.Text = _settings.GetMaxHelpersAtOnce().ToString(System.Globalization.CultureInfo.InvariantCulture);
 
             // Git: per-task worktree isolation
@@ -405,6 +410,7 @@ namespace MultiTerminal.Dialogs
                 _settings.SetRemoteControlAllTerminals(RemoteControlAllCheck.IsChecked == true);
                 _settings.SetShowSubagentPanel(ShowSubagentPanelCheck.IsChecked == true);
                 _settings.SetClaudeModelSettings(_modelsToSaveProject, _modelsToSaveHelper, _modelsToSaveSubagent);
+                _settings.SetClaudePermissionMode((ClaudePermissionMode)Math.Max(0, PermissionModeCombo.SelectedIndex));
                 _settings.SetMaxHelpersAtOnce(_maxHelpersToSave);
 
                 _settings.SetWorktreeMode(

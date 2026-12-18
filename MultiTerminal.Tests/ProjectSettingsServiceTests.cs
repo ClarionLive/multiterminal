@@ -616,20 +616,26 @@ namespace MultiTerminal.Tests
             var p = Seed();
             Assert.Null(_db.GetRichProject(p.Id).ClaudeModel);
 
-            var set = _service.Save(UpdateFor(p, ("claudeModel", " fable "), ("claudeHelperModel", "default"), ("claudeSubagentModel", " haiku ")));
+            var set = _service.Save(UpdateFor(p, ("claudeModel", " fable "), ("claudeHelperModel", "default"), ("claudeSubagentModel", " haiku "), ("claudePermissionMode", " Manual ")));
             Assert.True(set.Success, set.Error);
             Assert.True(set.AppliesAtNextLaunch);
             var row = _db.GetRichProject(p.Id);
             Assert.Equal("fable", row.ClaudeModel);
             Assert.Equal("default", row.ClaudeHelperModel);
             Assert.Equal("haiku", row.ClaudeSubagentModel);
+            Assert.Equal("manual", row.ClaudePermissionMode);
 
-            var cleared = _service.Save(UpdateFor(p, ("claudeModel", ""), ("claudeHelperModel", "  "), ("claudeSubagentModel", "")));
+            var bad = _service.Save(UpdateFor(p, ("claudePermissionMode", "yolo")));
+            Assert.False(bad.Success);
+            Assert.Equal("manual", _db.GetRichProject(p.Id).ClaudePermissionMode);
+
+            var cleared = _service.Save(UpdateFor(p, ("claudeModel", ""), ("claudeHelperModel", "  "), ("claudeSubagentModel", ""), ("claudePermissionMode", "")));
             Assert.True(cleared.Success, cleared.Error);
             row = _db.GetRichProject(p.Id);
             Assert.Null(row.ClaudeModel);
             Assert.Null(row.ClaudeHelperModel);
             Assert.Null(row.ClaudeSubagentModel);
+            Assert.Null(row.ClaudePermissionMode);
         }
 
         /// <summary>Ticket 6294c8d9: Max helpers at once round-trips, blank clears it to NULL (use global).</summary>
