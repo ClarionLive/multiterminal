@@ -123,6 +123,8 @@ namespace MultiTerminal.Tests
         [InlineData("claude-sonnet-4-5-20250929", true)]
         [InlineData("claude-haiku-4-5", true)]
         [InlineData("claude-3-5-sonnet-20241022", true)]
+        [InlineData("claude-opus-4.5", true)]
+        [InlineData("claude-opus-4.6", false)]
         [InlineData("claude-opus-4-6", false)]
         [InlineData("claude-opus-4-8[1m]", false)]
         [InlineData("claude-opus-5", false)]
@@ -164,6 +166,38 @@ namespace MultiTerminal.Tests
             Assert.Null(ProjectContextController.PermissionModeFieldError("name"));
         }
 
+        [Fact]
+        public void An_agent_cannot_drop_it_by_deleting_the_project()
+        {
+            Assert.NotNull(ProjectContextController.PermissionModeDeleteError(new MultiTerminal.Models.Project { ClaudePermissionMode = "manual" }));
+            Assert.Null(ProjectContextController.PermissionModeDeleteError(new MultiTerminal.Models.Project()));
+            Assert.Null(ProjectContextController.PermissionModeDeleteError(null));   // unknown id: the delete answers 404
+            Assert.Matches(@"PermissionModeDeleteError\(_projectDb\.GetRichProject\(projectId\)\);\s*if \(ownerOnly != null\)\s*return Problem\([^;]*;\s*var result = _broker\.DeleteProject\(", SourceCode("API", Path.Combine("Controllers", "ProjectContextController.cs")));
+        }
+
+        [Theory]
+        [InlineData(ClaudePermissionMode.Bypass, "bypassPermissions")]
+        [InlineData(ClaudePermissionMode.Auto, "auto")]
+        [InlineData(ClaudePermissionMode.Manual, "default")]
+        public void A_headless_agent_gets_the_matching_value(ClaudePermissionMode mode, string expected)
+            => Assert.Equal(expected, ClaudePermissionModePolicy.ToCliValue(mode));
+
+        [Fact]
+        public void Every_headless_agent_is_started_with_a_decided_mode()
+        {
+            var spawns = Regex.Matches(MainFormCode(), @"agent\.SpawnAsync\((?<args>[^;]*);").Select(m => m.Groups["args"].Value).ToList();
+            Assert.Equal(2, spawns.Count);   // POST api/spawn/agent and the gloss writer
+            Assert.All(spawns, s => Assert.Matches(@"permissionMode: (agent|gloss)PermissionMode,", s));
+        }
+
+        [Fact]
+        public void The_Oracle_does_not_hard_code_a_mode()
+        {
+            string src = SourceCode("Services", "OracleService.cs");
+            Assert.DoesNotContain("--dangerously-skip-permissions", src, StringComparison.Ordinal);
+            Assert.Matches(@"LaunchCommandBuilder\.PermissionFlag\(\s*ClaudePermissionModePolicy\.Decide\(null, SettingsService\.Default\?\.GetClaudePermissionMode\(\), attended: false\)", src);
+        }
+
         // Source checks: the launch sites need a live form. Comment lines are removed first.
         [Fact]
         public void Every_place_that_builds_a_Claude_command_passes_it_through_the_one_method_and_says_who_opened_it()
@@ -193,9 +227,11 @@ namespace MultiTerminal.Tests
             Assert.True(set > 0 && set < body.IndexOf("return", StringComparison.Ordinal));
         }
 
-        private static string MainFormCode([CallerFilePath] string here = null)
+        private static string MainFormCode() => SourceCode("MainForm.cs");
+
+        private static string SourceCode(string first, string second = null, [CallerFilePath] string here = null)
         {
-            string src = File.ReadAllText(Path.Combine(Path.GetDirectoryName(here), "..", "MainForm.cs")).Replace("\r\n", "\n", StringComparison.Ordinal);
+            string src = File.ReadAllText(Path.Combine(Path.GetDirectoryName(here), "..", first, second ?? string.Empty).TrimEnd('\\', '/')).Replace("\r\n", "\n", StringComparison.Ordinal);
             return string.Join("\n", src.Split('\n').Where(l => !l.TrimStart().StartsWith("//", StringComparison.Ordinal)));
         }
     }

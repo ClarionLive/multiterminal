@@ -3284,6 +3284,9 @@ namespace MultiTerminal
                 // Claude profile, read from the database (ticket c8ee0eec). A profile this machine
                 // cannot honour fails the spawn; the writer never runs on another account instead.
                 // No folder is passed: its cwd is the app directory, which belongs to no project.
+                const string glossModel = "haiku";
+                if (!TryGetHeadlessPermissionMode(_mcpServer?.Broker?.GetTask(taskId)?.ProjectId, null, glossModel, $"gloss writer for task {taskId}", out string glossPermissionMode, out string glossModeRefusal))
+                    return (false, glossModeRefusal);
                 var glossProfile = DecideLaunchClaudeProfile(
                     _mcpServer?.Broker?.GetTask(taskId)?.ProjectId, null, $"gloss writer for task {taskId}", unattended: true);
                 if (!glossProfile.CanLaunch)
@@ -3341,7 +3344,8 @@ namespace MultiTerminal
                         prompt: prompt,
                         workingDir: AppDomain.CurrentDomain.BaseDirectory,
                         mcpConfigPath: mcpConfigPath,
-                        extraArgs: new[] { "--model", "haiku", "--no-session-persistence" },
+                        permissionMode: glossPermissionMode,
+                        extraArgs: new[] { "--model", glossModel, "--no-session-persistence" },
                         claudeProfile: glossProfile.Profile);
 
                     pending = null;   // the exit handler owns it from here
@@ -3437,11 +3441,14 @@ namespace MultiTerminal
                     return (false, null, agentProfile.Refusal);
 
                 var agentModel = DecideLaunchClaudeModel(ClaudeModelRole.Helper, null, workingDir, null, $"headless agent '{agentName}'");
+                if (!TryGetHeadlessPermissionMode(null, workingDir, agentModel.Model, $"headless agent '{agentName}'", out string agentPermissionMode, out string agentModeRefusal))
+                    return (false, null, agentModeRefusal);
                 var agent = new AgentProcess();
                 await agent.SpawnAsync(
                     prompt: initialPrompt,
                     workingDir: workingDir,
                     mcpConfigPath: mcpConfigPath,
+                    permissionMode: agentPermissionMode,
                     environmentVars: spawnEnv,
                     claudeProfile: agentProfile.Profile,
                     model: agentModel.Model,
@@ -7751,6 +7758,22 @@ namespace MultiTerminal
             return decision;
         }
 
+        /// <summary>
+        /// The <c>--permission-mode</c> value for a headless Claude (ticket f5ba0186): the same decision as a pane,
+        /// as a launch nobody watches. Without it an agent the Owner put in Auto or Manual could ask
+        /// <c>POST api/spawn/agent</c> for one with no checks. False, with the reason, when auto mode cannot run
+        /// on <paramref name="model"/>.
+        /// </summary>
+        private bool TryGetHeadlessPermissionMode(string projectId, string folder, string model, string launchLabel, out string permissionMode, out string refusal)
+        {
+            var mode = DecideLaunchPermissionMode(projectId, folder, attended: false, launchLabel).Mode;
+            permissionMode = ClaudePermissionModePolicy.ToCliValue(mode);
+            refusal = mode == ClaudePermissionMode.Auto ? ClaudePermissionModePolicy.WhyAutoIsUnavailable(model) : null;
+            if (refusal != null)
+                _debugLogService?.Warning("ClaudePermissionMode", $"{launchLabel} refused: {refusal}");
+            return refusal == null;
+        }
+
         private readonly HashSet<string> _autoUnavailableTold = new HashSet<string>(StringComparer.Ordinal);
 
         /// <summary>
@@ -7844,7 +7867,7 @@ namespace MultiTerminal
 
         /// <summary>
         /// A built Claude command with the decided extra flags added; the one place every launch site goes
-        /// through. Never throws: a command the builder cannot place them in is launched without them and
+        /// through. A command the builder cannot place the extra flags in is launched without them and
         /// logged, like a failed lookup (code review, run 1).
         /// <para>Since ticket f5ba0186 it also sets the decided permission mode, for the same reason: no launch site
         /// can forget it. <paramref name="attended"/> (a person opened this terminal at the desk) has no default on
@@ -7864,7 +7887,11 @@ namespace MultiTerminal
             {
                 _debugLogService?.Warning("ClaudePermissionMode", $"{launchLabel}: {autoUnavailable}");
                 if (attended)
+                {
+                    // Ask for Manual outright, so what the message says does not depend on Claude's own fallback.
+                    autoRunCommand = Services.LaunchCommandBuilder.WithPermissionMode(autoRunCommand, ClaudePermissionMode.Manual);
                     TellAutoUnavailableOnce(autoUnavailable);
+                }
             }
 
             var extra = DecideLaunchExtraArgs(projectId, folder, agentName, launchLabel);

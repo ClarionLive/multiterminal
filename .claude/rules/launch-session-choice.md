@@ -209,12 +209,17 @@ Owner, 2026-12-18: a global setting and a per-project one that overrides it; a p
 - `attended: false` (spawn_helper, phone starts, helpers resumed with their PM): Manual becomes Auto.
 - A stored value this build does not know, or a project row that cannot be read, is Manual (attended) or Auto
   (unattended), never Bypass.
-- A model auto mode does not support: an attended launch goes ahead (Claude Code itself falls back to Manual) and MT
-  says so once per model; an unattended one is refused through `BootstrapError`. An old Claude Code or an
-  administrator's `disableAutoMode` is NOT detected; Claude then starts in Manual, and a helper can wait at a prompt.
+- A model auto mode does not support: an attended launch starts in Manual and MT says so once per model; an
+  unattended one is refused through `BootstrapError`. NOT detected: an old Claude Code, an administrator's
+  `disableAutoMode`, and what an alias ("haiku") stands for; Claude then starts in Manual by itself, and a helper
+  can wait at a prompt.
 - On `--resume` the flag overrides the mode stored in the session.
-- Owner-only: `PATCH /api/projects` (update_project) refuses the field, so an agent cannot switch off its own checks.
-- NOT covered: the Oracle and headless `spawn_agent` processes keep bypass, as before.
+- Headless agents (`POST api/spawn/agent`, the gloss writer) and the Oracle use the same decision as unattended
+  launches; the Oracle has no project, so only the global setting.
+- Owner-only: `PATCH /api/projects` (update_project) refuses the field, and `DELETE /api/projects/{id}` refuses a
+  project that has its own mode, so an agent cannot switch off its own checks or delete them away. An agent in
+  Bypass can still edit MT's files directly; nothing here stops that. A project's mode covers launches for that
+  project: an agent can still spawn a helper in another folder, which follows that folder or the global setting.
 
 ## Extra Claude flags per project and per agent (ticket 5380b6fb)
 

@@ -30,7 +30,8 @@ namespace MultiTerminal.Services
 
     /// <summary>
     /// The one decision of which permission mode a Claude launch uses (ticket f5ba0186, Owner 2026-12-18).
-    /// Every pane launch goes through <c>MainForm.WithLaunchExtraArgs</c>, which asks here. Pure.
+    /// Every pane launch goes through <c>MainForm.WithLaunchExtraArgs</c>, which asks here; headless agents and the
+    /// Oracle ask here as launches nobody watches. Pure.
     /// <para>Order: the project's choice; else the global one (Settings > General); else Bypass, so an update
     /// changes nothing.</para>
     /// <para>Manual is only for a terminal a person opened. A helper, a helper resumed with its PM or a
@@ -50,6 +51,14 @@ namespace MultiTerminal.Services
             ClaudePermissionMode.Auto => AutoValue,
             ClaudePermissionMode.Manual => ManualValue,
             _ => BypassValue,
+        };
+
+        /// <summary>The value Claude Code's <c>--permission-mode</c> takes for a mode.</summary>
+        public static string ToCliValue(ClaudePermissionMode mode) => mode switch
+        {
+            ClaudePermissionMode.Auto => "auto",
+            ClaudePermissionMode.Manual => "default",
+            _ => "bypassPermissions",
         };
 
         /// <summary>What Settings and the project settings page call a mode.</summary>
@@ -101,13 +110,13 @@ namespace MultiTerminal.Services
         }
 
         private static readonly Regex VersionedModel = new Regex(
-            @"^claude-(?<family>opus|sonnet|haiku)-(?<major>\d{1,2})(?:-(?<minor>\d{1,2}))?(?![\d])", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+            @"^claude-(?<family>opus|sonnet|haiku)-(?<major>\d{1,2})(?:[-.](?<minor>\d{1,2}))?(?![\d])", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
         /// <summary>
         /// Why Claude Code's auto mode cannot run on <paramref name="model"/>, or null when it can or MT cannot
         /// tell (no model named, an alias such as "opus", a name of another shape). Auto mode needs Opus 4.6,
         /// Sonnet 4.6 or Haiku 5.5, or later, or a Fable model (code.claude.com/docs/en/permission-modes, read
-        /// 2026-12-18). Without it Claude Code starts the session in Manual by itself, never in Bypass. An old
+        /// 2026-12-18). Per the same page Claude Code then starts in Manual by itself, never in Bypass. An old
         /// Claude Code or an administrator can also rule auto mode out; this does not see those.
         /// </summary>
         public static string WhyAutoIsUnavailable(string model)

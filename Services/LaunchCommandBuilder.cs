@@ -142,14 +142,16 @@ namespace MultiTerminal.Services
             var tail = PermissionTail.Match(autoRunCommand ?? string.Empty);
             if (!tail.Success || !autoRunCommand.StartsWith("claude", StringComparison.Ordinal))
                 throw new ArgumentException("The command is not a Claude launch built by LaunchCommandBuilder.", nameof(autoRunCommand));
-            string flag = mode switch
-            {
-                ClaudePermissionMode.Auto => AutoFlag,
-                ClaudePermissionMode.Manual => ManualFlag,
-                _ => BypassFlag,
-            };
-            return autoRunCommand.Substring(0, tail.Index) + flag + "; exit";
+            return autoRunCommand.Substring(0, tail.Index) + PermissionFlag(mode) + "; exit";
         }
+
+        /// <summary>The command-line flag for a permission mode, with its leading space.</summary>
+        internal static string PermissionFlag(ClaudePermissionMode mode) => mode switch
+        {
+            ClaudePermissionMode.Auto => AutoFlag,
+            ClaudePermissionMode.Manual => ManualFlag,
+            _ => BypassFlag,
+        };
 
         /// <summary>
         /// Adds the extra Claude Code flags a <see cref="ClaudeExtraArgsPolicy"/> decision formatted (ticket
@@ -522,9 +524,9 @@ namespace MultiTerminal.Services
         /// <remarks>
         /// <para><b>Why set it at all.</b> Left unset, Claude Code decides per message from the two
         /// sessions' permission modes: a session that bypasses prompts HOLDS an inbound message
-        /// unless the sender attests the same class. Every MT terminal launches with bypass today,
-        /// so they match and messages auto-deliver — but that is an accident of uniform
-        /// configuration, not a guarantee. <c>AgentProcess.SpawnAsync</c> already takes a
+        /// unless the sender attests the same class. Until ticket f5ba0186 every MT terminal
+        /// launched with bypass, so they matched; now a project can choose auto or manual beside
+        /// others in bypass, so this setting is what keeps their messages flowing. <c>AgentProcess.SpawnAsync</c> already takes a
         /// <c>permissionMode</c> parameter that no caller overrides, and
         /// <c>SettingsService.GetClaudeCommands</c> offers non-bypass presets behind a
         /// <c>GetDefaultClaudeCommand()</c> with no callers. The moment either is wired up, traffic
