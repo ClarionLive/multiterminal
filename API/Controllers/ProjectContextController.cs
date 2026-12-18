@@ -202,6 +202,15 @@ namespace MultiTerminal.API.Controllers
             return "The permission mode is set by the Owner in the project's settings, not here.";
         }
 
+        /// <summary>
+        /// Why this endpoint will not delete <paramref name="project"/>, or null when it may. Deleting a project
+        /// and registering its folder again would drop the Owner's permission mode for it, which is the same as
+        /// changing it (ticket f5ba0186, security review). Deleting it in MultiTerminal does not go through here.
+        /// </summary>
+        internal static string PermissionModeDeleteError(MultiTerminal.Models.Project project) =>
+            string.IsNullOrWhiteSpace(project?.ClaudePermissionMode) ? null
+                : "This project has its own Permission mode, so only the Owner can delete it, in MultiTerminal.";
+
         private static bool IsClaudeProfileField(string field) =>
             string.Equals(field, "claudeProfile", System.StringComparison.OrdinalIgnoreCase)
             || string.Equals(field, "claude_profile", System.StringComparison.OrdinalIgnoreCase);
@@ -241,6 +250,10 @@ namespace MultiTerminal.API.Controllers
         [HttpDelete("{projectId}")]
         public IActionResult DeleteProject(string projectId, [FromQuery] bool deleteLocalConfig = false, [FromQuery] string deletedBy = null)
         {
+            string ownerOnly = PermissionModeDeleteError(_projectDb.GetRichProject(projectId));
+            if (ownerOnly != null)
+                return Problem(detail: ownerOnly, statusCode: 403);
+
             var result = _broker.DeleteProject(
                 projectId,
                 string.IsNullOrWhiteSpace(deletedBy) ? "api" : deletedBy,
