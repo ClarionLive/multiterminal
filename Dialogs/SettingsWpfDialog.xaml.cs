@@ -323,6 +323,7 @@ namespace MultiTerminal.Dialogs
             DefaultWorkingDirText.Text = _settings.GetDefaultWorkingDirectory() ?? "";
             HomeViewCombo.SelectedIndex = Math.Max(0, Array.IndexOf(HomeViewChoice, _settings.GetStartScreenHomeView()));
             ConfirmExitCheck.IsChecked = _settings.GetConfirmExit();
+            CloseTabOnExitCheck.IsChecked = _settings.GetCloseTabOnExit();
             RemoteControlAllCheck.IsChecked = _settings.GetRemoteControlAllTerminals();
             ShowSubagentPanelCheck.IsChecked = _settings.GetShowSubagentPanel();
 
@@ -400,6 +401,7 @@ namespace MultiTerminal.Dialogs
                 _settings.SetDefaultWorkingDirectory(DefaultWorkingDirText.Text?.Trim());
                 _settings.SetStartScreenHomeView(HomeViewChoice[Math.Max(0, HomeViewCombo.SelectedIndex)]);
                 _settings.SetConfirmExit(ConfirmExitCheck.IsChecked == true);
+                _settings.SetCloseTabOnExit(CloseTabOnExitCheck.IsChecked == true);
                 _settings.SetRemoteControlAllTerminals(RemoteControlAllCheck.IsChecked == true);
                 _settings.SetShowSubagentPanel(ShowSubagentPanelCheck.IsChecked == true);
                 _settings.SetClaudeModelSettings(_modelsToSaveProject, _modelsToSaveHelper, _modelsToSaveSubagent);

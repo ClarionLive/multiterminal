@@ -9205,6 +9205,7 @@ namespace MultiTerminal
             doc.ClaudeSessionAdopted += OnPaneClaudeSessionAdopted;
             doc.FormClosing += OnPaneFormClosing;
             doc.BatchCloseRequested += OnPaneBatchCloseRequested;
+            doc.SessionExited += OnPaneSessionExited;
 
             // Task 3d51315b: the owner answering a turn-end question (or simply taking their turn)
             // clears that card at once, instead of when the agent's reply next runs a tool. Wired here
@@ -9452,8 +9453,8 @@ namespace MultiTerminal
 
         private void OnTerminalExited(object sender, EventArgs e)
         {
-            // Terminal exited - could auto-close or prompt
-            // For now, just leave it open showing "[Exited]"
+            // The pane stays open here. Whether its tab then closes is OnPaneSessionExited's decision
+            // (ticket ec017bcb); this also runs for Home, "Launch as..." and a refused launch.
 
             // Remove from MCP terminal map and unregister terminal
             if (sender is TerminalDocument doc)
@@ -9477,6 +9478,55 @@ namespace MultiTerminal
                     foreach (var key in keysToRemove)
                         _terminalDocMap.Remove(key);
                 }
+            }
+        }
+
+        /// <summary>
+        /// The pane's session ended by itself. Posted, so the pane finishes its own exit handling before
+        /// it is closed (ticket ec017bcb).
+        /// </summary>
+        private void OnPaneSessionExited(object sender, EventArgs e)
+        {
+            if (sender is TerminalDocument doc)
+                PostUi(() => CloseTabAfterExit(doc));
+        }
+
+        /// <summary>
+        /// Closes the tab of a pane whose session exited, when Settings > General says so
+        /// (<see cref="SessionExitTab.ShouldClose"/>). The close is the tab ✕'s own, so a PM with open helpers
+        /// is still asked about them, and Cancel leaves the pane on Home.
+        /// </summary>
+        private void CloseTabAfterExit(TerminalDocument doc)
+        {
+            try
+            {
+                if (doc.IsDisposed || IsDisposed)
+                    return;
+
+                // This pane's open helpers do not count as panes that stay: the close below may take them too.
+                var helpers = _paneLaunches?.GetOpenHelperDocIds(doc.DocId);
+                int othersStaying = _dockPanel.Contents.OfType<TerminalDocument>()
+                    .Count(d => d != doc && !d.IsDisposed && helpers?.Contains(d.DocId, StringComparer.Ordinal) != true);
+                if (!SessionExitTab.ShouldClose(
+                        _settings?.GetCloseTabOnExit() == true,
+                        _paneLaunches?.IsShuttingDown == true,
+                        doc.IsTerminalStarted,
+                        othersStaying))
+                {
+                    return;
+                }
+
+                bool hadFocus = doc.ContainsFocus || ReferenceEquals(_dockPanel.ActiveDocument, doc);
+                _debugLogService?.Info("MainForm", $"Session exited: closing tab docId={doc.DocId} name='{doc.CustomTitle}' (ticket ec017bcb)");
+                doc.Close();
+
+                // Keep the keyboard in a terminal, so exit needs no mouse. Skipped while another app is active.
+                if (hadFocus && doc.DockPanel == null && Form.ActiveForm != null)
+                    (_dockPanel.ActiveDocument as TerminalDocument)?.FocusTerminal();
+            }
+            catch (Exception ex)
+            {
+                _debugLogService?.Error("MainForm", $"Closing the tab after its session exited failed (docId={doc.DocId}): {ex.Message}");
             }
         }
 
@@ -9597,6 +9647,10 @@ namespace MultiTerminal
                     identityName, predictedFolder, pickerProfiles,
                     paneProfileName, _currentTheme, DescribeClaudeProfileHint);
                 if (profilePicker.ShowDialog(this) != DialogResult.OK)
+                    return;
+
+                // The session may have exited and its tab closed while the picker was up (ticket ec017bcb).
+                if (doc.IsDisposed)
                     return;
 
                 pickedProfileName = profilePicker.SelectedClaudeProfileName;

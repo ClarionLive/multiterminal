@@ -261,6 +261,13 @@ namespace MultiTerminal.Docking
         public event EventHandler TerminalExited;
 
         /// <summary>
+        /// The pane's own process ended by itself (the user typed exit, claude quit). Raised after
+        /// <see cref="TerminalExited"/>, which also fires for Home, "Launch as..." and a refused launch;
+        /// this one does not, so MainForm can close the tab on it (ticket ec017bcb).
+        /// </summary>
+        public event EventHandler SessionExited;
+
+        /// <summary>
         /// Event fired when user requests to save selected text as a prompt.
         /// </summary>
         public event EventHandler<SavePromptRequestEventArgs> SaveAsPromptRequested;
@@ -2763,7 +2770,7 @@ namespace MultiTerminal.Docking
             _debugLogService?.Warning("TerminalDocument", $"Launch refused over its Claude profile; returning pane '{_docId}' to its start screen.");
             _launchClaudeProfile = null;
             StopStatusLinePolling();
-            OnTerminalProcessExited(sender, e);
+            EndLaunchAndShowStartScreen();
             TerminalStartFailed?.Invoke(this, EventArgs.Empty);
         }
 
@@ -2775,6 +2782,12 @@ namespace MultiTerminal.Docking
                 return;
             }
 
+            EndLaunchAndShowStartScreen();
+            SessionExited?.Invoke(this, EventArgs.Empty);
+        }
+
+        private void EndLaunchAndShowStartScreen()
+        {
             // Reset terminal state so the tab can be reused for a new session
             _isTerminalStarted = false;
             _claudeSession.EndLaunch();   // the process is gone (task ec2ed636)
