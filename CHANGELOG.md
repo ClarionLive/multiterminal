@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Close the tab when its session exits.** A new option in Settings > General
+  closes a terminal's tab when its session ends (for example after typing
+  `exit`) instead of showing Home, and puts the keyboard in the next terminal.
+  Off by default. The Home button still goes Home, and the last terminal tab
+  stays open on Home.
+
 ## [3.0.1] — 2026-11-27
 
 ### Fixed
