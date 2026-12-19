@@ -1799,7 +1799,7 @@ namespace MultiTerminal.Services
         /// → UTF-8. Returns null when unset or the blob can't be decrypted (corrupt, or written by
         /// a different Windows user), so a bad blob degrades to "unset" rather than throwing.
         /// </summary>
-        private string GetProtected(string key)
+        internal string GetProtected(string key)
         {
             string stored = Get(key);
             if (string.IsNullOrWhiteSpace(stored)) return null;
@@ -1820,7 +1820,7 @@ namespace MultiTerminal.Services
         /// Stores a secret DPAPI-protected (CurrentUser scope) as base64, or removes the key when
         /// the value is null-or-whitespace. The plaintext never touches settings.txt.
         /// </summary>
-        private void SetProtected(string key, string value)
+        internal void SetProtected(string key, string value)
         {
             if (string.IsNullOrWhiteSpace(value))
             {
