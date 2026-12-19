@@ -1632,6 +1632,12 @@ namespace MultiTerminal.MCPServer.Services
         public MultiTerminal.Services.BranchMetadataService BranchMetadata { get; set; }
 
         /// <summary>
+        /// A pane's finished reply (docId, text), for speaking aloud (ticket 733eeaf4). Set by MainForm; called on a
+        /// request thread. Never log the text.
+        /// </summary>
+        public Action<string, string> SpokenReplyReceived { get; set; }
+
+        /// <summary>
         /// Phase 4b auto-link service (task d42423e3 D3) — consults registered
         /// <see cref="MultiTerminal.Services.IChangelogParser"/> implementations
         /// to attribute working-tree files to kanban tasks before they land in

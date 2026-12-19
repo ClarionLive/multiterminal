@@ -1,0 +1,348 @@
+// The fakes hold test-only signals that live as long as one test.
+#pragma warning disable CA1001, CA2000, CA2213
+using System.Collections.Concurrent;
+using System.Net;
+using System.Security.Cryptography;
+using Microsoft.AspNetCore.Mvc;
+using MultiTerminal.API.Controllers;
+using MultiTerminal.API.Gateway;
+using MultiTerminal.Controls;
+using MultiTerminal.Services;
+using MultiTerminal.Services.Speech;
+
+namespace MultiTerminal.Tests
+{
+    /// <summary>Spoken replies (ticket 733eeaf4). The voice and the speakers are faked: nothing is downloaded or played.</summary>
+    public sealed class SpokenRepliesTests : IDisposable
+    {
+        private static readonly TimeSpan Limit = TimeSpan.FromSeconds(10);
+        private readonly string _folder = Directory.CreateTempSubdirectory("mt-speech-").FullName;
+
+        public void Dispose() => Directory.Delete(_folder, recursive: true);
+
+        // ── What is said ──────────────────────────────────────────────────────────
+
+        private static string Said(string reply) => string.Join(" | ", SpokenReplyText.Sentences(reply));
+
+        [Theory]
+        [InlineData("The build is **ready**. All tests pass.", "The build is ready. | All tests pass.")]
+        [InlineData("# Heading\n\nIt works", "It works.")]
+        [InlineData("Done.\n\n```\ncode here. More code?\n```\n\nShall I go on?", "Done. | Shall I go on?")]
+        [InlineData("Results:\n\n| a | b |\n|---|---|\n| One. | Two? |\n\nBoth pass.", "Both pass.")]
+        [InlineData("See [the docs](https://example.com/a?b=c) first.", "See the docs first.")]
+        [InlineData("Run `git push` now. Then open `Foo.Bar(x)` again.", "Run git push now. | Then open again.")]
+        [InlineData("Fixed in 8c75b5f at H:\\Dev\\x.cs today.", "Fixed in at today.")]
+        [InlineData("- First item.\n- Second item.", "First item. | Second item.")]
+        [InlineData("It\u2019s done \u2705 \u2014 really.", "It's done, really.")]
+        [InlineData("It took 1.5 s, e.g. twice.", "It took 1.5 s, e.g. twice.")]
+        public void Speaks_the_words_and_leaves_out_the_rest(string reply, string expected) => Assert.Equal(expected, Said(reply));
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("  \n ")]
+        [InlineData("```\nonly code\n```")]
+        [InlineData("```\nnever closed")]
+        [InlineData("| only | a table |")]
+        [InlineData("\u2705 8c75b5f")]
+        public void Says_nothing_when_there_is_nothing_to_say(string reply) => Assert.Empty(SpokenReplyText.Sentences(reply));
+
+        [Fact]
+        public void A_long_reply_is_its_opening_and_its_last_question()
+        {
+            string middle = string.Concat(Enumerable.Range(1, 40).Select(i => $"This is filler sentence number {i}. "));
+            var said = SpokenReplyText.Sentences("The fix works. " + middle + "\n\nIs this one skipped? Yes.\n\nShall I merge it?\n\nNothing else is open.");
+            Assert.Equal("The fix works.", said[0]);
+            Assert.Equal("Shall I merge it?", said[^1]);
+            Assert.DoesNotContain("Is this one skipped?", said);
+            Assert.True(said.Sum(s => s.Length) <= SpokenReplyText.OpeningChars + SpokenReplyText.SentenceChars + 1);
+        }
+
+        [Fact]
+        public void A_huge_or_endless_reply_stays_short()
+        {
+            Assert.True(Assert.Single(SpokenReplyText.Sentences(string.Join(' ', Enumerable.Repeat("word", 200_000)))).Length <= SpokenReplyText.SentenceChars + 1);
+            foreach (string hostile in new[] { new string('[', 100_000), new string('`', 100_000), string.Concat(Enumerable.Repeat("a/", 50_000)), new string('a', 100_000) })
+                Assert.True(SpokenReplyText.Sentences(hostile).Sum(s => s.Length) <= 2 * SpokenReplyText.SentenceChars + 2);
+        }
+
+        // ── Who speaks, and when it stops ─────────────────────────────────────────
+
+        private sealed class FakeEngine : ISpeechEngine
+        {
+            public readonly ConcurrentQueue<string> Made = new();
+            public readonly SemaphoreSlim Unloaded = new(0);
+            public readonly TaskCompletionSource Disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public Func<string, bool> Fails = _ => false;
+            private int _inside;
+
+            public int SampleRate => 24_000;
+
+            public float[] Synthesize(string sentence, string voice, float speed, CancellationToken cancellationToken)
+            {
+                Assert.Equal(1, Interlocked.Increment(ref _inside));
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (Fails(sentence)) throw new SpeechException("no voice");
+                    Made.Enqueue($"{voice}@{speed}:{sentence}");
+                    return new[] { (float)int.Parse(sentence, System.Globalization.CultureInfo.InvariantCulture) };
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _inside);
+                }
+            }
+
+            public void Unload() => Unloaded.Release();
+
+            public void Dispose() => Disposed.TrySetResult();
+        }
+
+        /// <summary>Each clip plays until the test ends it or it is stopped.</summary>
+        private sealed class FakePlayer : ISpeechPlayer
+        {
+            public readonly BlockingCollection<Clip> Started = new();
+
+            public async Task PlayAsync(float[] samples, int sampleRate, CancellationToken cancellationToken)
+            {
+                var clip = new Clip((int)samples[0]);
+                Started.Add(clip, CancellationToken.None);
+                using (cancellationToken.Register(() => clip.Stopped.TrySetResult()))
+                    await Task.WhenAny(clip.Ended.Task, clip.Stopped.Task);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            public Clip Next()
+            {
+                Assert.True(Started.TryTake(out var clip, Limit), "nothing was played");
+                return clip;
+            }
+        }
+
+        private sealed record Clip(int Id)
+        {
+            public TaskCompletionSource Ended { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public TaskCompletionSource Stopped { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        private readonly FakeEngine _engine = new();
+        private readonly FakePlayer _player = new();
+        private readonly BlockingCollection<string> _errors = new();
+
+        private SpeechService Service(TimeSpan? idle = null) => new(_engine, _player, () => ("v", 1f), e => _errors.Add(e), idle);
+
+        [Fact]
+        public void Terminals_take_turns_in_order()
+        {
+            using var speech = Service();
+            speech.Speak("a", new[] { "1", "2" });
+            var first = _player.Next();
+            speech.Speak("b", new[] { "3" });
+            Assert.Equal(1, first.Id);
+            first.Ended.SetResult();
+            var second = _player.Next();
+            Assert.Equal(2, second.Id);
+            second.Ended.SetResult();
+            Assert.Equal(3, _player.Next().Id);
+        }
+
+        [Fact]
+        public async Task A_newer_reply_replaces_the_same_terminals_older_one()
+        {
+            using var speech = Service();
+            speech.Speak("a", new[] { "1", "2" });
+            var old = _player.Next();
+            speech.Speak("b", new[] { "3" });
+            speech.Speak("b", new[] { "4" });
+            speech.Speak("a", new[] { "5" });
+            await old.Stopped.Task.WaitAsync(Limit);
+            var next = _player.Next();
+            Assert.Equal(4, next.Id);
+            next.Ended.SetResult();
+            Assert.Equal(5, _player.Next().Id);
+        }
+
+        [Fact]
+        public async Task Stop_silences_only_that_terminal()
+        {
+            using var speech = Service();
+            speech.Speak("a", new[] { "1", "2" });
+            var clip = _player.Next();
+            speech.Speak("b", new[] { "3" });
+            speech.Speak("c", new[] { "4" });
+            speech.Stop("c");
+            speech.Stop("nobody");
+            Assert.False(clip.Stopped.Task.IsCompleted);
+            speech.Stop("a");
+            await clip.Stopped.Task.WaitAsync(Limit);
+            var b = _player.Next();
+            Assert.Equal(3, b.Id);
+            b.Ended.SetResult();
+            speech.Speak("d", new[] { "5" });
+            Assert.Equal(5, _player.Next().Id);
+        }
+
+        [Fact]
+        public void A_failure_is_reported_and_the_next_reply_still_plays()
+        {
+            _engine.Fails = s => s == "1";
+            using var speech = Service();
+            speech.Speak("a", new[] { "1" });
+            Assert.True(_errors.TryTake(out var error, Limit));
+            Assert.Equal("no voice", error);
+            speech.Speak("a", new[] { "2" });
+            Assert.Equal(2, _player.Next().Id);
+        }
+
+        [Fact]
+        public void Uses_the_saved_voice_unless_one_is_given()
+        {
+            using var speech = Service();
+            speech.Speak("a", new[] { "1" });
+            _player.Next().Ended.SetResult();
+            speech.Speak("test", new[] { "2" }, ("other", 1.5f));
+            _player.Next();
+            Assert.Equal(new[] { "v@1:1", $"other@{1.5f}:2" }, _engine.Made);
+        }
+
+        [Fact]
+        public async Task The_voice_is_freed_when_idle_and_never_while_speaking()
+        {
+            using var speech = Service(TimeSpan.FromMilliseconds(50));
+            speech.Speak("a", new[] { "1" });
+            var clip = _player.Next();
+            Assert.False(await _engine.Unloaded.WaitAsync(300));
+            clip.Ended.SetResult();
+            Assert.True(await _engine.Unloaded.WaitAsync(Limit));
+        }
+
+        [Fact]
+        public async Task Closing_stops_the_speech_then_frees_the_voice()
+        {
+            var speech = Service();
+            speech.Speak("a", new[] { "1", "2" });
+            var clip = _player.Next();
+            speech.Dispose();
+            await clip.Stopped.Task.WaitAsync(Limit);
+            await _engine.Disposed.Task.WaitAsync(Limit);
+            speech.Speak("a", new[] { "3" });
+            Assert.False(_player.Started.TryTake(out _, 200));
+        }
+
+        [Fact]
+        public async Task Closing_when_silent_frees_the_voice()
+        {
+            Service().Dispose();
+            await _engine.Disposed.Task.WaitAsync(Limit);
+        }
+
+        [Theory]
+        [InlineData("\u001b[I", true)]
+        [InlineData("\u001b[O", true)]
+        [InlineData("\u001b[<35;10;5M", true)]
+        [InlineData(" ", false)]
+        [InlineData("\r", false)]
+        [InlineData("\u001b", false)]
+        [InlineData("\u001b[A", false)]
+        public void Focus_and_mouse_reports_are_not_typing(string sent, bool report) =>
+            Assert.Equal(report, TerminalControl.IsTerminalReport(System.Text.Encoding.UTF8.GetBytes(sent)));
+
+        // ── The voice file ────────────────────────────────────────────────────────
+
+        private sealed class FakeServer(byte[] body, HttpStatusCode status = HttpStatusCode.OK) : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Assert.Equal(SpeechModelStore.Url, request.RequestUri.ToString());
+                return Task.FromResult(new HttpResponseMessage(status) { Content = new ByteArrayContent(body) });
+            }
+        }
+
+        private static readonly byte[] Model = RandomNumberGenerator.GetBytes(200_000);
+
+        private SpeechModelStore Store(byte[] served, HttpStatusCode status = HttpStatusCode.OK) =>
+            new(_folder, Model.Length, Convert.ToHexString(SHA256.HashData(Model)), new FakeServer(served, status));
+
+        [Fact]
+        public async Task The_right_file_is_kept_and_cannot_be_changed_while_open()
+        {
+            var store = Store(Model);
+            Assert.False(store.IsPresent);
+            await store.DownloadAsync(null, CancellationToken.None);
+            Assert.True(store.IsPresent);
+            using (store.OpenVerified())
+            {
+                Assert.ThrowsAny<IOException>(() => File.WriteAllBytes(store.FilePath, Model));
+                Assert.Equal(Model.Length, File.ReadAllBytes(store.FilePath).Length);
+            }
+
+            Assert.Equal(new[] { store.FilePath }, Directory.GetFiles(_folder));
+        }
+
+        [Fact]
+        public async Task A_wrong_download_is_never_kept()
+        {
+            var changed = (byte[])Model.Clone();
+            changed[^1] ^= 1;
+            foreach (byte[] served in new[] { changed, Model[..^1], Model.Append((byte)0).ToArray() })
+            {
+                await Assert.ThrowsAsync<SpeechException>(() => Store(served).DownloadAsync(null, CancellationToken.None));
+                Assert.Empty(Directory.GetFiles(_folder));
+            }
+
+            await Assert.ThrowsAsync<SpeechException>(() => Store(Model, HttpStatusCode.NotFound).DownloadAsync(null, CancellationToken.None));
+            Assert.Empty(Directory.GetFiles(_folder));
+        }
+
+        [Fact]
+        public void A_damaged_file_is_refused()
+        {
+            var store = Store(Model);
+            Assert.Throws<SpeechException>(() => store.OpenVerified());
+            var changed = (byte[])Model.Clone();
+            changed[0] ^= 1;
+            File.WriteAllBytes(store.FilePath, changed);
+            Assert.True(store.IsPresent);
+            Assert.Throws<SpeechException>(() => store.OpenVerified());
+        }
+
+        // ── Settings, route, packaging ────────────────────────────────────────────
+
+        [Fact]
+        public void Voice_and_speed_survive_a_restart_and_bad_values_read_as_normal()
+        {
+            var settings = new SettingsService(_folder);
+            Assert.Equal((SpeechVoices.Default, 1f), (settings.GetSpeechVoice(), settings.GetSpeechSpeed()));
+            settings.SetSpeechVoice("bf_alice");
+            settings.SetSpeechSpeed(1.2f);
+            var again = new SettingsService(_folder);
+            Assert.Equal(("bf_alice", 1.2f), (again.GetSpeechVoice(), again.GetSpeechSpeed()));
+            again.Set("SpeechVoice", "..\\..\\evil");
+            again.Set("SpeechSpeed", "NaN");
+            Assert.Equal((SpeechVoices.Default, 1f), (again.GetSpeechVoice(), again.GetSpeechSpeed()));
+            again.Set("SpeechSpeed", "99");
+            Assert.Equal(2f, again.GetSpeechSpeed());
+        }
+
+        [Fact]
+        public void Every_offered_voice_ships()
+        {
+            string[] shipped = Directory.GetFiles(Path.Combine(AppContext.BaseDirectory, "voices"), "*.npy").Select(Path.GetFileNameWithoutExtension).Order().ToArray();
+            Assert.Equal(SpeechVoices.All.Select(v => v.Id).Order(), shipped);
+        }
+
+        [Fact]
+        public void The_phone_gateway_does_not_offer_the_speech_route() =>
+            Assert.DoesNotContain(typeof(SpeechController), MultiRemoteGatewayHost.MountedControllers);
+
+        [Theory]
+        [InlineData(null, "text")]
+        [InlineData("doc", " ")]
+        public void The_route_refuses_an_empty_request(string docId, string text)
+        {
+            var result = new SpeechController(null).Reply(new SpokenReplyRequest { DocId = docId, Text = text });
+            Assert.Equal(400, Assert.IsType<ObjectResult>(result).StatusCode);
+        }
+    }
+}

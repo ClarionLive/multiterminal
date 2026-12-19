@@ -1,0 +1,65 @@
+using System;
+using System.Linq;
+using System.Windows.Forms;
+using MultiTerminal.Docking;
+using MultiTerminal.Services.Speech;
+
+namespace MultiTerminal
+{
+    /// <summary>
+    /// Spoken replies (ticket 733eeaf4): the speaker button on each pane, and the reply a finished turn hands MT
+    /// (<c>POST /api/speech/reply</c>, from the plugin's Stop hook). Off on every pane until the Owner turns it on.
+    /// </summary>
+    public partial class MainForm
+    {
+        private readonly SpeechModelStore _speechModel = new SpeechModelStore();
+        private SpeechService _speech;
+
+        /// <summary>Called once, when the broker exists.</summary>
+        private void StartSpokenReplies()
+        {
+            _speech = new SpeechService(
+                new KokoroSpeechEngine(_speechModel),
+                new WaveOutSpeechPlayer(),
+                () => (_settings.GetSpeechVoice(), _settings.GetSpeechSpeed()),
+                problem => _debugLogService?.Warning("SpokenReplies", problem));
+            _mcpServer.Broker.SpokenReplyReceived = (docId, text) => PostUi(() => SpeakReply(docId, text));
+        }
+
+        private void WireSpokenReplies(TerminalDocument doc)
+        {
+            doc.SpeakerClicked += (s, e) => ToggleSpeaker(doc);
+            doc.FormClosed += (s, e) => _speech?.Stop(doc.DocId);
+            if (doc.Terminal != null) doc.Terminal.KeyboardInput += (s, e) => _speech?.Stop(doc.DocId);
+        }
+
+        private void ToggleSpeaker(TerminalDocument doc)
+        {
+            if (doc.SpeaksReplies)
+            {
+                doc.SpeaksReplies = false;
+                _speech?.Stop(doc.DocId);
+                return;
+            }
+
+            if (!_speechModel.IsPresent)
+            {
+                MessageBox.Show(
+                    this,
+                    $"Spoken replies need a voice file ({SpeechModelStore.SizeText}), which is not on this PC yet.\n\nDownload it in Settings, Spoken replies. Then click the speaker again.",
+                    "Spoken replies",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+
+            doc.SpeaksReplies = true;
+        }
+
+        private void SpeakReply(string docId, string text)
+        {
+            var doc = _gridManager?.GetTerminalDocuments().FirstOrDefault(d => string.Equals(d.DocId, docId, StringComparison.Ordinal));
+            if (doc?.SpeaksReplies == true) _speech?.Speak(docId, SpokenReplyText.Sentences(text));
+        }
+    }
+}

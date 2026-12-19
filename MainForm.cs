@@ -1193,6 +1193,8 @@ namespace MultiTerminal
                 // Wire up BranchMetadataService — per-branch outcome strings for the HUD Git tree (HudGitRenderer reads via broker; REST controllers get their own DI instance)
                 _mcpServer.Broker.BranchMetadata = new Services.BranchMetadataService(_mcpServer.Broker);
 
+                StartSpokenReplies();
+
                 // Wire up ChangelogAttributionService (Phase 4b, task d42423e3 D3) — drives the HUD Git
                 // auto-link pass that routes .claude/project.json changelog edits to the right kanban
                 // task instead of "Needs a quick task". Parser list is built explicitly per D3 ("no
@@ -4496,7 +4498,7 @@ namespace MultiTerminal
         private void ShowSettingsDialog()
         {
             string homeViewBefore = _settings.GetStartScreenHomeView();
-            var dialog = new SettingsWpfDialog(_settings, _currentTheme.IsDark, _ownerProfileService, _sourceControlAccountService);
+            var dialog = new SettingsWpfDialog(_settings, _currentTheme.IsDark, _ownerProfileService, _sourceControlAccountService, _speech, _speechModel);
             new WindowInteropHelper(dialog) { Owner = this.Handle };
             if (dialog.ShowDialog() == true)
             {
@@ -8828,6 +8830,7 @@ namespace MultiTerminal
             doc.ClaudeSessionAdopted += OnPaneClaudeSessionAdopted;
             doc.FormClosing += OnPaneFormClosing;
             doc.BatchCloseRequested += OnPaneBatchCloseRequested;
+            WireSpokenReplies(doc);
 
             // Task 3d51315b: the owner answering a turn-end question (or simply taking their turn)
             // clears that card at once, instead of when the agent's reply next runs a tool. Wired here
@@ -12307,6 +12310,7 @@ namespace MultiTerminal
                 _messageQueueTimer?.Dispose();
                 _sessionSyncTimer?.Stop();
                 _sessionSyncTimer?.Dispose();
+                _speech?.Dispose();
                 _teamWatcher?.Dispose();
                 _codeGraphWatcher?.Dispose();
                 // Before the project DB it reads and writes (task 92eeeb47).

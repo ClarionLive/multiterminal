@@ -153,6 +153,15 @@ Source: "{#PublishDir}\FastBertTokenizer.dll"; DestDir: "{app}"; Components: mai
 Source: "{#PublishDir}\Microsoft.ML.OnnxRuntime.dll"; DestDir: "{app}"; Components: main; Flags: ignoreversion
 Source: "{#PublishDir}\onnxruntime.dll"; DestDir: "{app}"; Components: main; Flags: ignoreversion
 Source: "{#PublishDir}\onnxruntime_providers_shared.dll"; DestDir: "{app}"; Components: main; Flags: ignoreversion
+; Spoken replies (ticket 733eeaf4). System.Numerics.Tensors is a NuGet package, not part of .NET, so it must not
+; depend on the System.* runtime lines below, which are skipped when .NET 10 is already installed.
+Source: "{#PublishDir}\KokoroSharp.dll"; DestDir: "{app}"; Components: main; Flags: ignoreversion
+Source: "{#PublishDir}\MisakiSharp.dll"; DestDir: "{app}"; Components: main; Flags: ignoreversion
+Source: "{#PublishDir}\NumSharp.dll"; DestDir: "{app}"; Components: main; Flags: ignoreversion
+Source: "{#PublishDir}\NAudio.Core.dll"; DestDir: "{app}"; Components: main; Flags: ignoreversion
+Source: "{#PublishDir}\NAudio.WinMM.dll"; DestDir: "{app}"; Components: main; Flags: ignoreversion
+Source: "{#PublishDir}\System.Numerics.Tensors.dll"; DestDir: "{app}"; Components: main; Flags: ignoreversion
+Source: "{#PublishDir}\voices\*"; DestDir: "{app}\voices"; Components: main; Flags: ignoreversion
 
 ; ============================================================
 ; --- App content directories (HTML panels, Terminal) ---

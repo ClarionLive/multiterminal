@@ -326,6 +326,23 @@ namespace MultiTerminal.Services
         internal static bool ParseConfirmExit(string raw) =>
             !string.Equals(raw?.Trim(), "false", StringComparison.OrdinalIgnoreCase);
 
+        // ── Spoken replies (ticket 733eeaf4) ───────────────────────────────────────
+        private const string SpeechVoiceKey = "SpeechVoice";
+        private const string SpeechSpeedKey = "SpeechSpeed";
+
+        /// <summary>The voice that speaks replies; one MT does not ship reads as the default.</summary>
+        public string GetSpeechVoice() => Speech.SpeechVoices.Normalize(Get(SpeechVoiceKey));
+
+        public void SetSpeechVoice(string id) => Set(SpeechVoiceKey, Speech.SpeechVoices.Normalize(id));
+
+        /// <summary>How fast replies are spoken: 1 is normal, kept between 0.5 and 2.</summary>
+        public float GetSpeechSpeed() =>
+            float.TryParse(Get(SpeechSpeedKey), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float speed) && float.IsFinite(speed)
+                ? Math.Clamp(speed, 0.5f, 2f)
+                : 1f;
+
+        public void SetSpeechSpeed(float speed) => Set(SpeechSpeedKey, speed.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture));
+
         // ── Remote Control for every Claude terminal (ticket d096464f) ─────────────
         private const string RemoteControlAllTerminalsKey = "RemoteControlAllTerminals";
 

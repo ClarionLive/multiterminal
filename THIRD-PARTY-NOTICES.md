@@ -237,3 +237,44 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+## Spoken replies: KokoroSharp, ONNX Runtime, NAudio
+
+**License:** MIT
+
+- KokoroSharp 0.8.5, Copyright (c) Lyrcaxis, https://github.com/Lyrcaxis/KokoroSharp.
+  `Services/Speech/KokoroSpeechEngine.cs` also adapts its `KokoroModel.Infer`.
+- ONNX Runtime 1.22.0, Copyright (c) Microsoft Corporation, https://github.com/microsoft/onnxruntime
+- NAudio 2.2.1 (NAudio.Core, NAudio.WinMM), Copyright (c) Mark Heath & Contributors, https://github.com/naudio/NAudio
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+## Spoken replies: MisakiSharp, NumSharp, Kokoro-82M
+
+**License:** Apache-2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+
+- MisakiSharp 2.2.0, the English phonemiser KokoroSharp uses.
+- NumSharp 0.30.0, https://github.com/SciSharp/NumSharp
+- Kokoro-82M by hexgrad, https://huggingface.co/hexgrad/Kokoro-82M. The English voices ship in `voices\`
+  with their license file. The model itself does not ship: Settings downloads it, when the user asks, from
+  https://github.com/Lyrcaxis/KokoroSharpBinaries/releases/tag/v2.0.0
