@@ -22,8 +22,8 @@ namespace MultiTerminal
             _speech = new SpeechService(
                 new KokoroSpeechEngine(_speechModel),
                 new WaveOutSpeechPlayer(),
-                () => (_settings.GetSpeechVoice(), _settings.GetSpeechSpeed()),
-                problem => _debugLogService?.Warning("SpokenReplies", problem));
+                () => (_settings.GetSpeechVoice(), _settings.GetSpeechSpeed()));
+            _speech.Failed += OnSpeechFailed;
             _mcpServer.Broker.SpokenReplyReceived = (docId, text) =>
             {
                 var sentences = SpokenReplyText.Sentences(text); // here, on the request's thread, not the UI's
@@ -61,10 +61,19 @@ namespace MultiTerminal
             doc.SpeaksReplies = true;
         }
 
+        // A speaker that shows "on" and says nothing would look like an agent with nothing to say.
+        private void OnSpeechFailed(string docId, string problem)
+        {
+            _debugLogService?.Warning("SpokenReplies", problem);
+            PostUi(() => FindSpeakingPane(docId)?.TurnSpeakerOff(problem));
+        }
+
+        private TerminalDocument FindSpeakingPane(string docId) =>
+            _gridManager?.GetTerminalDocuments().FirstOrDefault(d => d.SpeaksReplies && string.Equals(d.DocId, docId, StringComparison.Ordinal));
+
         private void SpeakReply(string docId, IReadOnlyList<string> sentences)
         {
-            var doc = _gridManager?.GetTerminalDocuments().FirstOrDefault(d => string.Equals(d.DocId, docId, StringComparison.Ordinal));
-            if (doc?.SpeaksReplies == true) _speech?.Speak(docId, sentences);
+            if (FindSpeakingPane(docId) != null) _speech?.Speak(docId, sentences);
         }
     }
 }

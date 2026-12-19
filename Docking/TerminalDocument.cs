@@ -41,6 +41,8 @@ namespace MultiTerminal.Docking
         private Button _speakerButton;
         private ToolTip _speakerToolTip;
         private bool _speaksReplies;
+        private string _speakerProblem;
+        private bool _speakerOnDark = true;
         private HudTabContainer _hudTabContainer;
         private HudDashboardRenderer _hudDashboard;
         private HudNotesRenderer _hudNotes;
@@ -274,8 +276,17 @@ namespace MultiTerminal.Docking
             set
             {
                 _speaksReplies = value;
+                _speakerProblem = null;
                 ShowSpeakerState();
             }
+        }
+
+        /// <summary>Speech failed: the button goes off, turns amber and says why until it is clicked again.</summary>
+        public void TurnSpeakerOff(string problem)
+        {
+            _speaksReplies = false;
+            _speakerProblem = problem;
+            ShowSpeakerState();
         }
 
         /// <summary>
@@ -1859,6 +1870,8 @@ namespace MultiTerminal.Docking
                 _dropZoneLabel.ForeColor = theme.IsDark
                     ? Color.FromArgb(140, 140, 160)
                     : Color.FromArgb(120, 120, 140);
+                _speakerOnDark = theme.IsDark;
+                ShowSpeakerState();
             }
 
             // Theme the splitter handle
@@ -4573,8 +4586,11 @@ namespace MultiTerminal.Docking
         {
             if (_speakerButton == null) return;
             _speakerButton.Text = _speaksReplies ? "\U0001F50A" : "\U0001F507";
-            _speakerButton.ForeColor = _speaksReplies ? Color.FromArgb(80, 180, 255) : Color.FromArgb(140, 140, 160);
-            _speakerToolTip.SetToolTip(_speakerButton, _speaksReplies ? "Replies are spoken. Click to turn off." : "Speak replies aloud");
+            _speakerButton.ForeColor = _speakerProblem != null ? (_speakerOnDark ? Color.FromArgb(255, 180, 60) : Color.FromArgb(180, 95, 0))
+                : _speaksReplies ? (_speakerOnDark ? Color.FromArgb(80, 180, 255) : Color.FromArgb(0, 95, 185))
+                : (_speakerOnDark ? Color.FromArgb(140, 140, 160) : Color.FromArgb(120, 120, 140));
+            _speakerToolTip.SetToolTip(_speakerButton, _speakerProblem != null ? "Speech stopped. " + _speakerProblem
+                : _speaksReplies ? "Replies are spoken. Click to turn off." : "Speak replies aloud");
         }
 
         private void ShowDropHighlight()

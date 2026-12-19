@@ -27,12 +27,19 @@ namespace MultiTerminal.Dialogs
             SpeechSpeedCombo.ItemsSource = SpeechSpeeds.Select(s => s == 1.0f ? "Normal" : s.ToString("0.0", CultureInfo.CurrentCulture) + "x").ToList();
             float speed = _settings.GetSpeechSpeed();
             SpeechSpeedCombo.SelectedIndex = Array.IndexOf(SpeechSpeeds, SpeechSpeeds.MinBy(s => Math.Abs(s - speed)));
+            if (_speech != null) _speech.Failed += OnSpeechTestFailed;
             Closed += (s, e) =>
             {
+                if (_speech != null) _speech.Failed -= OnSpeechTestFailed;
                 _speechDownload?.Cancel();
                 _speech?.Stop(SpeechTestKey);
             };
             ShowSpeechState();
+        }
+
+        private void OnSpeechTestFailed(string who, string problem)
+        {
+            if (who == SpeechTestKey) Dispatcher.BeginInvoke(() => SpeechStatusText.Text = problem);
         }
 
         private void SaveSpeech()

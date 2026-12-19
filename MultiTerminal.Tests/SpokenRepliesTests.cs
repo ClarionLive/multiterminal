@@ -30,8 +30,10 @@ namespace MultiTerminal.Tests
         [InlineData("Done.\n\n```\ncode here. More code?\n```\n\nShall I go on?", "Done. | Shall I go on?")]
         [InlineData("Results:\n\n| a | b |\n|---|---|\n| One. | Two? |\n\nBoth pass.", "Both pass.")]
         [InlineData("See [the docs](https://example.com/a?b=c) first.", "See the docs first.")]
-        [InlineData("Run `git push` now. Then open `Foo.Bar(x)` again.", "Run git push now. | Then open again.")]
-        [InlineData("Fixed in 8c75b5f at H:\\Dev\\x.cs today.", "Fixed in at today.")]
+        [InlineData("Run `git push` now. Then open `Foo.Bar(x)` again.", "Run git push now. | Then open some code again.")]
+        [InlineData("Fixed in 8c75b5f at H:\\Dev\\x.cs today.", "Fixed in a commit at a file today.")]
+        [InlineData("See `MainForm.cs` (`8c75b5f`) or https://example.com/x for more.", "See a file (a commit) or a link for more.")]
+        [InlineData("It can't and/or won't.", "It can't and/or won't.")]
         [InlineData("- First item.\n- Second item.", "First item. | Second item.")]
         [InlineData("It\u2019s done \u2705 \u2014 really.", "It's done, really.")]
         [InlineData("It took 1.5 s, e.g. twice.", "It took 1.5 s, e.g. twice.")]
@@ -43,7 +45,7 @@ namespace MultiTerminal.Tests
         [InlineData("```\nonly code\n```")]
         [InlineData("```\nnever closed")]
         [InlineData("| only | a table |")]
-        [InlineData("\u2705 8c75b5f")]
+        [InlineData("\u2705 12")]
         public void Says_nothing_when_there_is_nothing_to_say(string reply) => Assert.Empty(SpokenReplyText.Sentences(reply));
 
         [Fact]
@@ -57,12 +59,25 @@ namespace MultiTerminal.Tests
             Assert.True(said.Sum(s => s.Length) <= SpokenReplyText.OpeningChars + SpokenReplyText.SentenceChars + 1);
         }
 
+        [Theory]
+        [InlineData("3 tests still fail.", true)]
+        [InlineData("The second build didn't finish.", true)]
+        [InlineData("I could not reach the server.", true)]
+        [InlineData("Everything else is green.", false)]
+        public void A_later_problem_is_never_left_out(string sentence, bool spoken)
+        {
+            string filler = string.Concat(Enumerable.Repeat("This sentence is only here to fill the space. ", 8));
+            var said = SpokenReplyText.Sentences("Done. " + filler + "\n\n" + sentence + "\n\nShall I go on?");
+            Assert.Equal(spoken, said.Contains(sentence));
+            Assert.Equal("Shall I go on?", said[^1]);
+        }
+
         [Fact]
         public void A_huge_or_endless_reply_stays_short()
         {
             Assert.True(Assert.Single(SpokenReplyText.Sentences(string.Join(' ', Enumerable.Repeat("word", 200_000)))).Length <= SpokenReplyText.SentenceChars + 1);
             foreach (string hostile in new[] { new string('[', 100_000), new string('`', 100_000), string.Concat(Enumerable.Repeat("a/", 50_000)), new string('a', 100_000) })
-                Assert.True(SpokenReplyText.Sentences(hostile).Sum(s => s.Length) <= 2 * SpokenReplyText.SentenceChars + 2);
+                Assert.True(SpokenReplyText.Sentences(hostile).Sum(s => s.Length) <= 3 * SpokenReplyText.SentenceChars + 3);
         }
 
         // ── Who speaks, and when it stops ─────────────────────────────────────────
@@ -130,7 +145,12 @@ namespace MultiTerminal.Tests
         private readonly FakePlayer _player = new();
         private readonly BlockingCollection<string> _errors = new();
 
-        private SpeechService Service(TimeSpan? idle = null) => new(_engine, _player, () => ("v", 1f), e => _errors.Add(e), idle);
+        private SpeechService Service(TimeSpan? idle = null)
+        {
+            var speech = new SpeechService(_engine, _player, () => ("v", 1f), idle);
+            speech.Failed += (terminal, problem) => _errors.Add(terminal + ": " + problem);
+            return speech;
+        }
 
         [Fact]
         public void Terminals_take_turns_in_order()
@@ -190,7 +210,7 @@ namespace MultiTerminal.Tests
             using var speech = Service();
             speech.Speak("a", new[] { "1" });
             Assert.True(_errors.TryTake(out var error, Limit));
-            Assert.Equal("no voice", error);
+            Assert.Equal("a: no voice", error);
             speech.Speak("a", new[] { "2" });
             Assert.Equal(2, _player.Next().Id);
         }
