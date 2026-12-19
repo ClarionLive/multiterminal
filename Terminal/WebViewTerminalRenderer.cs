@@ -488,6 +488,7 @@ namespace MultiTerminal.Terminal
                 else if (data.Length == 2 && data[0] == 0x1B && data[1] == 'v')
                 {
                     // Alt+V
+                    KeyboardInput?.Invoke(this, EventArgs.Empty);
                     AltVKeyPressed?.Invoke(this, EventArgs.Empty);
                     return; // Don't send to terminal
                 }

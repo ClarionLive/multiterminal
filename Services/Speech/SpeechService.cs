@@ -19,7 +19,6 @@ namespace MultiTerminal.Services.Speech
         private readonly ISpeechEngine _engine;
         private readonly ISpeechPlayer _player;
         private readonly Func<(string Voice, float Speed)> _choice;
-        private readonly Action<string> _onError;
         private readonly TimeSpan _idleUnload;
         private readonly Timer _idleTimer;
         private readonly object _lock = new();
@@ -28,15 +27,17 @@ namespace MultiTerminal.Services.Speech
         private bool _running;
         private bool _disposed;
 
-        public SpeechService(ISpeechEngine engine, ISpeechPlayer player, Func<(string Voice, float Speed)> choice, Action<string> onError, TimeSpan? idleUnload = null)
+        public SpeechService(ISpeechEngine engine, ISpeechPlayer player, Func<(string Voice, float Speed)> choice, TimeSpan? idleUnload = null)
         {
             _engine = engine ?? throw new ArgumentNullException(nameof(engine));
             _player = player ?? throw new ArgumentNullException(nameof(player));
             _choice = choice ?? throw new ArgumentNullException(nameof(choice));
-            _onError = onError;
             _idleUnload = idleUnload ?? IdleUnload;
             _idleTimer = new Timer(_ => UnloadIfIdle());
         }
+
+        /// <summary>A reply could not be spoken: the terminal, and the reason in words for the Owner. Raised on a worker thread.</summary>
+        public event Action<string, string> Failed;
 
         /// <summary>Says the sentences for this terminal, replacing whatever it was saying or had waiting.</summary>
         /// <param name="terminal">Who is speaking: a pane's id, or Settings' Test button.</param>
@@ -91,9 +92,12 @@ namespace MultiTerminal.Services.Speech
         {
             lock (_lock)
             {
-                // Freed under the lock, so a reply cannot start on an engine that is going away.
-                if (!_running && !_disposed) _engine.Unload();
+                if (_running || _disposed) return;
             }
+
+            // Outside the lock, which a key press on the UI thread also takes. A reply that starts now waits for the
+            // engine's own lock and loads the voice again.
+            _engine.Unload();
         }
 
         private async Task RunAsync()
@@ -127,7 +131,7 @@ namespace MultiTerminal.Services.Speech
                 catch (Exception ex)
                 {
                     // Speech is an extra: no failure in it may reach the app.
-                    _onError?.Invoke(ex is SpeechException ? ex.Message : ex.GetType().Name + ": " + ex.Message);
+                    Failed?.Invoke(next.Terminal, ex is SpeechException ? ex.Message : "The reply could not be spoken: " + ex.Message);
                 }
                 finally
                 {

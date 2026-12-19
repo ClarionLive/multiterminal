@@ -7,8 +7,9 @@ using System.Text.RegularExpressions;
 namespace MultiTerminal.Services.Speech
 {
     /// <summary>
-    /// Turns an agent's written reply into the few sentences worth saying aloud (ticket 733eeaf4): the opening, and the
-    /// last question when there is one. Code, tables, headings, links, paths, hashes and emoji are never spoken.
+    /// Turns an agent's written reply into the few sentences worth saying aloud (ticket 733eeaf4): the opening, the first
+    /// later sentence that reports a problem, and the last question. Code blocks, tables, headings and emoji are never
+    /// spoken; a path, link, commit or piece of code inside a sentence is named in plain words ("a file").
     /// </summary>
     public static class SpokenReplyText
     {
@@ -19,7 +20,7 @@ namespace MultiTerminal.Services.Speech
         internal const int SentenceChars = 300;
 
         /// <summary>Only this much of a reply is looked at.</summary>
-        internal const int MaxInputChars = 40_000;
+        internal const int MaxInputChars = 12_000;
 
         private const string KeptMarks = ".,;:!?'\"()[]%$&+/-";
 
@@ -38,6 +39,8 @@ namespace MultiTerminal.Services.Speech
         private static readonly Regex EmptyBrackets = Make(@"[(\[]\s*[)\]]");
         private static readonly Regex Spaces = Make(@"\s+");
         private static readonly Regex SpaceBeforeMark = Make(@"\s+([.,;:!?])");
+        private static readonly Regex Problem = Make(@"\b(?:fail(?:s|ed|ing|ures?)?|errors?|broken|blocked|warnings?|problems?|unable|(?:can|could|did|does|is|was|will|won)(?:not|n't|'t| not))\b", RegexOptions.IgnoreCase);
+        private static readonly Regex FileName = Make(@"^[\w.~-]+\.[A-Za-z]\w{0,7}$|[\\/]");
         private static readonly Regex SentenceEnd = Make(@"(?<=[.!?][""')\]]*)\s+(?=[""'(\[]*[A-Z0-9])");
 
         /// <summary>The sentences to say, in order; empty when there is nothing worth saying.</summary>
@@ -75,7 +78,10 @@ namespace MultiTerminal.Services.Speech
                 length += sentence.Length;
             }
 
-            string question = all.Skip(chosen.Count).LastOrDefault(s => s.EndsWith('?'));
+            var rest = all.Skip(chosen.Count).ToList();
+            string question = rest.LastOrDefault(s => s.EndsWith('?'));
+            string problem = rest.Find(s => !s.EndsWith('?') && Problem.IsMatch(s));
+            if (problem != null) chosen.Add(problem); // "Done." must not hide "3 tests still fail."
             if (question != null) chosen.Add(question);
             return chosen;
         }
@@ -155,11 +161,11 @@ namespace MultiTerminal.Services.Speech
         {
             text = Image.Replace(text, " ");
             text = Link.Replace(text, "$1");
-            text = InlineCode.Replace(text, m => IsPlainWords(m.Groups[1].Value) ? m.Groups[1].Value : " ");
-            text = Url.Replace(text, " ");
-            text = WindowsPath.Replace(text, " ");
-            text = SlashPath.Replace(text, " ");
-            text = Hash.Replace(text, " ");
+            text = InlineCode.Replace(text, m => InWords(m.Groups[1].Value));
+            text = Url.Replace(text, "a link");
+            text = WindowsPath.Replace(text, "a file");
+            text = SlashPath.Replace(text, "a file");
+            text = Hash.Replace(text, "a commit");
             text = HtmlTag.Replace(text, " ");
             text = text.Replace("**", string.Empty, StringComparison.Ordinal).Replace("__", string.Empty, StringComparison.Ordinal);
 
@@ -190,7 +196,11 @@ namespace MultiTerminal.Services.Speech
         }
 
         /// <summary>Inline code is said only when it reads as a word or two ("deployed", "git push"), never symbols or NamesLikeThis.</summary>
-        private static bool IsPlainWords(string code) =>
-            code.Length <= 30 && code.All(c => char.IsLetter(c) || c is ' ' or '-') && !code.Skip(1).Any(char.IsUpper);
+        private static string InWords(string code)
+        {
+            if (code.Length <= 30 && code.All(c => char.IsLetter(c) || c is ' ' or '-') && !code.Skip(1).Any(char.IsUpper)) return code;
+            if (Hash.IsMatch(code) && !code.Contains(' ')) return "a commit";
+            return !code.Contains(' ') && FileName.IsMatch(code) ? "a file" : "some code";
+        }
     }
 }
