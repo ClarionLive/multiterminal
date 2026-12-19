@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Windows.Forms;
 using MultiTerminal.Docking;
@@ -23,7 +24,11 @@ namespace MultiTerminal
                 new WaveOutSpeechPlayer(),
                 () => (_settings.GetSpeechVoice(), _settings.GetSpeechSpeed()),
                 problem => _debugLogService?.Warning("SpokenReplies", problem));
-            _mcpServer.Broker.SpokenReplyReceived = (docId, text) => PostUi(() => SpeakReply(docId, text));
+            _mcpServer.Broker.SpokenReplyReceived = (docId, text) =>
+            {
+                var sentences = SpokenReplyText.Sentences(text); // here, on the request's thread, not the UI's
+                if (sentences.Count > 0) PostUi(() => SpeakReply(docId, sentences));
+            };
         }
 
         private void WireSpokenReplies(TerminalDocument doc)
@@ -56,10 +61,10 @@ namespace MultiTerminal
             doc.SpeaksReplies = true;
         }
 
-        private void SpeakReply(string docId, string text)
+        private void SpeakReply(string docId, IReadOnlyList<string> sentences)
         {
             var doc = _gridManager?.GetTerminalDocuments().FirstOrDefault(d => string.Equals(d.DocId, docId, StringComparison.Ordinal));
-            if (doc?.SpeaksReplies == true) _speech?.Speak(docId, SpokenReplyText.Sentences(text));
+            if (doc?.SpeaksReplies == true) _speech?.Speak(docId, sentences);
         }
     }
 }
