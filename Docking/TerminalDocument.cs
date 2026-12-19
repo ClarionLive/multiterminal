@@ -38,6 +38,9 @@ namespace MultiTerminal.Docking
         private Splitter _statusBarSplitter;
         private Panel _dropZone;
         private Label _dropZoneLabel;
+        private Button _speakerButton;
+        private ToolTip _speakerToolTip;
+        private bool _speaksReplies;
         private HudTabContainer _hudTabContainer;
         private HudDashboardRenderer _hudDashboard;
         private HudNotesRenderer _hudNotes;
@@ -259,6 +262,21 @@ namespace MultiTerminal.Docking
         /// Event fired when the terminal process exits.
         /// </summary>
         public event EventHandler TerminalExited;
+
+        /// <summary>The speaker button was clicked (ticket 733eeaf4); MainForm decides and sets <see cref="SpeaksReplies"/>.</summary>
+        public event EventHandler SpeakerClicked;
+
+        /// <summary>Whether this pane's replies are spoken aloud. Off in every new pane.</summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public bool SpeaksReplies
+        {
+            get => _speaksReplies;
+            set
+            {
+                _speaksReplies = value;
+                ShowSpeakerState();
+            }
+        }
 
         /// <summary>
         /// The pane's own process ended by itself (the user typed exit, claude quit). Raised after
@@ -1245,7 +1263,29 @@ namespace MultiTerminal.Docking
                 Padding = new Padding(0),
                 AllowDrop = true
             };
+            _speakerButton = new Button
+            {
+                Dock = DockStyle.Right,
+                Width = 34,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI Emoji", 9f),
+                BackColor = Color.Transparent,
+                TabStop = false,
+                Cursor = Cursors.Hand,
+                AccessibleName = "Speak replies"
+            };
+            _speakerButton.FlatAppearance.BorderSize = 0;
+            _speakerButton.Click += (s, e) =>
+            {
+                SpeakerClicked?.Invoke(this, EventArgs.Empty);
+                FocusTerminal(); // a focused button would swallow the next keys
+            };
+            _speakerToolTip = new ToolTip();
+            ShowSpeakerState();
+
+            // The label fills what the button leaves, so it is added first.
             _dropZone.Controls.Add(_dropZoneLabel);
+            _dropZone.Controls.Add(_speakerButton);
             _dropZoneLabel.AllowDrop = true;
             _dropZoneLabel.DragEnter += OnTaskDragEnter;
             _dropZoneLabel.DragOver += OnTaskDragOver;
@@ -4529,6 +4569,14 @@ namespace MultiTerminal.Docking
             }
         }
 
+        private void ShowSpeakerState()
+        {
+            if (_speakerButton == null) return;
+            _speakerButton.Text = _speaksReplies ? "\U0001F50A" : "\U0001F507";
+            _speakerButton.ForeColor = _speaksReplies ? Color.FromArgb(80, 180, 255) : Color.FromArgb(140, 140, 160);
+            _speakerToolTip.SetToolTip(_speakerButton, _speaksReplies ? "Replies are spoken. Click to turn off." : "Speak replies aloud");
+        }
+
         private void ShowDropHighlight()
         {
             if (_originalBackColor.HasValue) return; // already highlighted
@@ -4613,6 +4661,9 @@ namespace MultiTerminal.Docking
                     _dropZone.Dispose();
                     _dropZone = null;
                     _dropZoneLabel = null;
+                    _speakerButton = null; // disposed with the drop zone
+                    _speakerToolTip?.Dispose();
+                    _speakerToolTip = null;
                 }
 
                 if (_statusBarSplitter != null)

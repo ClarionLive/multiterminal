@@ -14,6 +14,8 @@
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
     <PackageReference Include="System.Data.SQLite.Core" Version="1.0.119" />
+    <!-- As in MultiTerminal.csproj: its own build step would add every other language's voices. -->
+    <PackageReference Include="KokoroSharp" Version="0.8.5" ExcludeAssets="build;buildTransitive" />
   </ItemGroup>
 
   <ItemGroup>

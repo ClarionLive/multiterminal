@@ -98,6 +98,9 @@ namespace MultiTerminal.Controls
         /// </summary>
         public event EventHandler TerminalClicked;
 
+        /// <summary>The person typed or pasted here (never text MT types itself).</summary>
+        public event EventHandler KeyboardInput;
+
         /// <summary>
         /// Event fired when the terminal is fully initialized and ready.
         /// </summary>
@@ -167,6 +170,7 @@ namespace MultiTerminal.Controls
             _renderer.ContextMenuRequested += OnRendererContextMenuRequested;
             _renderer.ContextMenuDismissRequested += OnRendererContextMenuDismissRequested;
             _renderer.TerminalClicked += OnRendererTerminalClicked;
+            _renderer.KeyboardInput += OnRendererKeyboardInput;
 
             Controls.Add(_renderer);
 
@@ -1256,6 +1260,8 @@ namespace MultiTerminal.Controls
             TerminalClicked?.Invoke(this, EventArgs.Empty);
         }
 
+        private void OnRendererKeyboardInput(object sender, EventArgs e) => KeyboardInput?.Invoke(this, EventArgs.Empty);
+
         protected override void Dispose(bool disposing)
         {
             if (disposing)
@@ -1277,6 +1283,7 @@ namespace MultiTerminal.Controls
                     _renderer.ContextMenuRequested -= OnRendererContextMenuRequested;
                     _renderer.ContextMenuDismissRequested -= OnRendererContextMenuDismissRequested;
                     _renderer.TerminalClicked -= OnRendererTerminalClicked;
+                    _renderer.KeyboardInput -= OnRendererKeyboardInput;
                 }
 
                 Stop();

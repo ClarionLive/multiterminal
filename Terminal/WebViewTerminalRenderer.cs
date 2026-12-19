@@ -112,6 +112,11 @@ namespace MultiTerminal.Terminal
         public event Action<byte[]> DataReceived;
 
         /// <summary>
+        /// The person typed or pasted: raised only for what the page sends, never for text MT types itself.
+        /// </summary>
+        public event EventHandler KeyboardInput;
+
+        /// <summary>
         /// Event fired when the terminal is resized (new column/row count).
         /// </summary>
         public event EventHandler<TerminalSizeEventArgs> TerminalResized;
@@ -566,6 +571,8 @@ namespace MultiTerminal.Terminal
                     AltVKeyPressed?.Invoke(this, EventArgs.Empty);
                     return; // Don't send to terminal
                 }
+
+                if (!MultiTerminal.Controls.TerminalControl.IsTerminalReport(data)) KeyboardInput?.Invoke(this, EventArgs.Empty);
 
                 bool bracketed = StartsWith(data, BracketedPasteStart);
                 if (bracketed || data.Length >= LargeInputLogThreshold)

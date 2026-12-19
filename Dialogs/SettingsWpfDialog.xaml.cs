@@ -98,11 +98,15 @@ namespace MultiTerminal.Dialogs
 
         public SettingsWpfDialog(SettingsService settings, bool isDark,
             OwnerProfileService ownerProfileService = null,
-            SourceControlAccountService sourceControlAccountService = null)
+            SourceControlAccountService sourceControlAccountService = null,
+            Services.Speech.SpeechService speech = null,
+            Services.Speech.SpeechModelStore speechModel = null)
         {
             _settings = settings ?? throw new ArgumentNullException(nameof(settings));
             _ownerProfileService = ownerProfileService;
             _sourceControlAccountService = sourceControlAccountService;
+            _speech = speech;
+            _speechModel = speechModel;
             _commands = new List<ClaudeCommand>();
 
             InitializeComponent();
@@ -113,6 +117,7 @@ namespace MultiTerminal.Dialogs
             LoadMultiConnect();
             LoadClaudeProfiles();
             LoadPluginVersion();
+            LoadSpeech();
 
             // Source control accounts manager is only available when its service is injected.
             ManageSourceControlAccountsButton.IsEnabled = _sourceControlAccountService != null;
@@ -438,6 +443,7 @@ namespace MultiTerminal.Dialogs
                     _ => ""
                 });
 
+                SaveSpeech();
                 SaveMultiConnect();
 
                 if (_claudeProfilesToSave != null)
