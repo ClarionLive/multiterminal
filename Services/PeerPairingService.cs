@@ -44,7 +44,7 @@ namespace MultiTerminal.Services
         /// <summary>Bytes in a generated secret.</summary>
         public const int SecretLength = 32;
 
-        private static readonly Regex NameShape = new Regex("^[A-Za-z0-9_-]{1,32}$", RegexOptions.CultureInvariant);
+        private static readonly Regex NameShape = new Regex(@"\A[A-Za-z0-9_-]{1,32}\z", RegexOptions.CultureInvariant);
 
         private readonly SettingsService _settings;
         private readonly object _writeSync = new object();
@@ -168,15 +168,16 @@ namespace MultiTerminal.Services
                 var record = new PeerRecord { Name = n, BaseUrl = url };
                 if (existing >= 0)
                 {
-                    // Keep the stored spelling of the name: the secret key was written under it.
-                    if (!string.Equals(peers[existing].Name, n, StringComparison.Ordinal))
+                    // The new spelling of the name replaces the old. Settings keys are case-insensitive,
+                    // so when the two differ only in case (always, given the case-insensitive match
+                    // above) the secret key is the SAME key: removing the "old" one would delete the
+                    // secret just kept or written. Only a name that really differs moves the secret.
+                    string oldName = peers[existing].Name;
+                    if (!string.Equals(oldName, n, StringComparison.OrdinalIgnoreCase))
                     {
                         if (!hasNewSecret)
-                        {
-                            string old = _settings.GetProtected(SecretKey(peers[existing].Name));
-                            _settings.SetProtected(SecretKey(n), old);
-                        }
-                        _settings.Remove(SecretKey(peers[existing].Name));
+                            _settings.SetProtected(SecretKey(n), _settings.GetProtected(SecretKey(oldName)));
+                        _settings.Remove(SecretKey(oldName));
                     }
                     peers[existing] = record;
                 }

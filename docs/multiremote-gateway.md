@@ -130,17 +130,26 @@ Two MultiTerminal installs can be paired so agents on one can message terminals 
 
 **Off by default.** Setting `Peers.Enabled` is false until the Owner ticks *Enable cross-machine
 messages*. While off, `POST /api/peer/message` and `POST /api/peer/terminals` answer 404 and a send
-to `Name@Machine` fails with "Cross-machine messaging is off".
+to `Name@Machine` where Machine is paired fails with "Cross-machine messaging is off" (an unpaired suffix is the ordinary "Recipient terminal not found").
 
 **Pairing.** In Settings → Multi-Connect → *Paired machines* on each machine: tick Enable, check
-*This machine's name* (`Peers.MachineName`, default the computer name; `^[A-Za-z0-9_-]{1,32}$`),
+*This machine's name* (`Peers.MachineName`, default the computer name; `\A[A-Za-z0-9_-]{1,32}\z`),
 then add the other machine with its name, its gateway address, and a shared secret. Generate the
 secret on one machine (32 random bytes, base64), copy it, and paste it into the other machine's
-entry. **Test** calls the other machine's signed terminal list and reports how many answered.
+entry. **Test** calls the other machine's signed terminal list and reports how many answered. It
+uses the values currently in the dialog, before OK: the selected row's address, the secret just
+entered for that row (or the stored one), and the name typed in *This machine's name*. The OTHER
+machine answers from its saved settings, so click OK there first.
 
 **Reachability.** Each machine must reach the other's gateway. The gateway is loopback-only, so
 publish it the same way as for the phone, e.g. `tailscale serve` (see Setup above), and use the
-other machine's `https://<host>.ts.net` address. A LAN option with TLS is planned.
+other machine's `https://<host>.ts.net` address. **Use an https address.** `tailscale serve` gives
+you one. Over plain `http` the signature stops tampering and replay, but the message text travels
+in clear; that stays so until the planned LAN option with TLS.
+
+**Terminal names.** Only terminals whose names are 1 to 64 letters, digits, spaces, `_`, `.` or
+`-` cross machines. Any other terminal is left out of the list a paired machine gets, cannot be
+addressed from another machine, and cannot send to one.
 
 **What arrives.** A message is delivered as an ordinary agent message from `Name@Machine`, through
 the same queue, injection and history path as a local message (`MessageBroker.DeliverFromPeer`). It
@@ -149,14 +158,17 @@ this machine lists, by plain name; it is not copied to the phone, starts no agen
 tasks. The terminal list a paired machine gets is names only.
 
 **Protocol.** `PeerClient` posts JSON to `{baseUrl}/api/peer/message`
-(`{v:1, fromMachine, fromTerminal, to, message, priority, ts, nonce}`) or
-`{baseUrl}/api/peer/terminals` (`{v:1, fromMachine, ts, nonce}`), with
+(`{v:1, kind:"message", fromMachine, fromTerminal, to, message, priority, ts, nonce}`) or
+`{baseUrl}/api/peer/terminals` (`{v:1, kind:"terminals", fromMachine, ts, nonce}`), with
 `X-MT-Peer-Signature: v1=<lowercase hex HMAC-SHA256(secret, exact body bytes)>`. 5 s timeout, no
 redirects, only to stored addresses. The receiver (`GatewayPeerEndpoints` →
 `PeerInboundProcessor`) checks, in order: enabled (404), body ≤ 64 KB (413), JSON (400), `v` = 1
-(400), known `fromMachine` (401), signature (401), `ts` within ±300 s (401), nonce not seen in the
-last 600 s (401). All 401s share one body; rejections are logged with the reason and machine name
-only. These two exact paths are on `SessionAuthMiddleware.PublicPaths`; nothing under them is.
+(400), known `fromMachine` (401), signature (401), `kind` matches the route (401; the nonce is not
+used up), `ts` within ±300 s (401), nonce not seen in the last 600 s (401). All 401s share one
+body; rejections are logged with the reason and machine name only. The nonce cache lives for the
+process, so it survives a gateway restart but not an app restart; after one, the ±300 s window is
+what bounds replay. Responses from a paired machine are read up to 256 KB; a bigger one is a
+failure. `list_terminals` reuses the remote listing for 5 s. These two exact paths are on `SessionAuthMiddleware.PublicPaths`; nothing under them is.
 
 **Storage.** `Peers.List` in settings.txt holds names and addresses only. Each secret is
 `Peers.Secret.<name>`, DPAPI-protected (CurrentUser) like the other Multi-Connect secrets, and is

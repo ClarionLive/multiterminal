@@ -415,7 +415,7 @@ namespace MultiTerminal.MCPServer.Services
         public PeerPairingService PeerPairing { get; set; } = new PeerPairingService(SettingsService.Default);
 
         /// <summary>Sends signed requests to paired machines. Settable so tests can use a fake.</summary>
-        public IPeerClient PeerClient { get; set; } = new PeerClient();
+        public IPeerClient PeerMessenger { get; set; } = new PeerClient();
 
         /// <summary>
         /// Task database for accessing profile and task data.
@@ -4218,7 +4218,7 @@ namespace MultiTerminal.MCPServer.Services
         }
 
         /// <summary>
-        /// Sends to <c>terminal@Machine</c> through <see cref="PeerClient"/> when Machine is a paired
+        /// Sends to <c>terminal@Machine</c> through <see cref="PeerMessenger"/> when Machine is a paired
         /// machine. Returns null when the suffix is not a paired machine, so the caller carries on with
         /// the local lookup.
         /// </summary>
@@ -4233,6 +4233,13 @@ namespace MultiTerminal.MCPServer.Services
             var pairing = PeerPairing;
             if (pairing == null)
                 return null;
+
+            // Paired machine first: a suffix that names no paired machine is the ordinary local
+            // "Recipient terminal not found", whether cross-machine messaging is on or off.
+            var peer = pairing.FindPeer(machine);
+            if (peer == null)
+                return null;
+
             if (!pairing.IsEnabled)
             {
                 return new SendResult
@@ -4241,10 +4248,6 @@ namespace MultiTerminal.MCPServer.Services
                     Error = $"Cross-machine messaging is off, so {to} cannot be reached. Turn it on in Settings > Multi-Connect > Paired machines."
                 };
             }
-
-            var peer = pairing.FindPeer(machine);
-            if (peer == null)
-                return null;
 
             if (string.IsNullOrWhiteSpace(terminal))
                 return new SendResult { Success = false, Error = $"No terminal name before '@' in {to}" };
@@ -4257,7 +4260,7 @@ namespace MultiTerminal.MCPServer.Services
                 };
             }
 
-            var client = PeerClient;
+            var client = PeerMessenger;
             if (client == null)
                 return new SendResult { Success = false, Error = "Cross-machine messaging is not available" };
 
@@ -4283,17 +4286,58 @@ namespace MultiTerminal.MCPServer.Services
             };
         }
 
+        /// <summary>How long a remote terminal listing is reused before paired machines are asked again.</summary>
+        internal static readonly TimeSpan RemoteListingCacheFor = TimeSpan.FromSeconds(5);
+
+        private readonly object _remoteListingSync = new object();
+        private Task<PeerTerminalListing> _remoteListingTask;
+        private DateTimeOffset _remoteListingDoneAt;
+
+        /// <summary>Test seam (InternalsVisibleTo): the clock the remote listing cache reads.</summary>
+        internal Func<DateTimeOffset> RemoteListingClock { get; set; } = () => DateTimeOffset.UtcNow;
+
         /// <summary>
         /// The terminals every paired machine lists, fetched in parallel, each limited to
         /// <paramref name="timeout"/>. Empty when cross-machine messaging is off.
         /// </summary>
-        public async Task<PeerTerminalListing> GetRemoteTerminalsAsync(TimeSpan timeout)
+        /// <remarks>
+        /// Each fetch sends one signed request per paired machine, so a listing is reused for
+        /// <see cref="RemoteListingCacheFor"/> after it completes, and callers that arrive while a
+        /// fetch is in flight share it. The cache ignores <paramref name="timeout"/>: the one caller
+        /// (list_terminals with includeRemote) always passes the same value.
+        /// </remarks>
+        public Task<PeerTerminalListing> GetRemoteTerminalsAsync(TimeSpan timeout)
         {
             var pairing = PeerPairing;
-            var client = PeerClient;
+            var client = PeerMessenger;
             if (pairing == null || client == null || !pairing.IsEnabled)
-                return new PeerTerminalListing();
+                return Task.FromResult(new PeerTerminalListing());
 
+            lock (_remoteListingSync)
+            {
+                var cached = _remoteListingTask;
+                if (cached != null &&
+                    (!cached.IsCompleted ||
+                     (cached.IsCompletedSuccessfully && RemoteListingClock() - _remoteListingDoneAt < RemoteListingCacheFor)))
+                {
+                    return cached;
+                }
+
+                _remoteListingTask = FetchRemoteTerminalsAsync(pairing, client, timeout);
+                return _remoteListingTask;
+            }
+        }
+
+        private async Task<PeerTerminalListing> FetchRemoteTerminalsAsync(PeerPairingService pairing, IPeerClient client, TimeSpan timeout)
+        {
+            var listing = await FetchRemoteTerminalsUncachedAsync(pairing, client, timeout).ConfigureAwait(false);
+            lock (_remoteListingSync)
+                _remoteListingDoneAt = RemoteListingClock();
+            return listing;
+        }
+
+        private async Task<PeerTerminalListing> FetchRemoteTerminalsUncachedAsync(PeerPairingService pairing, IPeerClient client, TimeSpan timeout)
+        {
             string me = pairing.MachineName;
             var peers = pairing.GetPeers();
             var outcomes = await Task.WhenAll(peers.Select(async p =>

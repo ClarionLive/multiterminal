@@ -87,6 +87,46 @@ namespace MultiTerminal.Tests
             Assert.Throws<ArgumentException>(() => NewService().SavePeer(name, "https://x.example", PeerPairingService.GenerateSecret()));
         }
 
+        // .NET's '$' also matches before a final "\n"; the name pattern must use \z so "x\n" fails.
+        [Theory]
+        [InlineData("x\n")]
+        [InlineData("x\r\n")]
+        [InlineData("\nx")]
+        [InlineData("x\u2028")]
+        public void Peer_machine_names_with_line_breaks_are_refused(string name)
+        {
+            Assert.False(PeerPairingService.IsValidName(name));
+
+            var svc = NewService();
+            svc.SavePeer("x", "https://x.example", PeerPairingService.GenerateSecret());
+            Assert.Null(svc.FindPeer(name));
+            Assert.Null(svc.GetSecret(name));
+        }
+
+        [Fact]
+        public void Peer_rename_that_only_changes_case_keeps_the_secret()
+        {
+            var svc = NewService();
+            string secret = PeerPairingService.GenerateSecret();
+            svc.SavePeer("LAPTOP", "https://a.example", secret);
+            svc.SavePeer("Laptop", "https://a.example", null);
+
+            Assert.Equal("Laptop", Assert.Single(svc.GetPeers()).Name);
+            Assert.Equal(Convert.FromBase64String(secret), svc.GetSecret("Laptop"));
+            Assert.Equal(Convert.FromBase64String(secret), NewService().GetSecret("laptop"));
+        }
+
+        [Fact]
+        public void Peer_rename_that_only_changes_case_with_a_new_secret_keeps_the_new_secret()
+        {
+            var svc = NewService();
+            svc.SavePeer("LAPTOP", "https://a.example", PeerPairingService.GenerateSecret());
+            string replacement = PeerPairingService.GenerateSecret();
+            svc.SavePeer("laptop", "https://a.example", replacement);
+
+            Assert.Equal(Convert.FromBase64String(replacement), NewService().GetSecret("LAPTOP"));
+        }
+
         [Theory]
         [InlineData("ftp://x.example")]
         [InlineData("x.example")]

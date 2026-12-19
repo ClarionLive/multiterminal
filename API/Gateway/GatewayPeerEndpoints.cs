@@ -1,7 +1,9 @@
 using System;
 using System.Linq;
+using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using MultiTerminal.MCPServer.Services;
 using MultiTerminal.Services;
 
@@ -16,24 +18,25 @@ namespace MultiTerminal.API.Gateway
     /// </summary>
     public static class GatewayPeerEndpoints
     {
-        public const string MessagePath = "/api/peer/message";
-        public const string TerminalsPath = "/api/peer/terminals";
-
-        // Process lifetime, not host lifetime: a gateway restart (Multi-Connect OK) must not forget
-        // the nonces already seen, or every request from the last ten minutes could be replayed.
+        // Static, so it outlives one gateway host: a gateway restart (Multi-Connect OK) keeps the
+        // nonces already seen. It does NOT survive a process restart; what bounds replay after one
+        // is the 300 s timestamp window (PeerSigning.MaxClockSkewSeconds), so a captured request can
+        // only be replayed into a restarted process while its timestamp is still inside that window.
         private static readonly PeerReplayCache Replay = new PeerReplayCache();
 
         public static void MapMultiRemotePeerEndpoints(this WebApplication app)
         {
-            app.MapPost(MessagePath, (HttpContext context, MessageBroker broker) => HandleAsync(context, broker, PeerInboundKind.Message));
-            app.MapPost(TerminalsPath, (HttpContext context, MessageBroker broker) => HandleAsync(context, broker, PeerInboundKind.Terminals));
-        }
-
-        private static async System.Threading.Tasks.Task<IResult> HandleAsync(HttpContext context, MessageBroker broker, PeerInboundKind kind)
-        {
+            // One processor for the host's lifetime: the broker is a singleton, its pairing service
+            // reads settings on every call (so on/off and pairing changes apply at once), and the
+            // replay cache is shared above.
+            var broker = app.Services.GetRequiredService<MessageBroker>();
             var pairing = broker.PeerPairing;
             if (pairing == null)
-                return Results.Json(new { error = "Not found" }, statusCode: StatusCodes.Status404NotFound);
+            {
+                app.MapPost(PeerSigning.MessagePath, NotFound);
+                app.MapPost(PeerSigning.TerminalsPath, NotFound);
+                return;
+            }
 
             var processor = new PeerInboundProcessor(
                 pairing,
@@ -43,12 +46,20 @@ namespace MultiTerminal.API.Gateway
                 () => broker.GetTerminals().Select(t => t.Name),
                 reason => broker.DebugLogService?.Warning("PeerGateway", reason));
 
+            app.MapPost(PeerSigning.MessagePath, (HttpRequest request) => HandleAsync(request, processor, PeerInboundKind.Message));
+            app.MapPost(PeerSigning.TerminalsPath, (HttpRequest request) => HandleAsync(request, processor, PeerInboundKind.Terminals));
+        }
+
+        private static IResult NotFound() => Results.Json(new { error = "Not found" }, statusCode: StatusCodes.Status404NotFound);
+
+        private static async Task<IResult> HandleAsync(HttpRequest request, PeerInboundProcessor processor, PeerInboundKind kind)
+        {
             var result = await processor.ProcessAsync(
                 kind,
-                context.Request.Body,
-                context.Request.ContentLength,
-                context.Request.Headers[PeerSigning.SignatureHeader].FirstOrDefault(),
-                context.RequestAborted).ConfigureAwait(false);
+                request.Body,
+                request.ContentLength,
+                request.Headers[PeerSigning.SignatureHeader].FirstOrDefault(),
+                request.HttpContext.RequestAborted).ConfigureAwait(false);
 
             return Results.Json(result.Body, statusCode: result.StatusCode);
         }

@@ -24,10 +24,25 @@ namespace MultiTerminal.Services
         public const string SignatureHeader = "X-MT-Peer-Signature";
         public const string SignatureScheme = "v1=";
 
+        /// <summary>The gateway route a paired machine posts messages to.</summary>
+        public const string MessagePath = "/api/peer/message";
+
+        /// <summary>The gateway route a paired machine asks for the terminal list on.</summary>
+        public const string TerminalsPath = "/api/peer/terminals";
+
+        /// <summary>
+        /// The signed <c>kind</c> of a <see cref="MessagePath"/> body. Each body names the route it
+        /// was signed for, so a captured body cannot be replayed against the other route.
+        /// </summary>
+        public const string MessageKind = "message";
+
+        /// <summary>The signed <c>kind</c> of a <see cref="TerminalsPath"/> body.</summary>
+        public const string TerminalsKind = "terminals";
+
         /// <summary>How far a request's <c>ts</c> may be from this machine's clock, either way.</summary>
         public const long MaxClockSkewSeconds = 300;
 
-        private static readonly Regex NonceShape = new Regex("^[0-9a-fA-F]{16,128}$", RegexOptions.CultureInvariant);
+        private static readonly Regex NonceShape = new Regex(@"\A[0-9a-fA-F]{16,128}\z", RegexOptions.CultureInvariant);
 
         /// <summary>Returns the header value (<c>v1=&lt;hex&gt;</c>) for <paramref name="body"/>.</summary>
         public static string ComputeSignature(byte[] secret, byte[] body)

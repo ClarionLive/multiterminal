@@ -47,7 +47,7 @@ namespace MultiTerminal.Tests
                         ? new SendResult { Success = true, Delivered = true, MessageId = "42" }
                         : new SendResult { Success = false, Error = "Recipient terminal not found: " + to });
                 },
-                () => new[] { "Alice", "Bob" },
+                () => new[] { "Alice", "Bob", "Odd<name>", "Line\n" },
                 _log.Add);
         }
 
@@ -190,6 +190,48 @@ namespace MultiTerminal.Tests
             var result = await Send(PeerInboundKind.Message, MessageBody(fromTerminal: fromTerminal));
             Assert.Equal(400, result.StatusCode);
             Assert.Empty(_delivered);
+        }
+
+        // .NET's '$' also matches before a final "\n"; the name pattern must use \z so "x\n" fails.
+        [Theory]
+        [InlineData("x\n")]
+        [InlineData("x\r\n")]
+        [InlineData("\nx")]
+        [InlineData("x\u2028")]
+        public async Task Peer_terminal_names_with_line_breaks_are_refused(string fromTerminal)
+        {
+            Assert.False(PeerInboundProcessor.IsValidTerminalName(fromTerminal));
+
+            var result = await Send(PeerInboundKind.Message, MessageBody(fromTerminal: fromTerminal));
+            Assert.Equal(400, result.StatusCode);
+            Assert.Empty(_delivered);
+        }
+
+        [Fact]
+        public async Task Peer_body_signed_for_one_route_is_refused_on_the_other_without_using_its_nonce()
+        {
+            var terminalsBody = PeerClient.BuildTerminalsBody("LAPTOP", Now.ToUnixTimeSeconds(), PeerSigning.NewNonce());
+            var unauthorized = await Send(PeerInboundKind.Message, Encoding.UTF8.GetBytes("{\"v\":1,\"fromMachine\":\"LAPTOP\"}"), "v1=" + new string('0', 64));
+
+            var wrongRoute = await Send(PeerInboundKind.Message, terminalsBody);
+            Assert.Equal(401, wrongRoute.StatusCode);
+            Assert.Equal(JsonSerializer.Serialize(unauthorized.Body), JsonSerializer.Serialize(wrongRoute.Body));
+            Assert.Empty(_delivered);
+
+            // The nonce was not recorded: the same signed body still works on its own route.
+            Assert.Equal(200, (await Send(PeerInboundKind.Terminals, terminalsBody)).StatusCode);
+
+            // And the other way round.
+            var messageBody = MessageBody();
+            Assert.Equal(401, (await Send(PeerInboundKind.Terminals, messageBody)).StatusCode);
+            Assert.Equal(200, (await Send(PeerInboundKind.Message, messageBody)).StatusCode);
+        }
+
+        [Fact]
+        public async Task Peer_body_without_kind_is_refused()
+        {
+            var body = Encoding.UTF8.GetBytes($"{{\"v\":1,\"fromMachine\":\"LAPTOP\",\"ts\":{Now.ToUnixTimeSeconds()},\"nonce\":\"{PeerSigning.NewNonce()}\"}}");
+            Assert.Equal(401, (await Send(PeerInboundKind.Terminals, body)).StatusCode);
         }
 
         [Fact]

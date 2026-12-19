@@ -58,7 +58,7 @@ namespace MultiTerminal.Tests
 
         private MessageBroker NewBroker(List<string> pushes = null)
         {
-            var broker = new MessageBroker { PeerPairing = _pairing, PeerClient = _client };
+            var broker = new MessageBroker { PeerPairing = _pairing, PeerMessenger = _client };
             broker.MessagePushForwarder = (from, _) =>
             {
                 pushes?.Add(from);
@@ -126,6 +126,56 @@ namespace MultiTerminal.Tests
             Assert.False(result.Success);
             Assert.Contains("Cross-machine messaging is off", result.Error, StringComparison.Ordinal);
             Assert.Empty(_client.Sent);
+        }
+
+        [Fact]
+        public async Task Peer_disabled_with_an_unpaired_suffix_is_the_local_not_found()
+        {
+            _pairing.SetEnabled(false);
+            using var broker = NewBroker();
+            var from = broker.RegisterTerminal("Alice", docId: "DA");
+
+            var result = await broker.SendMessage(from.TerminalId, "Bob@NOWHERE", "hi");
+
+            Assert.False(result.Success);
+            Assert.Equal("Recipient terminal not found: Bob@NOWHERE", result.Error);
+            Assert.Empty(_client.Sent);
+        }
+
+        [Fact]
+        public async Task Peer_remote_terminals_are_reused_for_five_seconds()
+        {
+            _client.Terminals["LAPTOP"] = new PeerTerminalsOutcome { Ok = true, Names = new[] { "Bob" } };
+            using var broker = NewBroker();
+            var now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_000);
+            broker.RemoteListingClock = () => now;
+
+            var first = await broker.GetRemoteTerminalsAsync(TimeSpan.FromSeconds(2));
+            now = now.AddSeconds(4.9);
+            var second = await broker.GetRemoteTerminalsAsync(TimeSpan.FromSeconds(2));
+            Assert.Single(_client.ListedFrom);
+            Assert.Same(first, second);
+
+            now = now.AddSeconds(0.2);
+            await broker.GetRemoteTerminalsAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(2, _client.ListedFrom.Count);
+        }
+
+        [Fact]
+        public async Task Peer_concurrent_remote_terminal_calls_share_one_fetch()
+        {
+            var gate = new TaskCompletionSource<PeerTerminalsOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _client.TerminalsGate = gate.Task;
+            using var broker = NewBroker();
+
+            var a = broker.GetRemoteTerminalsAsync(TimeSpan.FromSeconds(2));
+            var b = broker.GetRemoteTerminalsAsync(TimeSpan.FromSeconds(2));
+            gate.SetResult(new PeerTerminalsOutcome { Ok = true, Names = new[] { "Bob" } });
+            var results = await Task.WhenAll(a, b);
+
+            Assert.Single(_client.ListedFrom);
+            Assert.Same(results[0], results[1]);
+            Assert.Equal("Bob@LAPTOP", Assert.Single(results[0].Remote).Name);
         }
 
         [Fact]
@@ -231,6 +281,9 @@ namespace MultiTerminal.Tests
 
             public List<string> ListedFrom { get; } = new();
 
+            /// <summary>When set, every terminal listing waits for and returns this task's result.</summary>
+            public Task<PeerTerminalsOutcome> TerminalsGate { get; set; }
+
             public Task<PeerSendOutcome> SendMessageAsync(PeerRecord peer, byte[] secret, PeerOutgoingMessage message, CancellationToken cancellationToken = default)
             {
                 Sent.Add((peer, secret, message));
@@ -240,6 +293,8 @@ namespace MultiTerminal.Tests
             public Task<PeerTerminalsOutcome> GetTerminalsAsync(PeerRecord peer, byte[] secret, string fromMachine, TimeSpan timeout, CancellationToken cancellationToken = default)
             {
                 lock (ListedFrom) ListedFrom.Add(fromMachine);
+                if (TerminalsGate != null)
+                    return TerminalsGate;
                 return Task.FromResult(Terminals.TryGetValue(peer.Name, out var o) ? o : new PeerTerminalsOutcome { Error = "none" });
             }
         }

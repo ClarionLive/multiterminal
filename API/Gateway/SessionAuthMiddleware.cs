@@ -28,8 +28,8 @@ namespace MultiTerminal.API.Gateway
 
             // GH #108: paired machines have no phone session. Each request is authenticated by its
             // HMAC signature, timestamp and nonce instead (GatewayPeerEndpoints). Exact paths only.
-            GatewayPeerEndpoints.MessagePath,
-            GatewayPeerEndpoints.TerminalsPath,
+            MultiTerminal.Services.PeerSigning.MessagePath,
+            MultiTerminal.Services.PeerSigning.TerminalsPath,
         };
 
         public SessionAuthMiddleware(RequestDelegate next)

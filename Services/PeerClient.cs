@@ -97,13 +97,12 @@ namespace MultiTerminal.Services
     /// </remarks>
     public sealed class PeerClient : IPeerClient
     {
-        public const string MessagePath = "/api/peer/message";
-        public const string TerminalsPath = "/api/peer/terminals";
+        /// <summary>Largest response body read from a paired machine, in bytes; a bigger one is a failure.</summary>
+        public const int MaxResponseBytes = 256 * 1024;
 
-        private static readonly HttpClient Http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
-        {
-            Timeout = TimeSpan.FromSeconds(5),
-        };
+        private static readonly HttpClient Http = CreateHttpClient(new SocketsHttpHandler { AllowAutoRedirect = false });
+
+        private readonly HttpClient _http;
 
         private readonly Func<DateTimeOffset> _clock;
 
@@ -113,30 +112,38 @@ namespace MultiTerminal.Services
         }
 
         public PeerClient(Func<DateTimeOffset> clock)
+            : this(clock, null)
         {
-            _clock = clock ?? throw new ArgumentNullException(nameof(clock));
         }
 
-        /// <summary>The exact bytes sent for a message: <c>{v, fromMachine, fromTerminal, to, message, priority, ts, nonce}</c>.</summary>
+        /// <summary>Test seam: <paramref name="handler"/> replaces the network; null uses the shared client.</summary>
+        internal PeerClient(Func<DateTimeOffset> clock, HttpMessageHandler handler)
+        {
+            _clock = clock ?? throw new ArgumentNullException(nameof(clock));
+            _http = handler == null ? Http : CreateHttpClient(handler);
+        }
+
+        /// <summary>The exact bytes sent for a message: <c>{v, kind: "message", fromMachine, fromTerminal, to, message, priority, ts, nonce}</c>.</summary>
         public static byte[] BuildMessageBody(PeerOutgoingMessage message, long ts, string nonce)
         {
             ArgumentNullException.ThrowIfNull(message);
             return JsonSerializer.SerializeToUtf8Bytes(new
             {
                 v = 1,
+                kind = PeerSigning.MessageKind,
                 fromMachine = message.FromMachine,
                 fromTerminal = message.FromTerminal,
                 to = message.To,
                 message = message.Message,
-                priority = message.Priority ?? "normal",
+                priority = message.Priority ?? MessageQueueDatabase.MessagePriority.Normal,
                 ts,
                 nonce,
             });
         }
 
-        /// <summary>The exact bytes sent to ask for terminals: <c>{v, fromMachine, ts, nonce}</c>.</summary>
+        /// <summary>The exact bytes sent to ask for terminals: <c>{v, kind: "terminals", fromMachine, ts, nonce}</c>.</summary>
         public static byte[] BuildTerminalsBody(string fromMachine, long ts, string nonce) =>
-            JsonSerializer.SerializeToUtf8Bytes(new { v = 1, fromMachine, ts, nonce });
+            JsonSerializer.SerializeToUtf8Bytes(new { v = 1, kind = PeerSigning.TerminalsKind, fromMachine, ts, nonce });
 
         public async Task<PeerSendOutcome> SendMessageAsync(PeerRecord peer, byte[] secret, PeerOutgoingMessage message, CancellationToken cancellationToken = default)
         {
@@ -148,16 +155,20 @@ namespace MultiTerminal.Services
             byte[] body = BuildMessageBody(message, _clock().ToUnixTimeSeconds(), PeerSigning.NewNonce());
             try
             {
-                using var response = await PostAsync(peer, MessagePath, secret, body, cancellationToken).ConfigureAwait(false);
+                using var response = await PostAsync(peer, PeerSigning.MessagePath, secret, body, cancellationToken).ConfigureAwait(false);
                 int status = (int)response.StatusCode;
                 if (!response.IsSuccessStatusCode)
                     return new PeerSendOutcome { StatusCode = status, Error = DescribeFailure(peer.Name, response.StatusCode, message.To) };
+
+                byte[] responseBody = await ReadCappedAsync(response, cancellationToken).ConfigureAwait(false);
+                if (responseBody == null)
+                    return new PeerSendOutcome { StatusCode = status, Error = TooLarge(peer.Name) };
 
                 bool delivered = false;
                 string id = null;
                 try
                 {
-                    using var doc = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false));
+                    using var doc = JsonDocument.Parse(responseBody);
                     if (doc.RootElement.ValueKind == JsonValueKind.Object)
                     {
                         if (doc.RootElement.TryGetProperty("delivered", out var d) && d.ValueKind == JsonValueKind.True)
@@ -190,12 +201,16 @@ namespace MultiTerminal.Services
             cts.CancelAfter(timeout);
             try
             {
-                using var response = await PostAsync(peer, TerminalsPath, secret, body, cts.Token).ConfigureAwait(false);
+                using var response = await PostAsync(peer, PeerSigning.TerminalsPath, secret, body, cts.Token).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                     return new PeerTerminalsOutcome { StatusCode = (int)response.StatusCode, Error = DescribeFailure(peer.Name, response.StatusCode, null) };
 
+                byte[] responseBody = await ReadCappedAsync(response, cts.Token).ConfigureAwait(false);
+                if (responseBody == null)
+                    return new PeerTerminalsOutcome { StatusCode = (int)response.StatusCode, Error = TooLarge(peer.Name) };
+
                 var names = new List<string>();
-                using var doc = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(cts.Token).ConfigureAwait(false));
+                using var doc = JsonDocument.Parse(responseBody);
                 if (doc.RootElement.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var row in doc.RootElement.EnumerateArray())
@@ -220,7 +235,7 @@ namespace MultiTerminal.Services
             }
         }
 
-        private static async Task<HttpResponseMessage> PostAsync(PeerRecord peer, string path, byte[] secret, byte[] body, CancellationToken cancellationToken)
+        private async Task<HttpResponseMessage> PostAsync(PeerRecord peer, string path, byte[] secret, byte[] body, CancellationToken cancellationToken)
         {
             var uri = new Uri(PeerPairingService.NormalizeBaseUrl(peer.BaseUrl) + path, UriKind.Absolute);
             using var request = new HttpRequestMessage(HttpMethod.Post, uri);
@@ -228,8 +243,41 @@ namespace MultiTerminal.Services
             content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
             request.Content = content;
             request.Headers.TryAddWithoutValidation(PeerSigning.SignatureHeader, PeerSigning.ComputeSignature(secret, body));
-            return await Http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+
+            // Headers only: the body is read by ReadCappedAsync, so a paired machine (or whatever
+            // answers at its address) cannot make this process buffer an unbounded response.
+            return await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         }
+
+        private static HttpClient CreateHttpClient(HttpMessageHandler handler) => new HttpClient(handler)
+        {
+            Timeout = TimeSpan.FromSeconds(5),
+            MaxResponseContentBufferSize = MaxResponseBytes,
+        };
+
+        /// <summary>The response body, or null when it is longer than <see cref="MaxResponseBytes"/>.</summary>
+        private static async Task<byte[]> ReadCappedAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+        {
+            if (response.Content.Headers.ContentLength > MaxResponseBytes)
+                return null;
+
+            using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            using var buffer = new System.IO.MemoryStream();
+            byte[] chunk = new byte[8192];
+            while (true)
+            {
+                int read = await stream.ReadAsync(chunk.AsMemory(0, chunk.Length), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                    break;
+                if (buffer.Length + read > MaxResponseBytes)
+                    return null;
+                buffer.Write(chunk, 0, read);
+            }
+            return buffer.ToArray();
+        }
+
+        private static string TooLarge(string machine) =>
+            $"Paired machine {machine} sent a response larger than {MaxResponseBytes / 1024} KB; it was not read";
 
         private static string DescribeFailure(string machine, HttpStatusCode status, string recipient) => status switch
         {

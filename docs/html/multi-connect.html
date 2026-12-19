@@ -205,19 +205,20 @@
 
         <h2 id="paired-machines">10. Paired machines (cross-machine messages)</h2>
         <p>Two MultiTerminal installs can be <strong>paired</strong> so agents on one can message terminals on the other. An agent sends to <code>Name@Machine</code> (for example <code>send_message</code> to <code>Bob@LAPTOP</code>), and <code>list_terminals</code> shows the other machine's terminals as <code>Bob@LAPTOP (remote)</code>, or <code>LAPTOP: unreachable</code> when it does not answer within 2 seconds.</p>
-        <p><strong>Off by default.</strong> Until you tick <em>Enable cross-machine messages</em>, both peer routes answer <code>404</code> and a send to <code>Name@Machine</code> fails with &ldquo;Cross-machine messaging is off&rdquo;.</p>
+        <p><strong>Off by default.</strong> Until you tick <em>Enable cross-machine messages</em>, both peer routes answer <code>404</code> and a send to <code>Name@Machine</code> for a paired machine fails with &ldquo;Cross-machine messaging is off&rdquo;.</p>
         <h3>How to pair</h3>
         <ol>
           <li>On both machines, open <strong>Settings &rarr; Multi-Connect &rarr; Paired machines</strong>, tick <em>Enable cross-machine messages</em>, and check <em>This machine's name</em> (letters, digits, <code>-</code> and <code>_</code>, up to 32; it defaults to the computer name).</li>
-          <li>Each machine must be able to reach the other's gateway. With Tailscale, publish the gateway with <code>tailscale serve</code> on both machines (the <a href="#quickstart">quickstart</a> does this) and use the other machine's <code>https://&lt;host&gt;.ts.net</code> address.</li>
+          <li>Each machine must be able to reach the other's gateway. With Tailscale, publish the gateway with <code>tailscale serve</code> on both machines (the <a href="#quickstart">quickstart</a> does this) and use the other machine's <code>https://&lt;host&gt;.ts.net</code> address. <strong>Use an https address</strong> (<code>tailscale serve</code> gives you one): over plain <code>http</code> the signature still stops tampering and replay, but the message text travels in clear until the planned LAN option with TLS.</li>
           <li>On machine A, enter machine B's name and address, click <strong>Generate</strong> and <strong>Copy</strong>, then <strong>Add</strong>. On machine B, add machine A with A's address and <strong>paste the same secret</strong>. Click <strong>OK</strong> on both.</li>
-          <li>Select the row and click <strong>Test</strong>: it calls the other machine's signed terminal list and shows how many terminals answered.</li>
+          <li>Select the row and click <strong>Test</strong>: it calls the other machine's signed terminal list and shows how many terminals answered. Test uses what is in the dialog now, before you click OK: the row's address, the secret you just entered for it (or the stored one), and the name in <em>This machine's name</em>. The other machine answers from its saved settings, so click OK there first.</li>
         </ol>
         <h3>What arrives, and what it can do</h3>
         <ul>
           <li>A message arrives as an ordinary <strong>agent message from <code>Name@Machine</code></strong>. It is never the Owner speaking and <strong>never counts as your approval</strong>, whatever the sending terminal is called.</li>
           <li>It is delivered only to a terminal this machine lists, addressed by its plain name. It does not go to the phone, start agents, or touch tasks.</li>
           <li>The other machine sees only the <em>names</em> of your listed terminals.</li>
+          <li>Only terminals named with letters, digits, spaces, <code>_</code>, <code>.</code> and <code>-</code> (up to 64 characters) cross machines. Any other terminal is not listed to a paired machine, cannot be addressed from one, and cannot send to one.</li>
         </ul>
         <h3>Security</h3>
         <ul>

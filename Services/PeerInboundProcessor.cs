@@ -29,8 +29,8 @@ namespace MultiTerminal.Services
     /// Everything the gateway's two peer routes do, apart from HTTP plumbing (GH #108), so each
     /// rule is testable without a live host. The order of checks is the security design and
     /// must not be rearranged: off → 404; body over 64 KB → 413; not JSON → 400; <c>v</c> not 1
-    /// → 400; unknown machine → 401; bad signature → 401; timestamp outside the window → 401;
-    /// nonce seen before → 401; then act.
+    /// → 400; unknown machine → 401; bad signature → 401; <c>kind</c> not this route's → 401;
+    /// timestamp outside the window → 401; nonce seen before → 401; then act.
     /// </summary>
     /// <remarks>
     /// <para>Every 401 has the same body, so a caller learns nothing about which check failed. The
@@ -45,7 +45,7 @@ namespace MultiTerminal.Services
         /// <summary>Largest request body accepted, in bytes.</summary>
         public const int MaxBodyBytes = 64 * 1024;
 
-        private static readonly Regex TerminalNameShape = new Regex("^[A-Za-z0-9 _.-]{1,64}$", RegexOptions.CultureInvariant);
+        private static readonly Regex TerminalNameShape = new Regex(@"\A[A-Za-z0-9 _.-]{1,64}\z", RegexOptions.CultureInvariant);
 
         private static readonly HashSet<string> Priorities = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -129,6 +129,12 @@ namespace MultiTerminal.Services
                 if (secret == null || !PeerSigning.VerifySignature(secret, raw, signatureHeader))
                     return Reject(401, "bad signature", peer.Name, Unauthorized);
 
+                // The signed body names the route it was signed for. Checked before the nonce is
+                // recorded, so a body posted to the wrong route does not use up its nonce.
+                string expectedKind = kind == PeerInboundKind.Terminals ? PeerSigning.TerminalsKind : PeerSigning.MessageKind;
+                if (!string.Equals(GetString(root, "kind"), expectedKind, StringComparison.Ordinal))
+                    return Reject(401, "body signed for another route", peer.Name, Unauthorized);
+
                 var now = _clock();
                 if (!root.TryGetProperty("ts", out var tsEl) || tsEl.ValueKind != JsonValueKind.Number ||
                     !tsEl.TryGetInt64(out long ts) || !PeerSigning.IsWithinWindow(ts, now))
@@ -147,7 +153,7 @@ namespace MultiTerminal.Services
         private PeerInboundResult ListTerminals()
         {
             var rows = _localTerminalNames()
-                .Where(n => !string.IsNullOrEmpty(n))
+                .Where(IsValidTerminalName) // a name the other side could not address is not sent at all
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .Select(n => new { name = n })
                 .ToList();
