@@ -417,13 +417,20 @@ function capCompactCommand(focus) {
   return { text, trimmed: true, focusBytes };
 }
 
-// Format terminal list for display
-function formatTerminals(terminals) {
-  if (!terminals || terminals.length === 0) {
+// Format terminal list for display. Accepts the bare array GET /api/messaging/terminals has always
+// returned, or the `?includeRemote=true` shape { terminals, remote, unreachable } (GH #108), where
+// `remote` rows are terminals on paired machines addressed as Name@Machine and `unreachable` names
+// paired machines that did not answer.
+function formatTerminals(data) {
+  const terminals = Array.isArray(data) ? data : (data?.terminals || []);
+  const remote = Array.isArray(data) ? [] : (data?.remote || []);
+  const unreachable = Array.isArray(data) ? [] : (data?.unreachable || []);
+
+  if (terminals.length === 0 && remote.length === 0 && unreachable.length === 0) {
     return "No active terminals found.";
   }
 
-  let output = "Active Terminals:\n";
+  let output = terminals.length === 0 ? "Active Terminals: none on this machine\n" : "Active Terminals:\n";
   terminals.forEach(t => {
     const lastActive = new Date(t.lastActiveAt);
     const now = new Date();
@@ -468,6 +475,16 @@ function formatTerminals(terminals) {
     output += `• ${t.name} (${t.id.substring(0, 8)}) - Last active ${timeStr} — ${channel}\n`;
     if (health) output += `${health}\n`;
   });
+
+  if (remote.length > 0 || unreachable.length > 0) {
+    output += "\nPaired machines (send_message to Name@Machine):\n";
+    remote.forEach(r => {
+      output += `• ${r.name} (remote)\n`;
+    });
+    unreachable.forEach(m => {
+      output += `• ${m}: unreachable\n`;
+    });
+  }
 
   return output.trim();
 }
@@ -815,7 +832,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             to: {
               type: "string",
-              description: "Recipient terminal name",
+              description: "Recipient terminal name. For a terminal on a paired machine, use Name@Machine as list_terminals shows it.",
             },
             message: {
               type: "string",
@@ -3296,7 +3313,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       }
 
       case "list_terminals": {
-        const terminals = await apiCall("/api/messaging/terminals");
+        // includeRemote adds terminals on paired machines (GH #108). An older MT ignores the
+        // query and returns the bare array, which formatTerminals also accepts.
+        const terminals = await apiCall("/api/messaging/terminals?includeRemote=true");
         return {
           content: [
             {

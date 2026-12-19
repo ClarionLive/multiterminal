@@ -120,3 +120,48 @@ If the gateway hasn't published its config yet (still starting, disabled, or fai
 forwarder falls back to the `:5100` default with an **empty** secret — so a push fired in that
 window reports `gateway-unreachable` or `gateway-error:403`. That's expected during startup; retry
 after the gateway is up rather than hammering the 100/min rate limiter.
+
+## Paired machines (cross-machine messages)
+
+Two MultiTerminal installs can be paired so agents on one can message terminals on the other
+(GH #108). An agent sends to `Name@Machine` (e.g. `send_message` to `Bob@LAPTOP`), and
+`list_terminals` adds the other machine's terminals as `• Bob@LAPTOP (remote)`, or one line
+`• LAPTOP: unreachable` when that machine does not answer within 2 s.
+
+**Off by default.** Setting `Peers.Enabled` is false until the Owner ticks *Enable cross-machine
+messages*. While off, `POST /api/peer/message` and `POST /api/peer/terminals` answer 404 and a send
+to `Name@Machine` fails with "Cross-machine messaging is off".
+
+**Pairing.** In Settings → Multi-Connect → *Paired machines* on each machine: tick Enable, check
+*This machine's name* (`Peers.MachineName`, default the computer name; `^[A-Za-z0-9_-]{1,32}$`),
+then add the other machine with its name, its gateway address, and a shared secret. Generate the
+secret on one machine (32 random bytes, base64), copy it, and paste it into the other machine's
+entry. **Test** calls the other machine's signed terminal list and reports how many answered.
+
+**Reachability.** Each machine must reach the other's gateway. The gateway is loopback-only, so
+publish it the same way as for the phone, e.g. `tailscale serve` (see Setup above), and use the
+other machine's `https://<host>.ts.net` address. A LAN option with TLS is planned.
+
+**What arrives.** A message is delivered as an ordinary agent message from `Name@Machine`, through
+the same queue, injection and history path as a local message (`MessageBroker.DeliverFromPeer`). It
+is **never the Owner speaking and never counts as the Owner's approval**. It reaches only a terminal
+this machine lists, by plain name; it is not copied to the phone, starts no agents and touches no
+tasks. The terminal list a paired machine gets is names only.
+
+**Protocol.** `PeerClient` posts JSON to `{baseUrl}/api/peer/message`
+(`{v:1, fromMachine, fromTerminal, to, message, priority, ts, nonce}`) or
+`{baseUrl}/api/peer/terminals` (`{v:1, fromMachine, ts, nonce}`), with
+`X-MT-Peer-Signature: v1=<lowercase hex HMAC-SHA256(secret, exact body bytes)>`. 5 s timeout, no
+redirects, only to stored addresses. The receiver (`GatewayPeerEndpoints` →
+`PeerInboundProcessor`) checks, in order: enabled (404), body ≤ 64 KB (413), JSON (400), `v` = 1
+(400), known `fromMachine` (401), signature (401), `ts` within ±300 s (401), nonce not seen in the
+last 600 s (401). All 401s share one body; rejections are logged with the reason and machine name
+only. These two exact paths are on `SessionAuthMiddleware.PublicPaths`; nothing under them is.
+
+**Storage.** `Peers.List` in settings.txt holds names and addresses only. Each secret is
+`Peers.Secret.<name>`, DPAPI-protected (CurrentUser) like the other Multi-Connect secrets, and is
+never returned by any endpoint.
+
+`GET /api/messaging/terminals` on `:5050` is unchanged; `?includeRemote=true` returns
+`{ terminals, remote, unreachable }` instead (the MCP `list_terminals` tool uses it). The phone's
+own `/api/terminals` shows local terminals only.

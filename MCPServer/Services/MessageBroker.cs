@@ -409,6 +409,15 @@ namespace MultiTerminal.MCPServer.Services
         public ActivityService ActivityService { get; set; }
 
         /// <summary>
+        /// Paired machines for cross-machine messages (GH #108). Settable so tests can isolate it;
+        /// off unless the Owner turns it on in Settings.
+        /// </summary>
+        public PeerPairingService PeerPairing { get; set; } = new PeerPairingService(SettingsService.Default);
+
+        /// <summary>Sends signed requests to paired machines. Settable so tests can use a fake.</summary>
+        public IPeerClient PeerClient { get; set; } = new PeerClient();
+
+        /// <summary>
         /// Task database for accessing profile and task data.
         /// Exposes database access for external services (MainForm, etc.).
         /// </summary>
@@ -4159,6 +4168,18 @@ namespace MultiTerminal.MCPServer.Services
                 };
             }
 
+            // GH #108: "Name@Machine" where Machine is a paired machine goes over the wire to that
+            // machine's gateway. Only a name with '@' that matches NO local terminal is considered, so
+            // every local name keeps its existing path. A suffix that is not a paired machine returns
+            // null here and falls through to the ordinary "Recipient terminal not found".
+            if (toTerminalIdOrName != null && toTerminalIdOrName.Contains('@', StringComparison.Ordinal) &&
+                GetTerminal(toTerminalIdOrName) == null)
+            {
+                var peerResult = await TrySendToPeerAsync(fromTerminal.Name, toTerminalIdOrName, content, priority);
+                if (peerResult != null)
+                    return peerResult;
+            }
+
             var toTerminal = GetTerminal(toTerminalIdOrName);
             if (toTerminal == null)
             {
@@ -4169,6 +4190,147 @@ namespace MultiTerminal.MCPServer.Services
                 };
             }
 
+            return await DeliverToLocalTerminalAsync(fromTerminal, fromTerminal.Name, toTerminal, content, priority);
+        }
+
+        /// <summary>
+        /// Delivers a message that arrived, signed and verified, from a paired machine (GH #108).
+        /// <paramref name="fromDisplay"/> is <c>terminal@Machine</c> and is what the recipient sees as
+        /// the sender. Uses the same queue, injection and history path as <see cref="SendMessage"/>, but
+        /// there is no local sender: no sender lookup, no sender activity update, no phone push, and
+        /// nothing touches tasks or starts agents. The recipient must be a terminal this machine
+        /// lists, addressed by name.
+        /// </summary>
+        public async Task<SendResult> DeliverFromPeer(string fromDisplay, string to, string message, string priority)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+                return new SendResult { Success = false, Error = "Message body is empty — nothing to send" };
+            if (string.IsNullOrWhiteSpace(fromDisplay) || !fromDisplay.Contains('@', StringComparison.Ordinal))
+                return new SendResult { Success = false, Error = "A message from a paired machine needs a Name@Machine sender" };
+            if (string.IsNullOrWhiteSpace(to) || to.Contains('@', StringComparison.Ordinal))
+                return new SendResult { Success = false, Error = $"Recipient terminal not found: {to}" };
+
+            var toTerminal = GetTerminals().FirstOrDefault(t => string.Equals(t.Name, to, StringComparison.OrdinalIgnoreCase));
+            if (toTerminal == null)
+                return new SendResult { Success = false, Error = $"Recipient terminal not found: {to}" };
+
+            return await DeliverToLocalTerminalAsync(null, fromDisplay, toTerminal, message, priority);
+        }
+
+        /// <summary>
+        /// Sends to <c>terminal@Machine</c> through <see cref="PeerClient"/> when Machine is a paired
+        /// machine. Returns null when the suffix is not a paired machine, so the caller carries on with
+        /// the local lookup.
+        /// </summary>
+        private async Task<SendResult> TrySendToPeerAsync(string fromName, string to, string content, string priority)
+        {
+            int at = to.LastIndexOf('@');
+            string terminal = to.Substring(0, at);
+            string machine = to.Substring(at + 1);
+            if (!PeerPairingService.IsValidName(machine))
+                return null;
+
+            var pairing = PeerPairing;
+            if (pairing == null)
+                return null;
+            if (!pairing.IsEnabled)
+            {
+                return new SendResult
+                {
+                    Success = false,
+                    Error = $"Cross-machine messaging is off, so {to} cannot be reached. Turn it on in Settings > Multi-Connect > Paired machines."
+                };
+            }
+
+            var peer = pairing.FindPeer(machine);
+            if (peer == null)
+                return null;
+
+            if (string.IsNullOrWhiteSpace(terminal))
+                return new SendResult { Success = false, Error = $"No terminal name before '@' in {to}" };
+            if (!PeerInboundProcessor.IsValidTerminalName(fromName))
+            {
+                return new SendResult
+                {
+                    Success = false,
+                    Error = $"This terminal's name '{fromName}' cannot be sent to another machine: use letters, digits, spaces, '_', '.' or '-' (up to 64)"
+                };
+            }
+
+            var client = PeerClient;
+            if (client == null)
+                return new SendResult { Success = false, Error = "Cross-machine messaging is not available" };
+
+            var outcome = await client.SendMessageAsync(peer, pairing.GetSecret(peer.Name), new PeerOutgoingMessage
+            {
+                FromMachine = pairing.MachineName,
+                FromTerminal = fromName,
+                To = terminal,
+                Message = content,
+                Priority = priority ?? MultiTerminal.Services.MessageQueueDatabase.MessagePriority.Normal,
+            });
+
+            LogInfo($"PEER MESSAGE → from [{fromName}] to [{terminal}@{peer.Name}]: accepted={outcome.Accepted}, delivered={outcome.Delivered}, status={outcome.StatusCode}");
+
+            if (!outcome.Accepted)
+                return new SendResult { Success = false, Error = outcome.Error ?? $"Paired machine {peer.Name} did not accept the message" };
+
+            return new SendResult
+            {
+                Success = true,
+                Delivered = outcome.Delivered,
+                MessageId = string.IsNullOrEmpty(outcome.MessageId) ? null : $"{peer.Name}:{outcome.MessageId}",
+            };
+        }
+
+        /// <summary>
+        /// The terminals every paired machine lists, fetched in parallel, each limited to
+        /// <paramref name="timeout"/>. Empty when cross-machine messaging is off.
+        /// </summary>
+        public async Task<PeerTerminalListing> GetRemoteTerminalsAsync(TimeSpan timeout)
+        {
+            var pairing = PeerPairing;
+            var client = PeerClient;
+            if (pairing == null || client == null || !pairing.IsEnabled)
+                return new PeerTerminalListing();
+
+            string me = pairing.MachineName;
+            var peers = pairing.GetPeers();
+            var outcomes = await Task.WhenAll(peers.Select(async p =>
+            {
+                try
+                {
+                    return (Peer: p, Outcome: await client.GetTerminalsAsync(p, pairing.GetSecret(p.Name), me, timeout));
+                }
+                catch (Exception ex)
+                {
+                    DebugLogService?.Warning("MessageBroker", $"Listing terminals on paired machine {p.Name} failed: {ex.GetType().Name}");
+                    return (Peer: p, Outcome: new PeerTerminalsOutcome { Error = $"Paired machine {p.Name} unreachable" });
+                }
+            }));
+
+            var listing = new PeerTerminalListing();
+            foreach (var (peer, outcome) in outcomes)
+            {
+                if (outcome == null || !outcome.Ok)
+                {
+                    listing.Unreachable.Add(peer.Name);
+                    continue;
+                }
+                foreach (var name in outcome.Names)
+                    listing.Remote.Add(new RemoteTerminalRow { Name = $"{name}@{peer.Name}", Terminal = name, Machine = peer.Name });
+            }
+            return listing;
+        }
+
+        /// <summary>
+        /// The delivery half of <see cref="SendMessage"/>: persist, queue, history, events, then the
+        /// Tier-2 push with Tier-3 retry on failure. <paramref name="fromTerminal"/> is null for a
+        /// message from a paired machine, which skips the local-sender activity update and the phone
+        /// push; everything else is the same path.
+        /// </summary>
+        private async Task<SendResult> DeliverToLocalTerminalAsync(TerminalInfo fromTerminal, string fromName, TerminalInfo toTerminal, string content, string priority)
+        {
             // Normalize priority
             var effectivePriority = priority ?? MultiTerminal.Services.MessageQueueDatabase.MessagePriority.Normal;
 
@@ -4176,8 +4338,8 @@ namespace MultiTerminal.MCPServer.Services
             long queuedMessageId = 0;
             try
             {
-                queuedMessageId = _messageQueueDb.EnqueueMessage(fromTerminal.Name, toTerminal.Name, content, "message", null, null, null, null, effectivePriority);
-                DebugLogService?.Trace("MessageBroker", $"Persisted message {queuedMessageId} to SQLite queue (from={fromTerminal.Name}, to={toTerminal.Name})");
+                queuedMessageId = _messageQueueDb.EnqueueMessage(fromName, toTerminal.Name, content, "message", null, null, null, null, effectivePriority);
+                DebugLogService?.Trace("MessageBroker", $"Persisted message {queuedMessageId} to SQLite queue (from={fromName}, to={toTerminal.Name})");
             }
             catch (Exception ex)
             {
@@ -4188,14 +4350,14 @@ namespace MultiTerminal.MCPServer.Services
             var message = new Message
             {
                 Id = queuedMessageId > 0 ? queuedMessageId.ToString() : Guid.NewGuid().ToString("N"),
-                From = fromTerminal.Name,
+                From = fromName,
                 To = toTerminal.Name,
                 Content = content,
                 Priority = effectivePriority
             };
 
             // Log message ID for debugging (searchable format)
-            LogInfo($"MESSAGE SENT → [MSG-ID: {message.Id}] from [{fromTerminal.Name}] to [{toTerminal.Name}] | Content: {Preview(content, 80)}...");
+            LogInfo($"MESSAGE SENT → [MSG-ID: {message.Id}] from [{fromName}] to [{toTerminal.Name}] | Content: {Preview(content, 80)}...");
 
             // Add to recipient's queue (ensure queue exists — may be missing after reconnect)
             var queue = _messageQueues.GetOrAdd(toTerminal.Id, _ => new BlockingCollection<Message>());
@@ -4209,15 +4371,20 @@ namespace MultiTerminal.MCPServer.Services
                     _messageHistory.RemoveAt(0);
             }
 
-            // Update sender's last active time and activity status
-            fromTerminal.LastActiveAt = DateTime.UtcNow;
-            ActivityService?.UpdateActivity(fromTerminal.Name, "working", $"Chatting with {toTerminal.Name}");
+            // Update sender's last active time and activity status (a paired machine's sender is not ours)
+            if (fromTerminal != null)
+            {
+                fromTerminal.LastActiveAt = DateTime.UtcNow;
+                ActivityService?.UpdateActivity(fromTerminal.Name, "working", $"Chatting with {toTerminal.Name}");
+            }
 
             // Notify listeners
             RaiseSafe(MessageSent, message);
 
-            // Push notification to owner's phone for all incoming messages
-            _ = ForwardMessagePushAsync(fromTerminal.Name, content);
+            // Push notification to owner's phone for all incoming messages. Not for a message from a
+            // paired machine (GH #108): that is agent-to-agent traffic and never goes to ClaudeRemote.
+            if (fromTerminal != null)
+                _ = (MessagePushForwarder ?? ForwardMessagePushAsync)(fromName, content);
 
             // Mark as delivering to prevent retry race condition
             if (queuedMessageId > 0)
@@ -4241,8 +4408,8 @@ namespace MultiTerminal.MCPServer.Services
                 if (OnMessageDelivery != null)
                 {
                     LogInfo($"TIER 2: Attempting callback delivery for message {message.Id}");
-                    DebugLogService?.Trace("MessageBroker", $"Calling OnMessageDelivery for message {message.Id} from {fromTerminal.Name} to {toTerminal.Id}");
-                    deliverySuccess = await OnMessageDelivery(message.Id, toTerminal.Id, fromTerminal.Name, content);
+                    DebugLogService?.Trace("MessageBroker", $"Calling OnMessageDelivery for message {message.Id} from {fromName} to {toTerminal.Id}");
+                    deliverySuccess = await OnMessageDelivery(message.Id, toTerminal.Id, fromName, content);
                     DebugLogService?.Trace("MessageBroker", $"OnMessageDelivery returned {deliverySuccess} for message {message.Id}");
                     LogInfo($"TIER 2: Callback returned {deliverySuccess}");
                 }
@@ -8537,6 +8704,12 @@ namespace MultiTerminal.MCPServer.Services
         #endregion
 
         #region Push Notifications for Messages
+
+        /// <summary>
+        /// Test seam (InternalsVisibleTo), null in production: replaces <see cref="ForwardMessagePushAsync"/>
+        /// so a test can see which sends copy to the phone. Takes (fromName, content).
+        /// </summary>
+        internal Func<string, string, Task> MessagePushForwarder { get; set; }
 
         /// <summary>
         /// Fire-and-forget push notification to owner's phone when a message is sent.
