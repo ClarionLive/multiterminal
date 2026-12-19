@@ -2639,6 +2639,74 @@ namespace MultiTerminal
         }
 
         /// <summary>
+        /// The "Max helpers at once" limit for a spawn into <paramref name="projectId"/> (null: no project).
+        /// The one place the limit is read (ticket 6294c8d9).
+        /// </summary>
+        private int ResolveHelperLimit(string projectId)
+        {
+            // Read from the project row, not the Project passed in: OnSpawnRequested's project comes from
+            // DiscoverProject (the folder's project.json), which does not carry this setting.
+            int? projectValue = null;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(projectId))
+                    projectValue = _sharedProjectDatabase?.GetRichProject(projectId)?.MaxHelpers;
+            }
+            catch (Exception ex)
+            {
+                _debugLogService?.Warning("HelperLimit", $"Project '{projectId}': reading Max helpers at once failed, using the global setting: {ex.Message}");
+            }
+
+            int global = _settings?.GetMaxHelpersAtOnce() ?? MaxHelpersSetting.Default;
+            return MaxHelpersSetting.Effective(projectValue, global);
+        }
+
+        /// <summary>
+        /// The refusal for a spawn when the project (or, with no project, this spawner) already has its
+        /// limit of helpers open, or null. UI thread only: it must run in the same UI-thread call that
+        /// creates the pane, so no other spawn can create one between the count and the creation.
+        /// </summary>
+        private string CheckHelperLimit(string limitProjectId, string limitProjectName, string spawnerName)
+        {
+            // A pane counts against the project it was LIMITED under (a helper in a subfolder or task
+            // worktree has no launch project but a limit project), else its launch project.
+            var panes = _gridManager.GetTerminalDocuments()
+                .Where(d => !d.IsDisposed)
+                .Select(d => new HelperLimitPolicy.OpenPane(d.LaunchedAsHelper, d.IsTerminalStarted, d.HelperLimitProjectId ?? d.LaunchProjectId, d.LaunchSpawnerName));
+            int open = HelperLimitPolicy.CountOpenHelpers(panes, limitProjectId, spawnerName);
+            int limit = ResolveHelperLimit(limitProjectId);
+            return HelperLimitPolicy.RefusalOrNull(open, limit, limitProjectName ?? limitProjectId);
+        }
+
+        /// <summary>
+        /// The registered projects' folders (path and source path) for <see cref="HelperLimitPolicy.FindLimitProject"/>.
+        /// A database read, so called off the UI thread before the spawn's Invoke. Never throws: a failed read
+        /// gives no folders, and a spawn outside a project.json folder then counts as no project.
+        /// </summary>
+        private List<HelperLimitPolicy.RegisteredProject> ReadHelperLimitProjects()
+        {
+            var result = new List<HelperLimitPolicy.RegisteredProject>();
+            try
+            {
+                foreach (var p in _sharedProjectDatabase?.GetAllRichProjects() ?? new List<Models.Project>())
+                {
+                    if (p == null || string.IsNullOrWhiteSpace(p.Id))
+                        continue;
+                    if (!string.IsNullOrWhiteSpace(p.Path))
+                        result.Add(new HelperLimitPolicy.RegisteredProject(p.Id, p.Name, p.Path));
+                    if (!string.IsNullOrWhiteSpace(p.SourcePath))
+                        result.Add(new HelperLimitPolicy.RegisteredProject(p.Id, p.Name, p.SourcePath));
+                }
+            }
+            catch (Exception ex)
+            {
+                _debugLogService?.Warning("HelperLimit", $"Reading the registered projects failed; a spawn outside a project folder counts as no project: {ex.Message}");
+            }
+
+            return result;
+        }
+
+        /// <summary>
         /// Callback for spawning new teammate terminals via MCP tool.
         /// </summary>
         private async Task<(bool success, string docId, string error, string terminalName)> OnSpawnRequested(
@@ -2717,8 +2785,14 @@ namespace MultiTerminal
                 // Set when the helper's Claude profile cannot be honoured (ticket c8ee0eec). Returned as
                 // the spawn's error, like bootstrapError: the spawner is told, and no pane is left behind.
                 string profileRefusal = null;
+
+                // Set when the project already has its limit of helpers open (ticket 6294c8d9).
+                string limitRefusal = null;
                 await Task.Run(() =>
                 {
+                    // Read off the UI thread: the limit project for a folder with no project.json.
+                    var limitProjects = ReadHelperLimitProjects();
+
                     Invoke(new Action(() =>
                     {
                         // Route through LaunchCommandBuilder like every other launch path (task
@@ -2740,6 +2814,26 @@ namespace MultiTerminal
                         {
                             _debugLogService?.Warning("MainForm", $"Spawn: project discovery failed for '{workingDir}', launching without project context: {ex.Message}");
                         }
+
+                        // Max helpers at once (ticket 6294c8d9), before anything is created or registered.
+                        // The count and AddNewTerminal below run in this ONE UI-thread call, and every pane is
+                        // created on the UI thread, so two spawns arriving together are serialised here: the
+                        // second one counts the first one's pane (already started, so IsTerminalStarted).
+                        // The LIMIT project is decided apart from the launch project: DiscoverProject reads only
+                        // this folder's project.json, so a helper sent into a project subfolder or a task
+                        // worktree would otherwise count as "no project" and escape the project's limit. The
+                        // pane is still launched with `project` (model, worktree and role follow it).
+                        string limitProjectId = project?.Id, limitProjectName = project?.Name;
+                        if (string.IsNullOrWhiteSpace(limitProjectId))
+                        {
+                            var owner = HelperLimitPolicy.FindLimitProject(workingDir, limitProjects);
+                            limitProjectId = owner?.Id;
+                            limitProjectName = owner?.Name;
+                        }
+
+                        limitRefusal = CheckHelperLimit(limitProjectId, limitProjectName, spawnerName);
+                        if (limitRefusal != null)
+                            return;
 
                         // The cwd is passed EXPLICITLY. BuildFlags reads the cwd's
                         // .claude/settings.local.json to merge the project's hooks/deny before it
@@ -2822,6 +2916,16 @@ namespace MultiTerminal
                             yieldFocusToTyping: true,
                             subagentModel: kind == Models.TerminalKind.ClaudeCode ? spawnModel.SubagentModel : null);
 
+                        // Record the limit project on the new pane (ticket 6294c8d9) in this same UI-thread
+                        // call, so the next spawn's count sees it. Only when it differs from the launch project.
+                        if (!string.IsNullOrEmpty(resolvedDocId) && !string.IsNullOrWhiteSpace(limitProjectId)
+                            && !string.Equals(limitProjectId, project?.Id, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var limitDoc = _gridManager.GetTerminalDocuments().FirstOrDefault(d => d.DocId == resolvedDocId);
+                            if (limitDoc != null)
+                                limitDoc.HelperLimitProjectId = limitProjectId;
+                        }
+
                         // Task 7d20e94c: the helper's launch row points at the launch its PROVEN spawner
                         // pane is running (spawnerDocId comes from the caller's launch nonce, never from
                         // the typed spawnerName). Not for a pool placeholder, which is reported as a
@@ -2834,6 +2938,12 @@ namespace MultiTerminal
                         }
                     }));
                 });
+
+                if (limitRefusal != null)
+                {
+                    _debugLogService?.Info("MainForm", $"Spawn of '{agentName}' refused at the helper limit: {limitRefusal}");
+                    return (false, null, limitRefusal, null);
+                }
 
                 if (bootstrapError != null)
                     return (false, null, $"Launch command could not be built: {bootstrapError}", null);
@@ -6739,7 +6849,8 @@ namespace MultiTerminal
             var wpfDialog = new Dialogs.NewProjectWpfDialog(_currentTheme.IsDark, teamLeads,
                 initialQuietStart: _settings?.GetLastNewProjectQuietStart() ?? false,
                 findExistingProject: folder => _mcpServer?.Broker?.FindExistingProjectAtPath(folder)
-                                               ?? Services.ExistingProjectMatch.None);
+                                               ?? Services.ExistingProjectMatch.None,
+                initialMaxHelpers: _settings?.GetMaxHelpersAtOnce() ?? Services.MaxHelpersSetting.Default);
             var helper = new System.Windows.Interop.WindowInteropHelper(wpfDialog);
             helper.Owner = this.Handle;
             if (wpfDialog.ShowDialog() != true) return;
@@ -6802,6 +6913,14 @@ namespace MultiTerminal
                 _sharedProjectDatabase?.SetQuietStart(project.Id, wpfDialog.SelectedQuietStart);
                 project.QuietStart = wpfDialog.SelectedQuietStart;
                 _settings?.SetLastNewProjectQuietStart(wpfDialog.SelectedQuietStart);
+
+                // Max helpers at once (ticket 6294c8d9), out-of-band like Quiet start. Stored only when it
+                // differs from the global value; the prefilled value leaves NULL so the project keeps
+                // following the global setting if that changes later.
+                int? maxHelpers = Services.MaxHelpersSetting.ForNewProject(
+                    wpfDialog.SelectedMaxHelpers, _settings?.GetMaxHelpersAtOnce() ?? Services.MaxHelpersSetting.Default);
+                if (maxHelpers.HasValue)
+                    _sharedProjectDatabase?.SetMaxHelpers(project.Id, maxHelpers);
 
                 // Claude profile (ticket c8ee0eec), from the row just written. A new project has none
                 // unless the folder's project.json carried one, and then it must be one this machine has.
@@ -7342,7 +7461,7 @@ namespace MultiTerminal
         /// <param name="requestedModel">spawn_helper's model, or null.</param>
         private ClaudeModelDecision DecideLaunchClaudeModel(ClaudeModelRole role, string projectId, string folder, string requestedModel, string launchLabel)
         {
-            string projectModel = null, projectHelperModel = null;
+            string projectModel = null, projectHelperModel = null, projectSubagentModel = null;
             try
             {
                 if (string.IsNullOrWhiteSpace(projectId) && !string.IsNullOrWhiteSpace(folder))
@@ -7351,13 +7470,14 @@ namespace MultiTerminal
                 var row = string.IsNullOrWhiteSpace(projectId) ? null : _sharedProjectDatabase?.GetRichProject(projectId);
                 projectModel = row?.ClaudeModel;
                 projectHelperModel = row?.ClaudeHelperModel;
+                projectSubagentModel = row?.ClaudeSubagentModel;
             }
             catch (Exception ex)
             {
                 _debugLogService?.Warning("ClaudeModel", $"{launchLabel}: project model lookup failed, using the global settings: {ex.Message}");
             }
 
-            var decision = ClaudeModelLaunchPolicy.Decide(role, requestedModel, projectModel, projectHelperModel, _settings?.GetClaudeModelSettings());
+            var decision = ClaudeModelLaunchPolicy.Decide(role, requestedModel, projectModel, projectHelperModel, projectSubagentModel, _settings?.GetClaudeModelSettings());
             if (decision.Problem != null)
                 _debugLogService?.Warning("ClaudeModel", $"{launchLabel}: {decision.Problem}");
             _debugLogService?.Info("ClaudeModel", $"{launchLabel}: {role} model '{decision.Model ?? "(Claude Code default)"}' (from {decision.Source}), subagent model '{decision.SubagentModel ?? "(none)"}'.");

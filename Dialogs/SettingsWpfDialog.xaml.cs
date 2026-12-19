@@ -330,6 +330,7 @@ namespace MultiTerminal.Dialogs
             LoadModelPick(ProjectModelCombo, ProjectModelText, models.GlobalProjectModel, ClaudeModelLaunchPolicy.BuiltInProjectModel);
             LoadModelPick(HelperModelCombo, HelperModelText, models.GlobalHelperModel, ClaudeModelLaunchPolicy.BuiltInHelperModel);
             LoadModelPick(SubagentModelCombo, SubagentModelText, models.GlobalSubagentModel, ClaudeModelLaunchPolicy.BuiltInSubagentModel);
+            MaxHelpersText.Text = _settings.GetMaxHelpersAtOnce().ToString(System.Globalization.CultureInfo.InvariantCulture);
 
             // Git: per-task worktree isolation
             WorktreeModeCheck.IsChecked = string.Equals(
@@ -365,6 +366,20 @@ namespace MultiTerminal.Dialogs
         private string _modelsToSaveProject;
         private string _modelsToSaveHelper;
         private string _modelsToSaveSubagent;
+        private int _maxHelpersToSave = MaxHelpersSetting.Default;
+
+        // Max helpers at once (ticket 6294c8d9): a whole number 1..32, checked before anything is written.
+        private bool TryReadMaxHelpers(out int value)
+        {
+            int? parsed = MaxHelpersSetting.Parse(MaxHelpersText.Text);
+            value = parsed ?? MaxHelpersSetting.Default;
+            if (parsed.HasValue)
+                return true;
+            MessageBox.Show(this,
+                MaxHelpersSetting.RangeMessage,
+                "Max helpers at once", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
 
         private void SaveSettings()
         {
@@ -388,6 +403,7 @@ namespace MultiTerminal.Dialogs
                 _settings.SetCloseTabOnExit(CloseTabOnExitCheck.IsChecked == true);
                 _settings.SetRemoteControlAllTerminals(RemoteControlAllCheck.IsChecked == true);
                 _settings.SetClaudeModelSettings(_modelsToSaveProject, _modelsToSaveHelper, _modelsToSaveSubagent);
+                _settings.SetMaxHelpersAtOnce(_maxHelpersToSave);
 
                 _settings.SetWorktreeMode(
                     WorktreeModeCheck.IsChecked == true
@@ -761,6 +777,8 @@ namespace MultiTerminal.Dialogs
 
             // Validated before anything is written, like the checks above, and kept for SaveSettings.
             if (!TryReadModelSettings(out _modelsToSaveProject, out _modelsToSaveHelper, out _modelsToSaveSubagent))
+                return;
+            if (!TryReadMaxHelpers(out _maxHelpersToSave))
                 return;
 
             SaveSettings();
