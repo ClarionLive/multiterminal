@@ -217,6 +217,7 @@ namespace MultiTerminal.Services
                 // (Settings > General), so every existing project keeps the machine-wide choice.
                 ("claude_model",          "TEXT"),
                 ("claude_helper_model",   "TEXT"),
+                ("claude_subagent_model", "TEXT"),
                 // Extra GitHub repositories to watch besides git_repo_url (ticket a923589f): one per line,
                 // free text. NULL = none. SQLite-only, not in project.json or the SaveRichProject UPSERT.
                 ("github_extra_repos",    "TEXT"),
@@ -760,7 +761,8 @@ namespace MultiTerminal.Services
             "is_pinned", "status", "created_by", "last_opened_at", "team_lead", "default_terminal",
             "source_control_account_id", "quiet_start", "claude_profile",
             "github_watch_mode", "github_check_on_start", "github_check_interval",
-            "claude_model", "claude_helper_model", "github_extra_repos", "claude_extra_args"
+            "claude_model", "claude_helper_model", "github_extra_repos", "claude_extra_args",
+            "claude_subagent_model"
         };
 
         // Map camelCase JS field names to snake_case SQLite column names.
@@ -785,6 +787,7 @@ namespace MultiTerminal.Services
             ["gitHubCheckInterval"] = "github_check_interval",
             ["claudeModel"] = "claude_model",
             ["claudeHelperModel"] = "claude_helper_model",
+            ["claudeSubagentModel"] = "claude_subagent_model",
             ["gitHubExtraRepos"] = "github_extra_repos",
             ["claudeExtraArgs"] = "claude_extra_args",
         };
@@ -1142,7 +1145,8 @@ namespace MultiTerminal.Services
                            team_lead, default_terminal, source_control_account_id, status, quiet_start,
                            claude_profile, launch_mode,
                            github_watch_mode, github_check_on_start, github_check_interval,
-                           claude_model, claude_helper_model, github_extra_repos, claude_extra_args
+                           claude_model, claude_helper_model, github_extra_repos, claude_extra_args,
+                           claude_subagent_model
                     FROM projects
                     WHERE id = @id
                 ";
@@ -1177,7 +1181,8 @@ namespace MultiTerminal.Services
                            team_lead, default_terminal, source_control_account_id, status, quiet_start,
                            claude_profile, launch_mode,
                            github_watch_mode, github_check_on_start, github_check_interval,
-                           claude_model, claude_helper_model, github_extra_repos, claude_extra_args
+                           claude_model, claude_helper_model, github_extra_repos, claude_extra_args,
+                           claude_subagent_model
                     FROM projects
                     ORDER BY is_pinned DESC, created_at DESC
                 ";
@@ -1821,7 +1826,8 @@ namespace MultiTerminal.Services
                 ClaudeModel = reader.IsDBNull(33) ? null : reader.GetString(33),
                 ClaudeHelperModel = reader.IsDBNull(34) ? null : reader.GetString(34),
                 GitHubExtraRepos = reader.IsDBNull(35) ? null : reader.GetString(35),
-                ClaudeExtraArgs = reader.IsDBNull(36) ? null : reader.GetString(36)
+                ClaudeExtraArgs = reader.IsDBNull(36) ? null : reader.GetString(36),
+                ClaudeSubagentModel = reader.IsDBNull(37) ? null : reader.GetString(37)
             };
         }
 

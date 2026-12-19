@@ -97,7 +97,7 @@ namespace MultiTerminal.Services
         public static readonly IReadOnlyCollection<string> LaunchTimeFields = new HashSet<string>(StringComparer.Ordinal)
         {
             "claudeProfile", "launchMode", "defaultTerminal", "quietStart", "launchCommand",
-            "claudeModel", "claudeHelperModel", "claudeExtraArgs",
+            "claudeModel", "claudeHelperModel", "claudeSubagentModel", "claudeExtraArgs",
         };
 
         /// <summary>True when this save changed something running terminals will not pick up until they restart.</summary>
@@ -148,7 +148,7 @@ namespace MultiTerminal.Services
             "launchCommand", "sourcePath", "deployPath", "buildOutputPath", "buildCommand", "deployCommand",
             "gitRepoUrl", "gitDefaultBranch", "sourceControlAccountId", "changeLog",
             "gitHubWatchMode", "gitHubCheckOnStart", "gitHubCheckInterval", "gitHubExtraRepos",
-            "claudeModel", "claudeHelperModel", "claudeExtraArgs",
+            "claudeModel", "claudeHelperModel", "claudeSubagentModel", "claudeExtraArgs",
         };
 
         private static readonly HashSet<string> BooleanFields = new HashSet<string>(StringComparer.Ordinal)
@@ -191,7 +191,7 @@ namespace MultiTerminal.Services
             if (normalized.TryGetValue("name", out var newName) && string.IsNullOrWhiteSpace(newName))
                 return ProjectSettingsSaveResult.Fail("The project name cannot be blank.");
 
-            foreach (var modelField in new[] { "claudeModel", "claudeHelperModel" })
+            foreach (var modelField in new[] { "claudeModel", "claudeHelperModel", "claudeSubagentModel" })
             {
                 // Only a name the user changed is checked: a stored name this build rejects must not stop an
                 // unrelated save (the launch policy launches such a project with no flag and logs it).
@@ -446,6 +446,7 @@ namespace MultiTerminal.Services
                     return ClaudeProfile.NormalizeName(value);
                 case "claudeModel":
                 case "claudeHelperModel":
+                case "claudeSubagentModel":
                     // Blank means "use the global setting" and is stored as NULL (ticket b0d2f090).
                     return ClaudeModelLaunchPolicy.Normalize(value);
                 case "claudeExtraArgs":
@@ -524,6 +525,7 @@ namespace MultiTerminal.Services
                 case "launchMode": return Project.LaunchModeToStorage(p.LaunchMode);
                 case "claudeModel": return ClaudeModelLaunchPolicy.Normalize(p.ClaudeModel);
                 case "claudeHelperModel": return ClaudeModelLaunchPolicy.Normalize(p.ClaudeHelperModel);
+                case "claudeSubagentModel": return ClaudeModelLaunchPolicy.Normalize(p.ClaudeSubagentModel);
                 case "claudeExtraArgs": return NormalizeExtraArgs(p.ClaudeExtraArgs);
                 case "defaultTerminal": return TerminalKindHelper.Normalize(p.DefaultTerminal);
                 case "quietStart": return p.IsQuietStart ? "true" : "false";

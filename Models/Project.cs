@@ -205,6 +205,9 @@ namespace MultiTerminal.Models
         /// <summary>This project's Claude model for helpers, or null to use the global Helper model (<c>projects.claude_helper_model</c>).</summary>
         public string ClaudeHelperModel { get; set; }
 
+        /// <summary>This project's model for Task-tool subagents, or null to use the global Subagent model (<c>projects.claude_subagent_model</c>).</summary>
+        public string ClaudeSubagentModel { get; set; }
+
         /// <summary>
         /// Extra Claude Code flags for every Claude terminal of this project (ticket 5380b6fb), or null for
         /// none. SQLite-only (<c>projects.claude_extra_args</c>) like <see cref="ClaudeModel"/>; written through
