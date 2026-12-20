@@ -989,6 +989,9 @@ namespace MultiTerminal
             // The launch-time .mcp.json heal (a796e5f9) logs what it did, so a repair at launch is traceable.
             Services.LaunchCommandBuilder.SetLogger(_debugLogService);
 
+            // Stopping a Codex plugin broker that holds a worktree being pruned is logged, so a kill is traceable.
+            Services.CodexBrokerReaper.SetLogger(_debugLogService);
+
             // Task 4dc459e4: repair a plugin update interrupted between its two renames, before anything can
             // launch a terminal (with the shared root missing, GetMtPluginPath would fall through to the
             // default location). On the UI thread on purpose: a background run could race the first launch,

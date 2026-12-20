@@ -57,6 +57,12 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
+        /// Stops Codex plugin brokers holding a worktree before it is removed. Test seam
+        /// (InternalsVisibleTo): tests swap in a reaper over a fake process table; null disables.
+        /// </summary>
+        internal CodexBrokerReaper BrokerReaper { get; set; } = CodexBrokerReaper.Default;
+
+        /// <summary>
         /// Materializes a git worktree for the given task and persists a record.
         /// Idempotent: if an <c>active</c> record exists AND its worktree path is
         /// on disk, the existing record is returned unchanged.
@@ -441,6 +447,12 @@ namespace MultiTerminal.Services
                 return true;
             }
 
+            // A Codex plugin broker started with --cwd in this worktree holds it as its process
+            // cwd forever (its SessionEnd hook only reaps the session's own cwd), which turns the
+            // remove below into a permission-denied failure and a stranded dir. Stop those
+            // brokers first. Never throws; a failure just leaves the old behaviour.
+            await StopCodexBrokersInAsync(record.WorktreePath).ConfigureAwait(false);
+
             var (exitCode, stdout, stderr) = await GitExec.RunAsync(
                 repoRoot, "worktree", "remove", record.WorktreePath).ConfigureAwait(false);
 
@@ -516,6 +528,25 @@ namespace MultiTerminal.Services
 
             _db.MarkWorktreePruned(record.TaskId, record.AgentName);
             return true;
+        }
+
+        /// <summary>
+        /// Stops Codex plugin brokers whose <c>--cwd</c> is inside the worktree (see
+        /// <see cref="CodexBrokerReaper"/>). Runs off the caller's thread because a kill waits
+        /// briefly for the process to exit. Never throws.
+        /// </summary>
+        private async Task StopCodexBrokersInAsync(string worktreePath)
+        {
+            var reaper = BrokerReaper;
+            if (reaper == null) return;
+            try
+            {
+                await Task.Run(() => reaper.StopBrokersIn(worktreePath)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[WorktreeManager] Codex broker reap for '{worktreePath}' failed (ignored): {ex.Message}");
+            }
         }
 
         /// <summary>
