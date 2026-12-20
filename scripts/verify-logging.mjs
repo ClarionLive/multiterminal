@@ -136,6 +136,8 @@ const ALLOWLIST_SITES = new Map([
     'converted except 1 self-fallback: LogBusy writes Debug.WriteLine ONLY when the DebugLogService sink is still null — a startup-window diagnostic cannot log a "no sink" state through the null sink (same pattern as MultiTerminalRestServer)'],
   ['Services/SqliteWriteGate.cs',
     'converted except 1 self-fallback: the gate logs fall-throughs/queue-waits via Debug.WriteLine ONLY before SetLogger runs — the gate is taken by the first startup write, which precedes MainForm sink wiring (same pattern as MultiTerminalRestServer)'],
+  ['Services/CodexBrokerReaper.cs',
+    'converted except 1 self-fallback: Log writes Debug.WriteLine ONLY when SetLogger has not run (unit tests, or a prune before MainForm wiring) — a "no sink" message cannot go through the null sink (same pattern as SqliteWriteGate)'],
 ]);
 
 // ── OWNED BY cd8ca48c (Bob's GitExec refactor) this cycle — swept in 4c86f18d, not this ticket. ─────
