@@ -19,7 +19,9 @@ namespace MultiTerminal.Services.Speech
             "bm_daniel", "bm_fable", "bm_george", "bm_lewis",
         }.Select(id => new SpeechVoice(id, Describe(id))).ToList();
 
-        public static string Normalize(string id) => All.Any(v => v.Id == id) ? id : Default;
+        public static bool IsShipped(string id) => All.Any(v => v.Id == id);
+
+        public static string Normalize(string id) => IsShipped(id) ? id : Default;
 
         public static bool IsBritish(string id) => id.StartsWith('b');
 

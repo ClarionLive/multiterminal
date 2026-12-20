@@ -341,6 +341,48 @@ namespace MultiTerminal.Services
                 ? Math.Clamp(speed, 0.5f, 2f)
                 : 1f;
 
+        // ── A voice per agent (ticket 9c87624e) ───────────────────────────────────
+        private const string SpeechAgentVoicesKey = "SpeechAgentVoices";
+
+        /// <summary>The voice this agent's replies use: its own when one was chosen, else <see cref="GetSpeechVoice"/>.</summary>
+        public string GetSpeechVoiceFor(string agent) =>
+            !string.IsNullOrWhiteSpace(agent) && GetSpeechAgentVoices().TryGetValue(agent.Trim(), out var voice) ? voice : GetSpeechVoice();
+
+        /// <summary>This agent's own voice, or null when it uses the Settings voice.</summary>
+        public string GetOwnSpeechVoice(string agent) =>
+            !string.IsNullOrWhiteSpace(agent) && GetSpeechAgentVoices().TryGetValue(agent.Trim(), out var voice) ? voice : null;
+
+        /// <summary>Gives the agent its own voice; null, or a voice MT does not ship, puts it back on the Settings voice.</summary>
+        public void SetSpeechVoiceFor(string agent, string voice)
+        {
+            if (string.IsNullOrWhiteSpace(agent)) return;
+            var voices = GetSpeechAgentVoices();
+            if (voice != null && Speech.SpeechVoices.IsShipped(voice)) voices[agent.Trim()] = voice;
+            else voices.Remove(agent.Trim());
+            Set(SpeechAgentVoicesKey, System.Text.Json.JsonSerializer.Serialize(voices));
+        }
+
+        /// <summary>Agent name to voice, names compared without case. Entries naming a voice MT does not ship are left out.</summary>
+        public Dictionary<string, string> GetSpeechAgentVoices()
+        {
+            var voices = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                string json = Get(SpeechAgentVoicesKey);
+                if (string.IsNullOrWhiteSpace(json)) return voices;
+                foreach (var pair in System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(json) ?? new Dictionary<string, string>())
+                {
+                    if (!string.IsNullOrWhiteSpace(pair.Key) && Speech.SpeechVoices.IsShipped(pair.Value)) voices[pair.Key.Trim()] = pair.Value;
+                }
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                // A damaged value means no agent has a voice of its own.
+            }
+
+            return voices;
+        }
+
         public void SetSpeechSpeed(float speed) => Set(SpeechSpeedKey, speed.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture));
 
         // ── Remote Control for every Claude terminal (ticket d096464f) ─────────────

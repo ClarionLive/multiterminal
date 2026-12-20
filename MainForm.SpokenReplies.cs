@@ -34,6 +34,8 @@ namespace MultiTerminal
         private void WireSpokenReplies(TerminalDocument doc)
         {
             doc.SpeakerClicked += (s, e) => ToggleSpeaker(doc);
+            doc.SpeakerMenuRequested += (s, at) => ShowVoiceMenu(doc, at);
+            ShowPaneVoice(doc);
             doc.FormClosed += (s, e) => _speech?.Stop(doc.DocId);
             if (doc.Terminal != null) doc.Terminal.KeyboardInput += (s, e) => _speech?.Stop(doc.DocId);
         }
@@ -59,13 +61,63 @@ namespace MultiTerminal
             }
 
             doc.SpeaksReplies = true;
+            ShowPaneVoice(doc);
+        }
+
+        // ── A voice per agent (ticket 9c87624e) ───────────────────────────────────
+
+        private void ShowPaneVoice(TerminalDocument doc)
+        {
+            string voice = _settings.GetSpeechVoiceFor(doc.OriginalAgentName);
+            doc.SpeakerVoiceName = SpeechVoices.All.FirstOrDefault(v => v.Id == voice)?.Label;
+        }
+
+        private void ShowVoiceMenu(TerminalDocument doc, System.Drawing.Point at)
+        {
+            string agent = doc.OriginalAgentName;
+#pragma warning disable CA2000 // disposed when it closes (below)
+            var menu = new ContextMenuStrip { ShowCheckMargin = true, ShowImageMargin = false };
+#pragma warning restore CA2000
+            menu.Closed += (s, e) => BeginInvoke(new Action(menu.Dispose));
+            if (string.IsNullOrWhiteSpace(agent))
+            {
+                menu.Items.Add(new ToolStripMenuItem("This terminal has no agent name yet, so it uses the voice in Settings.") { Enabled = false });
+                menu.Show(doc.SpeakerButton, at);
+                return;
+            }
+
+            string own = _settings.GetOwnSpeechVoice(agent);
+            string fallback = SpeechVoices.All.First(v => v.Id == _settings.GetSpeechVoice()).Label;
+            menu.Items.Add(new ToolStripMenuItem("Voice for " + agent) { Enabled = false });
+            var useDefault = new ToolStripMenuItem($"Same as Settings ({fallback})") { Checked = own == null };
+            useDefault.Click += (s, e) => ChooseVoice(doc, agent, null);
+            menu.Items.Add(useDefault);
+            menu.Items.Add(new ToolStripSeparator());
+            foreach (var voice in SpeechVoices.All)
+            {
+                var item = new ToolStripMenuItem(voice.Label) { Checked = voice.Id == own };
+                item.Click += (s, e) => ChooseVoice(doc, agent, voice.Id);
+                menu.Items.Add(item);
+            }
+
+            menu.Show(doc.SpeakerButton, at);
+        }
+
+        private void ChooseVoice(TerminalDocument chosenIn, string agent, string voice)
+        {
+            _settings.SetSpeechVoiceFor(agent, voice);
+            foreach (var doc in _gridManager.GetTerminalDocuments().Where(d => string.Equals(d.OriginalAgentName, agent, StringComparison.OrdinalIgnoreCase)))
+                ShowPaneVoice(doc);
+
+            if (!_speechModel.IsPresent) return; // the voice file comes from Settings; the choice is kept meanwhile
+            _speech?.Speak(chosenIn.DocId, new[] { $"Hi, I'm {agent}. This is my voice." }, (_settings.GetSpeechVoiceFor(agent), _settings.GetSpeechSpeed()));
         }
 
         // A speaker that shows "on" and says nothing would look like an agent with nothing to say.
         private void OnSpeechFailed(string docId, string problem)
         {
             _debugLogService?.Warning("SpokenReplies", problem);
-            PostUi(() => FindSpeakingPane(docId)?.TurnSpeakerOff(problem));
+            PostUi(() => _gridManager?.GetTerminalDocuments().FirstOrDefault(d => string.Equals(d.DocId, docId, StringComparison.Ordinal))?.TurnSpeakerOff(problem));
         }
 
         private TerminalDocument FindSpeakingPane(string docId) =>
@@ -73,7 +125,8 @@ namespace MultiTerminal
 
         private void SpeakReply(string docId, IReadOnlyList<string> sentences)
         {
-            if (FindSpeakingPane(docId) != null) _speech?.Speak(docId, sentences);
+            var doc = FindSpeakingPane(docId);
+            if (doc != null) _speech?.Speak(docId, sentences, (_settings.GetSpeechVoiceFor(doc.OriginalAgentName), _settings.GetSpeechSpeed()));
         }
     }
 }

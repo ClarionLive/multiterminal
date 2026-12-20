@@ -346,6 +346,32 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
+        public void Each_agent_keeps_its_own_voice_and_the_rest_use_the_Settings_voice()
+        {
+            var settings = new SettingsService(_folder);
+            settings.SetSpeechVoice("bf_emma");
+            settings.SetSpeechVoiceFor("Frank", "bm_george");
+            settings.SetSpeechVoiceFor(" Alice ", "bf_alice");
+
+            var again = new SettingsService(_folder);
+            Assert.Equal("bm_george", again.GetSpeechVoiceFor("FRANK"));
+            Assert.Equal("bf_alice", again.GetSpeechVoiceFor("Alice"));
+            Assert.Equal("bf_emma", again.GetSpeechVoiceFor("Nora"));
+            Assert.Equal("bf_emma", again.GetSpeechVoiceFor(null));
+            Assert.Null(again.GetOwnSpeechVoice("Nora"));
+
+            again.SetSpeechVoiceFor("Frank", null);
+            again.SetSpeechVoiceFor("Alice", "..\\evil");
+            Assert.Equal(("bf_emma", "bf_emma"), (again.GetSpeechVoiceFor("Frank"), again.GetSpeechVoiceFor("Alice")));
+            Assert.Empty(again.GetSpeechAgentVoices());
+
+            again.Set("SpeechAgentVoices", "{\"Kate\":\"af_sky\",\"Bob\":\"no_such_voice\"}");
+            Assert.Equal(new[] { "Kate" }, again.GetSpeechAgentVoices().Keys);
+            again.Set("SpeechAgentVoices", "{not json");
+            Assert.Equal("bf_emma", again.GetSpeechVoiceFor("Kate"));
+        }
+
+        [Fact]
         public void Every_offered_voice_ships()
         {
             string[] shipped = Directory.GetFiles(Path.Combine(AppContext.BaseDirectory, "voices"), "*.npy").Select(Path.GetFileNameWithoutExtension).Order().ToArray();
