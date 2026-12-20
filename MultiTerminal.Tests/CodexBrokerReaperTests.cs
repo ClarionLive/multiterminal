@@ -180,6 +180,24 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
+        public void IsExistingEmptyDirectory_OnlyTrueForAnEmptyExistingFolder()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "mt-empty-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            try
+            {
+                Assert.False(WorktreeManager.IsExistingEmptyDirectory(dir));
+                Directory.CreateDirectory(dir);
+                Assert.True(WorktreeManager.IsExistingEmptyDirectory(dir));
+                File.WriteAllText(Path.Combine(dir, "left.txt"), "x");
+                Assert.False(WorktreeManager.IsExistingEmptyDirectory(dir));
+            }
+            finally
+            {
+                if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+            }
+        }
+
+        [Fact]
         public void IsLockedInPorcelain_ReadsOnlyTheTargetsBlock()
         {
             string porcelain =
@@ -511,6 +529,32 @@ namespace MultiTerminal.Tests
             Assert.True(await mgr.PruneForTaskAsync("cd012349", "Alice", repo));
             Assert.Equal(new[] { holder.Id }, host.Killed);
             Assert.False(Directory.Exists(wt.WorktreePath), "the fallback rmdir removes the emptied folder");
+        }
+
+        /// <summary>
+        /// A worktree git had already forgotten before the prune (its .git link lost, then
+        /// <c>git worktree prune</c>) can still hold files. The remove fails ("not a working
+        /// tree"), the worktree reads as unregistered, but the folder is not empty, so the
+        /// fallback must not stop the broker.
+        /// </summary>
+        [Fact]
+        public async Task Prune_AlreadyUnregisteredNonEmptyFolder_LeavesBrokerRunning()
+        {
+            string repo = NewRepo();
+            var mgr = new WorktreeManager(_db);
+            var wt = await mgr.CreateForTaskAsync("cd01234b", "Alice", isAssignee: true, repo);
+            File.WriteAllText(Path.Combine(wt.WorktreePath, "keep.txt"), "user file");
+            File.Delete(Path.Combine(wt.WorktreePath, ".git"));
+            RunGit(repo, "worktree", "prune");
+
+            var host = new FakeHost();
+            host.Add(4246, "node", $"{Node} {Script} serve --cwd {wt.WorktreePath}");
+            mgr.BrokerReaper = new CodexBrokerReaper(host);
+
+            await Record.ExceptionAsync(() => mgr.PruneForTaskAsync("cd01234b", "Alice", repo));
+
+            Assert.Empty(host.Killed);
+            Assert.True(File.Exists(Path.Combine(wt.WorktreePath, "keep.txt")));
         }
 
         [Fact]

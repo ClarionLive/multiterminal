@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using MultiTerminal.MCPServer.Models;
 
@@ -497,12 +498,14 @@ namespace MultiTerminal.Services
                 // `git worktree remove` deletes the contents, UNREGISTERS the worktree, then fails
                 // the top-level rmdir ("Permission denied", exit 255); a second remove then fails
                 // "is not a working tree" (exit 128). So the recovery from here is a plain rmdir,
-                // never another git remove. Because git only gets this far on a tree it judged
-                // clean, stopping a broker that holds the now-empty folder loses nothing.
+                // never another git remove. When this remove did the unregistering, git judged
+                // the tree clean and emptied it, so stopping a broker that holds the folder loses
+                // nothing. A worktree that was ALREADY unregistered (git worktree prune, a lost
+                // admin entry) may still hold files, so reap only when the folder is empty.
                 if (await IsWorktreeUnregisteredAsync(repoRoot, record.WorktreePath).ConfigureAwait(false))
                 {
                     if (IsReapableWorktreePath(record.WorktreePath, repoRoot)
-                        && Directory.Exists(record.WorktreePath))
+                        && IsExistingEmptyDirectory(record.WorktreePath))
                     {
                         await StopCodexBrokersInAsync(record.WorktreePath).ConfigureAwait(false);
                     }
@@ -603,6 +606,24 @@ namespace MultiTerminal.Services
             }
 
             return ok;
+        }
+
+        /// <summary>
+        /// True when the folder exists and has no entries. False when it is missing, has
+        /// entries, or cannot be read, so an unreadable folder never leads to a reap.
+        /// </summary>
+        internal static bool IsExistingEmptyDirectory(string path)
+        {
+            try
+            {
+#pragma warning disable CA3003 // path is a task_worktrees record written by this class, not user input
+                return Directory.Exists(path) && !Directory.EnumerateFileSystemEntries(path).Any();
+#pragma warning restore CA3003
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                return false;
+            }
         }
 
         /// <summary>
