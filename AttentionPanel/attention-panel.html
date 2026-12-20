@@ -162,10 +162,11 @@ button.gear[aria-expanded="true"] { border-color: var(--accent); color: var(--te
 }
 .card:hover { background: var(--bg-card-hover); }
 /* The agent whose reply is being heard (ticket 41e0cb05). */
-.speak-mark { position: absolute; top: 6px; right: 8px; font-size: 13px; pointer-events: none;
-    animation: speak-mark 1s ease-in-out infinite; }
+/* Beside the name, in the flow, so it never covers the age, the context chip or a needs-you badge. */
+.speak-mark { display: none; flex-shrink: 0; font-size: 12px; line-height: 1; }
+.card.speaking .speak-mark { display: inline; animation: speak-mark 1s ease-in-out infinite; }
 @keyframes speak-mark { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
-@media (prefers-reduced-motion: reduce) { .speak-mark { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .card.speaking .speak-mark { animation: none; } }
 .card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* Offline is shown by form, not by fading the text (task d71bb221): an opacity of .5 took every
    line on the card below a readable contrast. A dashed edge and a greyed avatar say "gone"
@@ -680,19 +681,23 @@ function cardShell(s, extraClass) {
     card.setAttribute("data-state", s.state);
     card.setAttribute("data-blocking", isBlocking(s) ? "true" : "false");
 
-    if (speakingAgent && (s.agent || "").toLowerCase() === speakingAgent) {
-        var sm = document.createElement("span");
-        sm.className = "speak-mark";
-        sm.textContent = "\u{1F50A}";
-        sm.title = (s.agent || "This agent") + " is speaking";
-        card.appendChild(sm);
-    }
+    card.setAttribute("data-agent", (s.agent || "").toLowerCase());
+    if (speakingAgent && (s.agent || "").toLowerCase() === speakingAgent) card.classList.add("speaking");
 
     card.addEventListener("click", function () { activate(s); });
     card.addEventListener("keydown", function (ev) {
         if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); activate(s); }
     });
     return card;
+}
+
+/* Shown by CSS only on the card of the agent being heard (ticket 41e0cb05). */
+function speakMark(s) {
+    var sm = document.createElement("span");
+    sm.className = "speak-mark";
+    sm.textContent = "\u{1F50A}";
+    sm.title = (s.agent || "This agent") + " is speaking";
+    return sm;
 }
 
 function avatarFor(s) {
@@ -750,10 +755,13 @@ function buildCard(s, team) {
         var tag = document.createElement("span");
         tag.className = "pm-tag"; tag.textContent = "PM";
         tag.title = "Project Manager";
-        line.appendChild(n); line.appendChild(tag);
+        line.appendChild(n); line.appendChild(speakMark(s)); line.appendChild(tag);
         who.appendChild(line);
     } else {
-        who.appendChild(n);
+        var plain = document.createElement("span");
+        plain.className = "who-line";
+        plain.appendChild(n); plain.appendChild(speakMark(s));
+        who.appendChild(plain);
     }
     var pr = document.createElement("span");
     pr.className = "who-proj";
@@ -886,7 +894,7 @@ function buildCompactCard(s) {
     if (wantsYou(s) && isAcked(s)) st.textContent += " · acknowledged";
     var el = document.createElement("span");
     el.className = "elapsed"; el.textContent = fmtAge(s.sinceSeconds);
-    top.appendChild(avatarFor(s)); top.appendChild(name); top.appendChild(pip); top.appendChild(st);
+    top.appendChild(avatarFor(s)); top.appendChild(name); top.appendChild(speakMark(s)); top.appendChild(pip); top.appendChild(st);
     top.appendChild(ctxChip(s)); top.appendChild(el);
     card.appendChild(top);
 
@@ -1313,8 +1321,11 @@ window.chrome.webview.addEventListener("message", function (ev) {
         markGroup("grp-alarm", alarm);
         applyChrome();
     } else if (msg.type === "speaking") {
+        /* Marked in place: a re-render would move cards under the pointer and drop keyboard focus. */
         speakingAgent = msg.agent ? String(msg.agent).toLowerCase() : null;
-        render();
+        document.querySelectorAll(".card").forEach(function (c) {
+            c.classList.toggle("speaking", !!speakingAgent && c.getAttribute("data-agent") === speakingAgent);
+        });
     } else if (msg.type === "focused") {
         /* The host's word wins over the optimistic mark set on click — it is the only one
            that knows about focus changed by clicking a terminal tab, or into a terminal.

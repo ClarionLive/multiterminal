@@ -110,6 +110,13 @@ namespace MultiTerminal.AttentionPanel
             if (_isInitialized) PostJson(new { type = "alarm", alarm = _alarm });
         }
 
+        /// <summary>The agent whose reply is being heard, or null (ticket 41e0cb05): its card shows a speaker mark.</summary>
+        public void SetSpeakingAgent(string agent)
+        {
+            _speakingAgent = string.IsNullOrWhiteSpace(agent) ? null : agent.Trim();
+            if (_isInitialized) PostJson(new { type = "speaking", agent = _speakingAgent });
+        }
+
         /// <summary>
         /// Tells the view which session currently has focus, so the highlight follows the terminal
         /// the owner is actually looking at.
@@ -122,13 +129,6 @@ namespace MultiTerminal.AttentionPanel
         /// rather than where the owner is, and would be wrong precisely when it mattered.
         /// <para>Null clears the highlight — a legitimate state when no agent terminal has focus.</para>
         /// </remarks>
-        /// <summary>The agent whose reply is being heard, or null (ticket 41e0cb05): its card shows a speaker mark.</summary>
-        public void SetSpeakingAgent(string agent)
-        {
-            _speakingAgent = string.IsNullOrWhiteSpace(agent) ? null : agent.Trim();
-            if (_isInitialized) PostJson(new { type = "speaking", agent = _speakingAgent });
-        }
-
         public void SetFocusedSession(string sessionId)
         {
             _focusedSessionId = string.IsNullOrWhiteSpace(sessionId) ? null : sessionId;
