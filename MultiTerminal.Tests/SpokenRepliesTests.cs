@@ -204,6 +204,36 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
+        public void Who_is_speaking_is_reported_once_per_reply_including_when_stopped()
+        {
+            var events = new BlockingCollection<string>();
+            using var speech = Service();
+            speech.Started += t => events.Add("start " + t);
+            speech.Ended += t => events.Add("end " + t);
+
+            speech.Speak("a", new[] { "1", "2" });
+            var first = _player.Next();
+            Assert.True(events.TryTake(out var e1, Limit));
+            Assert.Equal("start a", e1);
+            first.Ended.SetResult();
+            _player.Next().Ended.SetResult(); // the second sentence starts nothing new
+            Assert.True(events.TryTake(out var e2, Limit));
+            Assert.Equal("end a", e2);
+
+            speech.Speak("b", new[] { "3" });
+            _player.Next();
+            speech.Stop("b");
+            Assert.True(events.TryTake(out var e3, Limit));
+            Assert.True(events.TryTake(out var e4, Limit));
+            Assert.Equal(("start b", "end b"), (e3, e4));
+
+            _engine.Fails = s => s == "4";
+            speech.Speak("c", new[] { "4" });
+            Assert.True(_errors.TryTake(out _, Limit));
+            Assert.False(events.TryTake(out var none, 300), "a reply never heard is not reported: " + none);
+        }
+
+        [Fact]
         public void A_failure_is_reported_and_the_next_reply_still_plays()
         {
             _engine.Fails = s => s == "1";

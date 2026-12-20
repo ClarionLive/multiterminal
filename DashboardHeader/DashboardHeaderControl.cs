@@ -63,6 +63,12 @@ namespace MultiTerminal.DashboardHeader
         public event Action ShowChatHistoryRequested;
         public event Action DashboardReady;
 
+        /// <summary>The "is speaking" label was clicked: go to that terminal (ticket ed6ad40e).</summary>
+        public event Action SpeakingShowRequested;
+
+        /// <summary>The stop button beside the "is speaking" label was clicked.</summary>
+        public event Action SpeakingStopRequested;
+
         /// <summary>The projects the Launch Project picker lists, and the current project's id.</summary>
         [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public Func<(IReadOnlyList<HeaderProjectItem> Projects, string CurrentProjectId)> ProjectListProvider { get; set; }
@@ -301,6 +307,8 @@ namespace MultiTerminal.DashboardHeader
                 case "grid_h3": GridLayoutRequested?.Invoke("h3"); break;
                 case "grid_v3": GridLayoutRequested?.Invoke("v3"); break;
                 case "grid_reset": GridLayoutRequested?.Invoke("reset"); break;
+                case "speaking_show": SpeakingShowRequested?.Invoke(); break;
+                case "speaking_stop": SpeakingStopRequested?.Invoke(); break;
             }
         }
 
@@ -583,6 +591,12 @@ namespace MultiTerminal.DashboardHeader
         public void UpdatePanelState(string panel, bool visible)
         {
             PostJsonMessage($"{{\"type\":\"panel_state\",\"panel\":\"{EscapeJson(panel)}\",\"visible\":{(visible ? "true" : "false")}}}");
+        }
+
+        /// <summary>Shows "<paramref name="name"/> is speaking" in the bar; null or empty hides it.</summary>
+        public void UpdateSpeaking(string name)
+        {
+            PostJsonMessage($"{{\"type\":\"speaking\",\"name\":\"{EscapeJson(name ?? string.Empty)}\"}}");
         }
 
         public void UpdateVersion(string version)

@@ -16,6 +16,9 @@ namespace MultiTerminal
         private readonly SpeechModelStore _speechModel = new SpeechModelStore();
         private SpeechService _speech;
 
+        // The pane whose reply is being heard, for the top bar's label and stop button (ticket ed6ad40e).
+        private string _speakingDocId;
+
         /// <summary>Called once, when the broker exists.</summary>
         private void StartSpokenReplies()
         {
@@ -24,6 +27,8 @@ namespace MultiTerminal
                 new WaveOutSpeechPlayer(),
                 () => (_settings.GetSpeechVoice(), _settings.GetSpeechSpeed()));
             _speech.Failed += OnSpeechFailed;
+            _speech.Started += docId => PostUi(() => ShowSpeaking(docId, true));
+            _speech.Ended += docId => PostUi(() => ShowSpeaking(docId, false));
             _mcpServer.Broker.SpokenReplyReceived = (docId, text) =>
             {
                 var sentences = SpokenReplyText.Sentences(text); // here, on the request's thread, not the UI's
@@ -125,6 +130,34 @@ namespace MultiTerminal
         {
             _debugLogService?.Warning("SpokenReplies", problem);
             PostUi(() => _gridManager?.GetTerminalDocuments().FirstOrDefault(d => string.Equals(d.DocId, docId, StringComparison.Ordinal))?.TurnSpeakerOff(problem));
+        }
+
+        /// <summary>The top bar's "is speaking" label: go to that terminal.</summary>
+        private void ShowSpeakingPane()
+        {
+            if (FindPane(_speakingDocId) is { } pane) BringPaneToFront(pane);
+        }
+
+        private TerminalDocument FindPane(string docId) =>
+            docId == null ? null : _gridManager?.GetTerminalDocuments().FirstOrDefault(d => string.Equals(d.DocId, docId, StringComparison.Ordinal));
+
+        /// <summary>The top bar says who is speaking, and that pane's speaker pulses, while its reply is heard.</summary>
+        private void ShowSpeaking(string docId, bool speaking)
+        {
+            var pane = FindPane(docId);
+            pane?.SetSpeaking(speaking);
+            if (speaking)
+            {
+                if (pane == null) return; // Settings' Test button
+                _speakingDocId = docId;
+                string name = string.IsNullOrWhiteSpace(pane.OriginalAgentName) ? pane.Text : pane.OriginalAgentName;
+                _dashboardHeader?.UpdateSpeaking(name);
+            }
+            else if (docId == _speakingDocId)
+            {
+                _speakingDocId = null;
+                _dashboardHeader?.UpdateSpeaking(null);
+            }
         }
 
         private TerminalDocument FindSpeakingPane(string docId) =>
