@@ -152,11 +152,13 @@ namespace MultiTerminal
                 _speakingDocId = docId;
                 string name = string.IsNullOrWhiteSpace(pane.OriginalAgentName) ? pane.Text : pane.OriginalAgentName;
                 _dashboardHeader?.UpdateSpeaking(name);
+                _attentionPanel?.SetSpeakingAgent(pane.OriginalAgentName);
             }
             else if (docId == _speakingDocId)
             {
                 _speakingDocId = null;
                 _dashboardHeader?.UpdateSpeaking(null);
+                _attentionPanel?.SetSpeakingAgent(null);
             }
         }
 
@@ -166,7 +168,9 @@ namespace MultiTerminal
         private void SpeakReply(string docId, IReadOnlyList<string> sentences)
         {
             var doc = FindSpeakingPane(docId);
-            if (doc != null) _speech?.Speak(docId, sentences, (_settings.GetSpeechVoiceFor(doc.OriginalAgentName), _settings.GetSpeechSpeed()));
+            if (doc == null) return;
+            if (_settings.GetSpeechSayName()) sentences = SpokenReplyText.WithName(sentences, doc.OriginalAgentName);
+            _speech?.Speak(docId, sentences, (_settings.GetSpeechVoiceFor(doc.OriginalAgentName), _settings.GetSpeechSpeed()));
         }
     }
 }

@@ -64,6 +64,20 @@ namespace MultiTerminal.Services.Speech
             }
         }
 
+        /// <summary>
+        /// The sentences with "<paramref name="agent"/> here." in front (ticket 41e0cb05), so the Owner knows who is
+        /// talking without looking. Only a name that reads as words is said; nothing is added when there is none or
+        /// nothing to say.
+        /// </summary>
+        public static IReadOnlyList<string> WithName(IReadOnlyList<string> sentences, string agent)
+        {
+            string name = agent?.Trim();
+            if (sentences == null || sentences.Count == 0 || string.IsNullOrEmpty(name) || name.Length > 40
+                || !name.Any(char.IsLetter) || !name.All(c => char.IsLetterOrDigit(c) || c is ' ' or '-' or '_' or '.' or '\''))
+                return sentences;
+            return new[] { name.Replace('_', ' ').Replace('-', ' ') + " here." }.Concat(sentences).ToList();
+        }
+
         private static Regex Make(string pattern, RegexOptions options = RegexOptions.None) =>
             new Regex(pattern, options | RegexOptions.CultureInvariant, RegexTimeout);
 

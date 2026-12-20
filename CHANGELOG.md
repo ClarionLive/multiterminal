@@ -139,7 +139,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing is sent anywhere. Off until you turn it on. (Needs the matching
   plugin update.) Right-click the speaker to give each agent its own voice.
   While an agent talks, the top bar says who (click it to go to that terminal,
-  or ■ to stop) and its speaker button pulses.
+  or ■ to stop) and its speaker button pulses. Each reply starts with the agent's
+  name ("Alice here."; Settings can turn that off), and the Attention pane marks
+  the speaking agent's card.
 - **Move Project.** Project Settings > Paths can move a project's folder, on the
   same drive or to another, and updates its notes, sessions, task worktrees and
   Claude Code history to match. "Folder was moved…" re-points a project whose
