@@ -78,6 +78,9 @@ namespace MultiTerminal.Tests
             $"{Node} {Script} serve --cwd {Folder}\\sub\\dir",
             // Unquoted node path, forward-slash script path.
             $"node {Script.Replace('\\', '/')} serve --cwd {Folder}",
+            // The marketplace install of the plugin, and another version folder.
+            $"{Node} C:\\Users\\x\\.claude\\plugins\\marketplaces\\openai-codex\\plugins\\codex\\scripts\\app-server-broker.mjs serve --cwd {Folder}",
+            $"{Node} C:\\Users\\x\\.claude\\plugins\\cache\\OpenAI-Codex\\codex\\2.3.0-beta\\scripts\\APP-SERVER-BROKER.MJS serve --cwd {Folder}",
         };
 
         [Theory]
@@ -105,6 +108,10 @@ namespace MultiTerminal.Tests
             // Not node at all, even with the broker words in the arguments.
             $"\"H:\\Deploy\\MultiTerminal.exe\" {Script} serve --cwd {Folder}",
             $"\"C:\\Windows\\System32\\cmd.exe\" /c node {Script} serve --cwd {Folder}",
+            // A script of the right name outside a Codex plugin folder, or not in scripts\.
+            $"{Node} C:\\evil\\scripts\\app-server-broker.mjs serve --cwd {Folder}",
+            $"{Node} C:\\Users\\x\\.claude\\plugins\\cache\\openai-codex\\codex\\1.0.6\\app-server-broker.mjs serve --cwd {Folder}",
+            $"{Node} app-server-broker.mjs serve --cwd {Folder}",
             // Broker with no or empty cwd, or a relative one.
             $"{Node} {Script} serve --endpoint x",
             $"{Node} {Script} serve --cwd",
@@ -138,6 +145,49 @@ namespace MultiTerminal.Tests
         {
             var args = CodexBrokerReaper.SplitCommandLine("a \"b c\" d\\\\\" e\" \"f\\\"g\" h\\i");
             Assert.Equal(new[] { "a", "b c", "d\\ e", "f\"g", "h\\i" }, args);
+        }
+
+        /// <summary>
+        /// <c>""</c> handling, with the expected values MEASURED from shell32's
+        /// <c>CommandLineToArgvW</c> on Windows 11 (what libuv uses for node's argv): inside quotes
+        /// <c>""</c> is a literal quote that also ends the quoted run.
+        /// </summary>
+        [Theory]
+        [InlineData("x \"a\"\"b\" c", new[] { "x", "a\"b c" })]
+        [InlineData("x \"a\"\"\" c", new[] { "x", "a\" c" })]
+        [InlineData("x \"\"\"a\" c", new[] { "x", "\"a c" })]
+        [InlineData("x \"\" c", new[] { "x", "", "c" })]
+        [InlineData("x a\"\"b c", new[] { "x", "ab", "c" })]
+        [InlineData("x \"a b\"c d", new[] { "x", "a bc", "d" })]
+        [InlineData("x \"ab\\\\\" c", new[] { "x", "ab\\", "c" })]
+        [InlineData("x \"a b", new[] { "x", "a b" })]
+        [InlineData("\"C:\\p q\\node.exe\" \"a\"\"b c\" d", new[] { "C:\\p q\\node.exe", "a\"b", "c d" })]
+        public void SplitCommandLine_DoubledQuotes_MatchCommandLineToArgvW(string commandLine, string[] expected)
+        {
+            Assert.Equal(expected, CodexBrokerReaper.SplitCommandLine(commandLine));
+        }
+
+        [Theory]
+        [InlineData("C:\\r\\.claude\\worktrees\\abcd1234", "C:\\r", true)]
+        [InlineData("C:\\r\\.claude\\worktrees\\abcd1234--bob", "C:\\r", true)]
+        [InlineData("C:\\r\\.claude\\worktrees\\notanid1", "C:\\r", false)]
+        [InlineData("C:\\abcd1234", "C:\\abcd1234", false)]               // the repo root itself
+        [InlineData("C:\\abcd1234", "C:\\abcd1234\\inner\\repo", false)]  // an ancestor of the repo
+        [InlineData("relative\\abcd1234", "C:\\r", false)]
+        public void IsReapableWorktreePath_ShapeGate(string worktreePath, string repoRoot, bool expected)
+        {
+            Assert.Equal(expected, WorktreeManager.IsReapableWorktreePath(worktreePath, repoRoot));
+        }
+
+        [Fact]
+        public void IsLockedInPorcelain_ReadsOnlyTheTargetsBlock()
+        {
+            string porcelain =
+                "worktree C:/r\nHEAD 1\nbranch refs/heads/master\n\n" +
+                "worktree C:/r/.claude/worktrees/abcd1234\nHEAD 2\nbranch refs/heads/task/abcd1234\n\n" +
+                "worktree C:/r/.claude/worktrees/abcd5678\nHEAD 3\nbranch refs/heads/task/abcd5678\nlocked busy\n";
+            Assert.False(WorktreeManager.IsLockedInPorcelain(porcelain, "C:\\r\\.claude\\worktrees\\abcd1234"));
+            Assert.True(WorktreeManager.IsLockedInPorcelain(porcelain, "C:\\r\\.claude\\worktrees\\abcd5678"));
         }
 
         // ---- reaper over a fake process table --------------------------------------------------
@@ -194,7 +244,124 @@ namespace MultiTerminal.Tests
             Assert.Equal(0, new CodexBrokerReaper(host2).StopBrokersIn(Folder));
         }
 
+        [Fact]
+        public void StopBrokersIn_UnreadableImageName_IsNotKilled()
+        {
+            var host = new FakeHost();
+            host.Add(22, "node", $"{Node} {Script} serve --cwd {Folder}");
+            host.ReopenName[22] = null;
+
+            Assert.Equal(0, new CodexBrokerReaper(host).StopBrokersIn(Folder));
+            Assert.Empty(host.Killed);
+        }
+
+        [Fact]
+        public void StopBrokersIn_ClearsPluginState_OnlyAfterAStop()
+        {
+            var cleared = new List<string>();
+            var host = new FakeHost();
+            host.Add(40, "node", $"{Node} {Script} serve --cwd {Folder}");
+            var reaper = new CodexBrokerReaper(host, cleared.Add);
+
+            Assert.Equal(1, reaper.StopBrokersIn(Folder));
+            Assert.Equal(new[] { Folder }, cleared);
+
+            // Nothing left to stop: the state is not touched again.
+            Assert.Equal(0, reaper.StopBrokersIn(Folder));
+            Assert.Single(cleared);
+
+            // A throwing state clear never escapes.
+            var host2 = new FakeHost();
+            host2.Add(41, "node", $"{Node} {Script} serve --cwd {Folder}");
+            Assert.Equal(1, new CodexBrokerReaper(host2, _ => throw new IOException("locked")).StopBrokersIn(Folder));
+        }
+
+        [Fact]
+        public void ClearBrokerStateFor_DeletesTheWorktreesBrokerJson_AndSessionDir()
+        {
+            string pluginData = NewTempDir("mt_reaper_plugindata");
+            string repo = NewTempDir("mt_reaper_staterepo");
+            Directory.CreateDirectory(Path.Combine(repo, ".git"));
+            // A janitor orphan: no .git link of its own, so a naive git-root walk would land on `repo`.
+            string worktree = Path.Combine(repo, ".claude", "worktrees", "abcd1234");
+            Directory.CreateDirectory(worktree);
+
+            string sessionDir = Path.Combine(Path.GetTempPath(), $"cxc-mtreaper{Guid.NewGuid():N}");
+            Directory.CreateDirectory(sessionDir);
+            _cleanupDirs.Add(sessionDir);
+
+            string stateDir = Path.Combine(pluginData, "state", CodexBrokerHealthService.ComputeSlugAndHash(worktree));
+            string repoStateDir = Path.Combine(pluginData, "state", CodexBrokerHealthService.ComputeSlugAndHash(repo));
+            Directory.CreateDirectory(stateDir);
+            Directory.CreateDirectory(repoStateDir);
+            string brokerJson = Path.Combine(stateDir, "broker.json");
+            string repoBrokerJson = Path.Combine(repoStateDir, "broker.json");
+            string deadPipe = $"pipe:\\\\.\\pipe\\mt-reaper-test-dead-{Guid.NewGuid():N}";
+            File.WriteAllText(brokerJson, System.Text.Json.JsonSerializer.Serialize(new { endpoint = deadPipe, pid = 2147483000, sessionDir }));
+            File.WriteAllText(repoBrokerJson, System.Text.Json.JsonSerializer.Serialize(new { endpoint = deadPipe, pid = 2147483000 }));
+
+            string previous = Environment.GetEnvironmentVariable("CLAUDE_PLUGIN_DATA");
+            Environment.SetEnvironmentVariable("CLAUDE_PLUGIN_DATA", pluginData);
+            try
+            {
+                var result = CodexBrokerHealthService.ClearBrokerStateFor(worktree);
+
+                Assert.False(File.Exists(brokerJson), "the stopped broker's broker.json is cleared");
+                Assert.False(Directory.Exists(sessionDir), "its cxc-* session dir is cleared");
+                Assert.True(File.Exists(repoBrokerJson), "the main checkout's state is not touched");
+                Assert.Contains(brokerJson, result.CleanedFiles);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("CLAUDE_PLUGIN_DATA", previous);
+            }
+        }
+
         // ---- the real process-table host, against a child this test owns -----------------------
+
+        [Fact]
+        public void WindowsHost_KillTree_AlreadyExited_CountsAsStopped()
+        {
+            string dir = NewTempDir("mt_reaper_exited");
+            var holder = StartHolder(dir);
+
+            using var handle = new WindowsCodexBrokerProcessHost().Open(holder.Id);
+            Assert.NotNull(handle);
+            holder.Kill();
+            holder.WaitForExit(5000);
+
+            // GetProcessById no longer finds it; the held handle shows it has exited.
+            Assert.True(handle.KillTree());
+        }
+
+        [Fact]
+        public void WindowsHost_KillTree_WaitsForDescendants_SoTheFolderIsFree()
+        {
+            string dir = NewTempDir("mt_reaper_tree");
+            // cmd.exe (root) runs ping (child); both are cwd'd in the folder.
+            var psi = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                WorkingDirectory = dir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+            };
+            psi.ArgumentList.Add("/c");
+            psi.ArgumentList.Add("ping -n 120 127.0.0.1");
+            var root = Process.Start(psi);
+            _holders.Add(root);
+            System.Threading.Thread.Sleep(500); // let cmd start its child
+
+            using (var handle = new WindowsCodexBrokerProcessHost().Open(root.Id))
+            {
+                Assert.True(handle.KillTree());
+            }
+
+            // No retry: once KillTree returns, nothing in the tree still pins the folder.
+            Directory.Delete(dir, recursive: false);
+            Assert.False(Directory.Exists(dir));
+        }
 
         [Fact]
         public void WindowsHost_ReadsCommandLine_AndKillsTree_OfOwnChild()
@@ -244,7 +411,7 @@ namespace MultiTerminal.Tests
         {
             string repo = NewRepo();
             var mgr = new WorktreeManager(_db);
-            var wt = await mgr.CreateForTaskAsync("cdx12345", "Alice", isAssignee: true, repo);
+            var wt = await mgr.CreateForTaskAsync("cd012345", "Alice", isAssignee: true, repo);
 
             var holder = StartHolder(wt.WorktreePath);
             var host = new FakeHost();
@@ -260,7 +427,7 @@ namespace MultiTerminal.Tests
             };
             mgr.BrokerReaper = new CodexBrokerReaper(host);
 
-            bool pruned = await mgr.PruneForTaskAsync("cdx12345", "Alice", repo);
+            bool pruned = await mgr.PruneForTaskAsync("cd012345", "Alice", repo);
 
             Assert.True(pruned);
             Assert.True(registeredAtKill, "the broker must be stopped before git removes the worktree");
@@ -273,15 +440,96 @@ namespace MultiTerminal.Tests
         {
             string repo = NewRepo();
             var mgr = new WorktreeManager(_db);
-            var wt = await mgr.CreateForTaskAsync("cdx12346", "Alice", isAssignee: true, repo);
+            var wt = await mgr.CreateForTaskAsync("cd012346", "Alice", isAssignee: true, repo);
 
             var host = new FakeHost();
             host.Add(4242, "node", $"{Node} {Script} serve --cwd {wt.WorktreePath}-other");
             mgr.BrokerReaper = new CodexBrokerReaper(host);
 
-            Assert.True(await mgr.PruneForTaskAsync("cdx12346", "Alice", repo));
+            Assert.True(await mgr.PruneForTaskAsync("cd012346", "Alice", repo));
             Assert.Empty(host.Killed);
             Assert.False(Directory.Exists(wt.WorktreePath));
+        }
+
+        [Fact]
+        public async Task Prune_DirtyWorktree_LeavesBrokerRunning()
+        {
+            string repo = NewRepo();
+            var mgr = new WorktreeManager(_db);
+            var wt = await mgr.CreateForTaskAsync("cd012347", "Alice", isAssignee: true, repo);
+            File.WriteAllText(Path.Combine(wt.WorktreePath, "untracked.txt"), "work in progress");
+
+            var host = new FakeHost();
+            host.Add(4243, "node", $"{Node} {Script} serve --cwd {wt.WorktreePath}");
+            mgr.BrokerReaper = new CodexBrokerReaper(host);
+
+            // git refuses the dirty tree, so the prune fails — and the broker must survive it.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => mgr.PruneForTaskAsync("cd012347", "Alice", repo));
+            Assert.Empty(host.Killed);
+            Assert.True(Directory.Exists(wt.WorktreePath));
+        }
+
+        [Fact]
+        public async Task Prune_LockedWorktree_LeavesBrokerRunning()
+        {
+            string repo = NewRepo();
+            var mgr = new WorktreeManager(_db);
+            var wt = await mgr.CreateForTaskAsync("cd012348", "Alice", isAssignee: true, repo);
+            RunGit(repo, "worktree", "lock", wt.WorktreePath);
+
+            var host = new FakeHost();
+            host.Add(4244, "node", $"{Node} {Script} serve --cwd {wt.WorktreePath}");
+            mgr.BrokerReaper = new CodexBrokerReaper(host);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(() => mgr.PruneForTaskAsync("cd012348", "Alice", repo));
+            Assert.Empty(host.Killed);
+            Assert.True(Directory.Exists(wt.WorktreePath));
+        }
+
+        /// <summary>
+        /// A broker that was not there for the first reap (started between the reap and the
+        /// remove) still pins the folder: git empties and unregisters the worktree, fails the
+        /// rmdir, and the fallback reaps again and removes the empty folder.
+        /// </summary>
+        [Fact]
+        public async Task Prune_BrokerAppearingAfterFirstReap_IsReapedInTheFallback()
+        {
+            string repo = NewRepo();
+            var mgr = new WorktreeManager(_db);
+            var wt = await mgr.CreateForTaskAsync("cd012349", "Alice", isAssignee: true, repo);
+
+            var holder = StartHolder(wt.WorktreePath);
+            var host = new FakeHost();
+            host.Add(holder.Id, "node", $"{Node} {Script} serve --cwd {wt.WorktreePath}", visibleFromListCall: 2);
+            host.OnKill = _ =>
+            {
+                holder.Kill();
+                holder.WaitForExit(5000);
+            };
+            mgr.BrokerReaper = new CodexBrokerReaper(host);
+
+            Assert.True(await mgr.PruneForTaskAsync("cd012349", "Alice", repo));
+            Assert.Equal(new[] { holder.Id }, host.Killed);
+            Assert.False(Directory.Exists(wt.WorktreePath), "the fallback rmdir removes the emptied folder");
+        }
+
+        [Fact]
+        public async Task Prune_NonMtShapedPath_NeverReaps()
+        {
+            string repo = NewRepo();
+            var mgr = new WorktreeManager(_db);
+            // A record pointing at a folder that is not an MT worktree id (as a corrupted row might).
+            string odd = Path.Combine(repo, ".claude", "worktrees", "not-an-id");
+            RunGit(repo, "worktree", "add", "-b", "task/odd", odd);
+            _db.SaveWorktreeRecord("cd01234a", agentName: "Alice", worktreePath: odd, branchName: "task/odd", isCanonical: true);
+
+            var host = new FakeHost();
+            host.Add(4245, "node", $"{Node} {Script} serve --cwd {odd}");
+            mgr.BrokerReaper = new CodexBrokerReaper(host);
+
+            Assert.True(await mgr.PruneForTaskAsync("cd01234a", "Alice", repo));
+            Assert.Empty(host.Killed);
+            Assert.Equal(0, host.ListCalls);
         }
 
         // ---- janitor Pass 3 --------------------------------------------------------------------
@@ -366,14 +614,19 @@ namespace MultiTerminal.Tests
 
             public int ListCalls { get; private set; }
 
-            public void Add(int pid, string name, string commandLine) =>
+            private readonly Dictionary<int, int> _visibleFromCall = new Dictionary<int, int>();
+
+            public void Add(int pid, string name, string commandLine, int visibleFromListCall = 1)
+            {
                 _candidates.Add(new CodexBrokerCandidate(pid, name, commandLine));
+                _visibleFromCall[pid] = visibleFromListCall;
+            }
 
             public IReadOnlyList<CodexBrokerCandidate> ListCandidates()
             {
                 ListCalls++;
                 if (ThrowOnList) throw new InvalidOperationException("boom");
-                return _candidates;
+                return _candidates.FindAll(c => ListCalls >= _visibleFromCall[c.Pid] && !Killed.Contains(c.Pid));
             }
 
             public ICodexBrokerProcessHandle Open(int pid)
@@ -403,11 +656,12 @@ namespace MultiTerminal.Tests
 
                 public string ReadCommandLine() => _commandLine;
 
-                public void KillTree()
+                public bool KillTree()
                 {
                     if (_owner.ThrowOnKill) throw new InvalidOperationException("access denied");
                     _owner.Killed.Add(_pid);
                     _owner.OnKill?.Invoke(_pid);
+                    return true;
                 }
 
                 public void Dispose()

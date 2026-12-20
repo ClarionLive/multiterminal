@@ -32,6 +32,11 @@ namespace MultiTerminal.Services
         private readonly TaskDatabase _db;
         private readonly WorktreeActivityCallback _activitySink;
 
+        // Bounded rmdir retry for an emptied worktree folder whose holder was just stopped
+        // (see DeleteEmptyDirWithRetryAsync): 5 attempts, 200 ms apart, under a second in all.
+        private const int RmdirRetryAttempts = 5;
+        private const int RmdirRetryDelayMs = 200;
+
         /// <summary>
         /// Activity-log callback signature: <c>(action, content, relatedId)</c>.
         /// Lets <see cref="WorktreeManager"/> surface notable events (e.g. a
@@ -450,11 +455,28 @@ namespace MultiTerminal.Services
             // A Codex plugin broker started with --cwd in this worktree holds it as its process
             // cwd forever (its SessionEnd hook only reaps the session's own cwd), which turns the
             // remove below into a permission-denied failure and a stranded dir. Stop those
-            // brokers first. Never throws; a failure just leaves the old behaviour.
-            await StopCodexBrokersInAsync(record.WorktreePath).ConfigureAwait(false);
+            // brokers first — but only for an MT-shaped worktree path, and only when the remove
+            // can succeed: git refuses a worktree with modified/untracked files or a lock, and
+            // killing a broker the user may still be using for a prune that then fails is pure loss.
+            bool reapAllowed = IsReapableWorktreePath(record.WorktreePath, repoRoot)
+                && await IsRemovableWorktreeAsync(repoRoot, record.WorktreePath).ConfigureAwait(false);
+            if (reapAllowed)
+            {
+                await StopCodexBrokersInAsync(record.WorktreePath).ConfigureAwait(false);
+            }
 
             var (exitCode, stdout, stderr) = await GitExec.RunAsync(
                 repoRoot, "worktree", "remove", record.WorktreePath).ConfigureAwait(false);
+
+            // Still registered after a failure that the pre-check said git would not refuse:
+            // a broker may have started (or survived) since. Reap and retry the remove once.
+            if (exitCode != 0 && reapAllowed
+                && !await IsWorktreeUnregisteredAsync(repoRoot, record.WorktreePath).ConfigureAwait(false)
+                && await StopCodexBrokersInAsync(record.WorktreePath).ConfigureAwait(false) > 0)
+            {
+                (exitCode, stdout, stderr) = await GitExec.RunAsync(
+                    repoRoot, "worktree", "remove", record.WorktreePath).ConfigureAwait(false);
+            }
 
             if (exitCode != 0)
             {
@@ -470,14 +492,24 @@ namespace MultiTerminal.Services
                 // time). Detect by re-querying `git worktree list`; if the
                 // path is gone from git's view, treat as partial success.
 #pragma warning disable CA3003
+                //
+                // Measured (git 2.x, Windows 11): with a process cwd'd in the worktree, a clean
+                // `git worktree remove` deletes the contents, UNREGISTERS the worktree, then fails
+                // the top-level rmdir ("Permission denied", exit 255); a second remove then fails
+                // "is not a working tree" (exit 128). So the recovery from here is a plain rmdir,
+                // never another git remove. Because git only gets this far on a tree it judged
+                // clean, stopping a broker that holds the now-empty folder loses nothing.
                 if (await IsWorktreeUnregisteredAsync(repoRoot, record.WorktreePath).ConfigureAwait(false))
                 {
+                    if (IsReapableWorktreePath(record.WorktreePath, repoRoot)
+                        && Directory.Exists(record.WorktreePath))
+                    {
+                        await StopCodexBrokersInAsync(record.WorktreePath).ConfigureAwait(false);
+                    }
+
                     try
                     {
-                        if (Directory.Exists(record.WorktreePath))
-                        {
-                            Directory.Delete(record.WorktreePath, recursive: false);
-                        }
+                        await DeleteEmptyDirWithRetryAsync(record.WorktreePath).ConfigureAwait(false);
                     }
                     catch (Exception rmdirEx) when (rmdirEx is IOException || rmdirEx is UnauthorizedAccessException)
                     {
@@ -535,18 +567,109 @@ namespace MultiTerminal.Services
         /// <see cref="CodexBrokerReaper"/>). Runs off the caller's thread because a kill waits
         /// briefly for the process to exit. Never throws.
         /// </summary>
-        private async Task StopCodexBrokersInAsync(string worktreePath)
+        private async Task<int> StopCodexBrokersInAsync(string worktreePath)
         {
             var reaper = BrokerReaper;
-            if (reaper == null) return;
+            if (reaper == null) return 0;
             try
             {
-                await Task.Run(() => reaper.StopBrokersIn(worktreePath)).ConfigureAwait(false);
+                return await Task.Run(() => reaper.StopBrokersIn(worktreePath)).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 Debug.WriteLine($"[WorktreeManager] Codex broker reap for '{worktreePath}' failed (ignored): {ex.Message}");
+                return 0;
             }
+        }
+
+        /// <summary>
+        /// Shape gate for reaping: the folder name must be an MT worktree id
+        /// (<see cref="WorktreeLayout.IsWorktreeIdSegment"/>, the janitor's check) and the folder
+        /// must not be the repo root or one of its ancestors. A record that somehow points
+        /// elsewhere is still pruned as before, just without stopping any broker.
+        /// </summary>
+        internal static bool IsReapableWorktreePath(string worktreePath, string repoRoot)
+        {
+            string wt = CodexBrokerReaper.NormalizeFolder(worktreePath);
+            string root = CodexBrokerReaper.NormalizeFolder(repoRoot, allowRoot: true);
+            bool ok = wt != null
+                && WorktreeLayout.IsWorktreeIdSegment(Path.GetFileName(wt))
+                && (root == null
+                    || (!string.Equals(wt, root, StringComparison.OrdinalIgnoreCase)
+                        && !root.StartsWith(wt + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)));
+            if (!ok)
+            {
+                CodexBrokerReaper.Log(Models.DebugLogLevel.Warning, $"Not reaping Codex brokers for '{worktreePath}' (repo '{repoRoot}'): not an MT worktree path");
+            }
+
+            return ok;
+        }
+
+        /// <summary>
+        /// True when a plain <c>git worktree remove</c> would not refuse the worktree: no
+        /// modified or untracked files (the same status query git runs, so ignored files do not
+        /// count) and not locked. False when either query fails — we then leave brokers alone.
+        /// </summary>
+        private static async Task<bool> IsRemovableWorktreeAsync(string repoRoot, string worktreePath)
+        {
+            var (statusExit, statusOut, _) = await GitExec.RunAsync(
+                worktreePath, "status", "--porcelain", "--ignore-submodules=none").ConfigureAwait(false);
+            if (statusExit != 0 || !string.IsNullOrWhiteSpace(statusOut)) return false;
+
+            var (listExit, listOut, _) = await GitExec.RunAsync(
+                repoRoot, "worktree", "list", "--porcelain").ConfigureAwait(false);
+            if (listExit != 0) return false;
+            return !IsLockedInPorcelain(listOut, worktreePath);
+        }
+
+        /// <summary>
+        /// True when the <c>git worktree list --porcelain</c> block for
+        /// <paramref name="worktreePath"/> carries a <c>locked</c> line.
+        /// </summary>
+        internal static bool IsLockedInPorcelain(string porcelain, string worktreePath)
+        {
+            string target = NormalizePath(worktreePath);
+            bool inTarget = false;
+            using var reader = new StringReader(porcelain ?? string.Empty);
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                if (line.StartsWith("worktree ", StringComparison.Ordinal))
+                {
+                    inTarget = string.Equals(NormalizePath(line.Substring("worktree ".Length).Trim()), target, StringComparison.OrdinalIgnoreCase);
+                }
+                else if (inTarget && (line == "locked" || line.StartsWith("locked ", StringComparison.Ordinal)))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// rmdir (non-recursive) with a bounded retry: a just-stopped holder's handles can take
+        /// a moment to close. Rethrows the last failure after <see cref="RmdirRetryAttempts"/>.
+        /// </summary>
+        internal static async Task DeleteEmptyDirWithRetryAsync(string dir)
+        {
+            Exception last = null;
+            for (int attempt = 1; attempt <= RmdirRetryAttempts; attempt++)
+            {
+                try
+                {
+                    if (Directory.Exists(dir)) Directory.Delete(dir, recursive: false);
+                    return;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    last = ex;
+                    if (attempt < RmdirRetryAttempts)
+                        await Task.Delay(RmdirRetryDelayMs).ConfigureAwait(false);
+                }
+            }
+
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(last);
         }
 
         /// <summary>

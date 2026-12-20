@@ -100,42 +100,30 @@ namespace MultiTerminal.Services
         /// <summary>
         /// Pass 3's rmdir of an empty, unregistered, MT-shaped orphan dir. When the rmdir is
         /// refused, a Codex plugin broker whose <c>--cwd</c> is in the dir is the usual holder
-        /// (its process cwd pins the folder forever): stop those brokers and retry ONCE. When no
-        /// broker was stopped the original failure is rethrown so the caller counts the strand.
-        /// Only ever called after the registered-worktree check, so a dir git still lists is never
-        /// touched here.
+        /// (its process cwd pins the folder forever): stop those brokers, then retry the rmdir
+        /// with a short bounded backoff (<see cref="WorktreeManager.DeleteEmptyDirWithRetryAsync"/>)
+        /// while the stopped processes' handles close. When no broker was stopped the original
+        /// failure is rethrown so the caller counts the strand. Only ever called after the
+        /// registered-worktree check, so a dir git still lists is never touched here. Async and
+        /// off-thread throughout: the sweep runs from a timer, and neither the kill wait nor the
+        /// backoff may block a thread it does not own.
         /// </summary>
-        private void DeleteOrphanDirReapingBrokers(string dir)
+        private async Task DeleteOrphanDirReapingBrokersAsync(string dir)
         {
             try
             {
                 Directory.Delete(dir, recursive: false);
+                return;
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             {
                 var reaper = BrokerReaper;
-                if (reaper == null || reaper.StopBrokersIn(dir) == 0) throw;
+                if (reaper == null || await Task.Run(() => reaper.StopBrokersIn(dir)).ConfigureAwait(false) == 0) throw;
                 Debug.WriteLine($"[WorktreeJanitor] Pass 3: stopped Codex broker(s) holding {dir}; retrying rmdir");
-
-                // One retry, with a short grace for the broker's children (codex.js / codex.exe),
-                // whose exit the tree kill does not wait for, to release their cwd handles.
-                for (int attempt = 1; ; attempt++)
-                {
-                    try
-                    {
-                        Directory.Delete(dir, recursive: false);
-                        return;
-                    }
-                    catch (Exception retryEx) when ((retryEx is IOException || retryEx is UnauthorizedAccessException) && attempt < OrphanRetryAttempts)
-                    {
-                        System.Threading.Thread.Sleep(OrphanRetryDelayMs);
-                    }
-                }
             }
-        }
 
-        private const int OrphanRetryAttempts = 5;
-        private const int OrphanRetryDelayMs = 200;
+            await WorktreeManager.DeleteEmptyDirWithRetryAsync(dir).ConfigureAwait(false);
+        }
 
         /// <summary>
         /// Activity-log callback signature. Caller wires this to
@@ -617,7 +605,7 @@ namespace MultiTerminal.Services
                             if (!WorktreeLayout.IsWorktreeIdSegment(Path.GetFileName(child))) continue;
                             if (!IsDirectoryEmpty(child)) continue;
 
-                            DeleteOrphanDirReapingBrokers(child);
+                            await DeleteOrphanDirReapingBrokersAsync(child).ConfigureAwait(false);
                             result.OrphansRemoved++;
                             recordActivity?.Invoke(
                                 "janitor_orphan_removed",
