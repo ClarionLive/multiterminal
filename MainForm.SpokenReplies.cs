@@ -35,6 +35,9 @@ namespace MultiTerminal
         {
             doc.SpeakerClicked += (s, e) => ToggleSpeaker(doc);
             doc.SpeakerMenuRequested += (s, at) => ShowVoiceMenu(doc, at);
+
+            // The agent's name arrives after the pane is made and can change, so the voice is looked up when shown.
+            doc.SpeakerHovered += (s, e) => ShowPaneVoice(doc);
             ShowPaneVoice(doc);
             doc.FormClosed += (s, e) => _speech?.Stop(doc.DocId);
             if (doc.Terminal != null) doc.Terminal.KeyboardInput += (s, e) => _speech?.Stop(doc.DocId);
@@ -78,7 +81,11 @@ namespace MultiTerminal
 #pragma warning disable CA2000 // disposed when it closes (below)
             var menu = new ContextMenuStrip { ShowCheckMargin = true, ShowImageMargin = false };
 #pragma warning restore CA2000
-            menu.Closed += (s, e) => BeginInvoke(new Action(menu.Dispose));
+            menu.Closed += (s, e) =>
+            {
+                doc.FocusTerminal(); // keys typed next belong in the terminal, not on the button
+                BeginInvoke(new Action(menu.Dispose));
+            };
             if (string.IsNullOrWhiteSpace(agent))
             {
                 menu.Items.Add(new ToolStripMenuItem("This terminal has no agent name yet, so it uses the voice in Settings.") { Enabled = false });

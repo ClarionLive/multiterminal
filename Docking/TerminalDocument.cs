@@ -272,6 +272,9 @@ namespace MultiTerminal.Docking
         /// <summary>The speaker button was right-clicked (ticket 9c87624e): MainForm shows the voice menu at this point on the button.</summary>
         public event EventHandler<Point> SpeakerMenuRequested;
 
+        /// <summary>The pointer reached the speaker button, so its tooltip is about to show: a chance to refresh it.</summary>
+        public event EventHandler SpeakerHovered;
+
         /// <summary>The name of the voice this pane speaks with, for the button's tooltip. Set by MainForm.</summary>
         [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public string SpeakerVoiceName
@@ -1299,6 +1302,7 @@ namespace MultiTerminal.Docking
             {
                 if (e.Button == MouseButtons.Right) SpeakerMenuRequested?.Invoke(this, e.Location);
             };
+            _speakerButton.MouseEnter += (s, e) => SpeakerHovered?.Invoke(this, EventArgs.Empty);
             _speakerButton.Click += (s, e) =>
             {
                 SpeakerClicked?.Invoke(this, EventArgs.Empty);
