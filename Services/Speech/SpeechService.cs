@@ -39,6 +39,12 @@ namespace MultiTerminal.Services.Speech
         /// <summary>A reply could not be spoken: the terminal, and the reason in words for the Owner. Raised on a worker thread.</summary>
         public event Action<string, string> Failed;
 
+        /// <summary>A terminal's reply started to be heard (its first sentence began playing). Raised on a worker thread.</summary>
+        public event Action<string> Started;
+
+        /// <summary>That reply ended: finished, stopped or failed. Raised once for each <see cref="Started"/>, on a worker thread.</summary>
+        public event Action<string> Ended;
+
         /// <summary>Says the sentences for this terminal, replacing whatever it was saying or had waiting.</summary>
         /// <param name="terminal">Who is speaking: a pane's id, or Settings' Test button.</param>
         /// <param name="sentences">What to say, one sentence at a time.</param>
@@ -140,6 +146,8 @@ namespace MultiTerminal.Services.Speech
                         _current = null;
                         next.Cancel.Dispose();
                     }
+
+                    if (next.Heard) Ended?.Invoke(next.Terminal);
                 }
             }
         }
@@ -168,7 +176,15 @@ namespace MultiTerminal.Services.Speech
             try
             {
                 await foreach (float[] samples in ready.Reader.ReadAllAsync(token).ConfigureAwait(false))
+                {
+                    if (!utterance.Heard)
+                    {
+                        utterance.Heard = true;
+                        Started?.Invoke(utterance.Terminal);
+                    }
+
                     await _player.PlayAsync(samples, _engine.SampleRate, token).ConfigureAwait(false);
+                }
             }
             finally
             {
@@ -194,6 +210,9 @@ namespace MultiTerminal.Services.Speech
             public (string Voice, float Speed)? Choice { get; }
 
             public CancellationTokenSource Cancel { get; } = new();
+
+            /// <summary>Its first sentence began playing.</summary>
+            public bool Heard { get; set; }
         }
     }
 }

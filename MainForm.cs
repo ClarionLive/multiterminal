@@ -4084,6 +4084,8 @@ namespace MultiTerminal
             // missing docs/html/index.html surfaces a MessageBox instead of silently
             // no-op'ing, and the open logic lives in one place.
             _dashboardHeader.DocsRequested += () => OpenHelpDocs();
+            _dashboardHeader.SpeakingShowRequested += ShowSpeakingPane; // ticket ed6ad40e
+            _dashboardHeader.SpeakingStopRequested += () => _speech?.Stop(_speakingDocId);
 
             _dashboardHeader.TogglePanelRequested += (panel) =>
             {

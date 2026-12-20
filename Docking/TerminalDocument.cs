@@ -44,6 +44,8 @@ namespace MultiTerminal.Docking
         private string _speakerProblem;
         private bool _speakerOnDark = true;
         private string _speakerVoiceName;
+        private System.Windows.Forms.Timer _speakerPulse;
+        private bool _speakerPulseBright;
         private HudTabContainer _hudTabContainer;
         private HudDashboardRenderer _hudDashboard;
         private HudNotesRenderer _hudNotes;
@@ -285,6 +287,31 @@ namespace MultiTerminal.Docking
                 _speakerVoiceName = value;
                 ShowSpeakerState();
             }
+        }
+
+        /// <summary>This pane's reply is being heard: the speaker button pulses until <paramref name="speaking"/> is false (ticket ed6ad40e).</summary>
+        public void SetSpeaking(bool speaking)
+        {
+            if (_speakerButton == null) return;
+            if (speaking)
+            {
+                if (_speakerPulse == null)
+                {
+                    _speakerPulse = new System.Windows.Forms.Timer { Interval = 450 };
+                    _speakerPulse.Tick += (s, e) =>
+                    {
+                        _speakerPulseBright = !_speakerPulseBright;
+                        ShowSpeakerState();
+                    };
+                }
+
+                _speakerPulse.Start();
+                return;
+            }
+
+            _speakerPulse?.Stop();
+            _speakerPulseBright = false;
+            ShowSpeakerState();
         }
 
         /// <summary>The speaker button, for placing its menu.</summary>
@@ -4564,6 +4591,10 @@ namespace MultiTerminal.Docking
         {
             if (_speakerButton == null) return;
             _speakerButton.Text = _speaksReplies ? "\U0001F50A" : "\U0001F507";
+            bool pulsing = _speakerPulse?.Enabled == true;
+            _speakerButton.BackColor = pulsing && _speakerPulseBright
+                ? (_speakerOnDark ? Color.FromArgb(40, 70, 110) : Color.FromArgb(200, 222, 250))
+                : Color.Transparent;
             _speakerButton.ForeColor = _speakerProblem != null ? (_speakerOnDark ? Color.FromArgb(255, 180, 60) : Color.FromArgb(180, 95, 0))
                 : _speaksReplies ? (_speakerOnDark ? Color.FromArgb(80, 180, 255) : Color.FromArgb(0, 95, 185))
                 : (_speakerOnDark ? Color.FromArgb(140, 140, 160) : Color.FromArgb(120, 120, 140));
@@ -4658,6 +4689,8 @@ namespace MultiTerminal.Docking
                     _dropZoneLabel = null;
                     _speakerButton = null; // disposed with the drop zone
                     _speakerToolTip?.Dispose();
+                    _speakerPulse?.Dispose();
+                    _speakerPulse = null;
                     _speakerToolTip = null;
                 }
 
