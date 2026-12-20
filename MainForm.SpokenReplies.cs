@@ -122,7 +122,7 @@ namespace MultiTerminal
                 ShowPaneVoice(doc);
 
             if (!_speechModel.IsPresent) return; // the voice file comes from Settings; the choice is kept meanwhile
-            _speech?.Speak(chosenIn.DocId, new[] { $"Hi, I'm {agent}. This is my voice." }, (_settings.GetSpeechVoiceFor(agent), _settings.GetSpeechSpeed()));
+            _speech?.Speak(chosenIn.DocId, new[] { $"Hi, I'm {agent}. This is my voice." }, (_settings.GetSpeechVoiceFor(agent), _settings.GetSpeechSpeed()), interrupt: true);
         }
 
         // A speaker that shows "on" and says nothing would look like an agent with nothing to say.
