@@ -72,6 +72,32 @@ namespace MultiTerminal.Tests
             Assert.Equal("Shall I go on?", said[^1]);
         }
 
+        [Theory]
+        [InlineData("Alice", "Alice here.")]
+        [InlineData(" Quinn-2 ", "Quinn 2 here.")]
+        [InlineData("code_reviewer", "code reviewer here.")]
+        [InlineData(null, null)]
+        [InlineData("  ", null)]
+        [InlineData("<b>x</b>", null)]
+        [InlineData("12", null)]
+        public void Says_the_agents_name_first(string agent, string first)
+        {
+            var said = SpokenReplyText.WithName(new[] { "Done." }, agent);
+            Assert.Equal(first == null ? new[] { "Done." } : new[] { first, "Done." }, said);
+            Assert.Empty(SpokenReplyText.WithName(Array.Empty<string>(), "Alice"));
+        }
+
+        [Fact]
+        public void Saying_the_name_is_on_unless_turned_off()
+        {
+            var settings = new SettingsService(_folder);
+            Assert.True(settings.GetSpeechSayName());
+            settings.SetSpeechSayName(false);
+            Assert.False(new SettingsService(_folder).GetSpeechSayName());
+            settings.Set("SpeechSayName", "garbage");
+            Assert.True(settings.GetSpeechSayName());
+        }
+
         [Fact]
         public void A_huge_or_endless_reply_stays_short()
         {

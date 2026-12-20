@@ -868,6 +868,10 @@
                                     Width="60" Height="26" Margin="8,0,0,0"
                                     Click="SpeechTestButton_Click"/>
                         </Grid>
+                        <CheckBox x:Name="SpeechSayNameCheck"
+                                  Content="Agents say their name first (&quot;Alice here.&quot;)"
+                                  Foreground="#E0E0E0" FontFamily="Segoe UI" FontSize="13"
+                                  Margin="0,8,0,0"/>
                         <TextBlock x:Name="SpeechStatusText"
                                    Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
                                    TextWrapping="Wrap" Margin="0,8,0,0"/>

@@ -341,6 +341,14 @@ namespace MultiTerminal.Services
                 ? Math.Clamp(speed, 0.5f, 2f)
                 : 1f;
 
+        // ── Agents say their name first (ticket 41e0cb05) ─────────────────────────
+        private const string SpeechSayNameKey = "SpeechSayName";
+
+        /// <summary>Whether a spoken reply starts with "Alice here.". On unless turned off.</summary>
+        public bool GetSpeechSayName() => !string.Equals(Get(SpeechSayNameKey)?.Trim(), "false", StringComparison.OrdinalIgnoreCase);
+
+        public void SetSpeechSayName(bool on) => Set(SpeechSayNameKey, on ? "true" : "false");
+
         // ── A voice per agent (ticket 9c87624e) ───────────────────────────────────
         private const string SpeechAgentVoicesKey = "SpeechAgentVoices";
 

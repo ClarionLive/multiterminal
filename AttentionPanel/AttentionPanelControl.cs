@@ -38,6 +38,7 @@ namespace MultiTerminal.AttentionPanel
         private string _ambient = "stream";
         private string _alarm = "redalert";
         private string _focusedSessionId;
+        private string _speakingAgent;
 
         // Ctrl+wheel zoom (task d71bb221), the ChatPanelControl pattern: held until the WebView2
         // exists, then applied, and every change after that is raised for MainForm to save.
@@ -121,6 +122,13 @@ namespace MultiTerminal.AttentionPanel
         /// rather than where the owner is, and would be wrong precisely when it mattered.
         /// <para>Null clears the highlight — a legitimate state when no agent terminal has focus.</para>
         /// </remarks>
+        /// <summary>The agent whose reply is being heard, or null (ticket 41e0cb05): its card shows a speaker mark.</summary>
+        public void SetSpeakingAgent(string agent)
+        {
+            _speakingAgent = string.IsNullOrWhiteSpace(agent) ? null : agent.Trim();
+            if (_isInitialized) PostJson(new { type = "speaking", agent = _speakingAgent });
+        }
+
         public void SetFocusedSession(string sessionId)
         {
             _focusedSessionId = string.IsNullOrWhiteSpace(sessionId) ? null : sessionId;
@@ -284,6 +292,7 @@ namespace MultiTerminal.AttentionPanel
                     PostJson(new { type = "ambient", ambient = _ambient });
                     PostJson(new { type = "alarm", alarm = _alarm });
                     if (_focusedSessionId != null) PostJson(new { type = "focused", sessionId = _focusedSessionId });
+                    if (_speakingAgent != null) PostJson(new { type = "speaking", agent = _speakingAgent });
                     if (_pendingSessionsJson != null)
                     {
                         PostRaw(_pendingSessionsJson);

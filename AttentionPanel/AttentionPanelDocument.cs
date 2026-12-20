@@ -96,6 +96,9 @@ namespace MultiTerminal.AttentionPanel
         /// <summary>Tells the view which session has focus. Null clears the highlight.</summary>
         public void SetFocusedSession(string sessionId) => _control?.SetFocusedSession(sessionId);
 
+        /// <summary>The agent whose reply is being heard, or null.</summary>
+        public void SetSpeakingAgent(string agent) => _control?.SetSpeakingAgent(agent);
+
         /// <summary>Applies the app theme to the panel.</summary>
         public void ApplyTheme(bool isDark)
         {

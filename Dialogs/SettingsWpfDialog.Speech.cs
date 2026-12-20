@@ -27,6 +27,7 @@ namespace MultiTerminal.Dialogs
             SpeechSpeedCombo.ItemsSource = SpeechSpeeds.Select(s => s == 1.0f ? "Normal" : s.ToString("0.0", CultureInfo.CurrentCulture) + "x").ToList();
             float speed = _settings.GetSpeechSpeed();
             SpeechSpeedCombo.SelectedIndex = Array.IndexOf(SpeechSpeeds, SpeechSpeeds.MinBy(s => Math.Abs(s - speed)));
+            SpeechSayNameCheck.IsChecked = _settings.GetSpeechSayName();
             if (_speech != null) _speech.Failed += OnSpeechTestFailed;
             Closed += (s, e) =>
             {
@@ -47,6 +48,7 @@ namespace MultiTerminal.Dialogs
             var (voice, speed) = SelectedSpeech;
             _settings.SetSpeechVoice(voice);
             _settings.SetSpeechSpeed(speed);
+            _settings.SetSpeechSayName(SpeechSayNameCheck.IsChecked == true);
         }
 
         private void ShowSpeechState()

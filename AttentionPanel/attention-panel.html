@@ -161,6 +161,11 @@ button.gear[aria-expanded="true"] { border-color: var(--accent); color: var(--te
     transition: background .15s, border-color .15s;
 }
 .card:hover { background: var(--bg-card-hover); }
+/* The agent whose reply is being heard (ticket 41e0cb05). */
+.speak-mark { position: absolute; top: 6px; right: 8px; font-size: 13px; pointer-events: none;
+    animation: speak-mark 1s ease-in-out infinite; }
+@keyframes speak-mark { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .speak-mark { animation: none; } }
 .card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* Offline is shown by form, not by fading the text (task d71bb221): an opacity of .5 took every
    line on the card below a readable contrast. A dashed edge and a greyed avatar say "gone"
@@ -497,6 +502,7 @@ var order = "attention";
 var ambient = "stream";
 var alarm = "redalert";
 var focusedId = null;
+var speakingAgent = null;   /* lower-case agent name whose reply is being heard */
 var pointerInList = false;
 var reshufflePending = false;
 
@@ -673,6 +679,14 @@ function cardShell(s, extraClass) {
     card.setAttribute("data-id", s.id);
     card.setAttribute("data-state", s.state);
     card.setAttribute("data-blocking", isBlocking(s) ? "true" : "false");
+
+    if (speakingAgent && (s.agent || "").toLowerCase() === speakingAgent) {
+        var sm = document.createElement("span");
+        sm.className = "speak-mark";
+        sm.textContent = "\u{1F50A}";
+        sm.title = (s.agent || "This agent") + " is speaking";
+        card.appendChild(sm);
+    }
 
     card.addEventListener("click", function () { activate(s); });
     card.addEventListener("keydown", function (ev) {
@@ -1298,6 +1312,9 @@ window.chrome.webview.addEventListener("message", function (ev) {
         alarm = msg.alarm || "redalert";
         markGroup("grp-alarm", alarm);
         applyChrome();
+    } else if (msg.type === "speaking") {
+        speakingAgent = msg.agent ? String(msg.agent).toLowerCase() : null;
+        render();
     } else if (msg.type === "focused") {
         /* The host's word wins over the optimistic mark set on click — it is the only one
            that knows about focus changed by clicking a terminal tab, or into a terminal.
