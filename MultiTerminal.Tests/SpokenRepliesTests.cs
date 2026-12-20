@@ -194,19 +194,54 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
-        public async Task A_newer_reply_replaces_the_same_terminals_older_one()
+        public async Task An_agent_never_cuts_itself_off_its_replies_wait_in_order()
+        {
+            using var speech = Service();
+            speech.Speak("a", new[] { "1", "2" });
+            var first = _player.Next();
+            speech.Speak("a", new[] { "3" });
+            speech.Speak("b", new[] { "4" });
+            await Task.Delay(200);
+            Assert.False(first.Stopped.Task.IsCompleted, "a newer reply from the same agent stopped the one being spoken");
+            foreach (int expected in new[] { 2, 3, 4 })
+            {
+                first.Ended.SetResult();
+                first = _player.Next();
+                Assert.Equal(expected, first.Id);
+            }
+        }
+
+        [Fact]
+        public async Task An_agent_keeps_at_most_three_replies_waiting_and_stop_drops_them()
+        {
+            using var speech = Service();
+            speech.Speak("a", new[] { "1" });
+            var playing = _player.Next();
+            foreach (string n in new[] { "2", "3", "4", "5" }) speech.Speak("a", new[] { n });
+            foreach (int expected in new[] { 3, 4, 5 })
+            {
+                playing.Ended.SetResult();
+                playing = _player.Next();
+                Assert.Equal(expected, playing.Id);
+            }
+
+            speech.Speak("a", new[] { "6" });
+            speech.Stop("a");
+            await playing.Stopped.Task.WaitAsync(Limit);
+            Assert.False(_player.Started.TryTake(out var late, 300), "a dropped reply played: " + late?.Id);
+        }
+
+        [Fact]
+        public async Task A_sample_cuts_in_on_its_own_terminal()
         {
             using var speech = Service();
             speech.Speak("a", new[] { "1", "2" });
             var old = _player.Next();
-            speech.Speak("b", new[] { "3" });
-            speech.Speak("b", new[] { "4" });
-            speech.Speak("a", new[] { "5" });
+            speech.Speak("a", new[] { "3" });
+            speech.Speak("a", new[] { "9" }, interrupt: true);
             await old.Stopped.Task.WaitAsync(Limit);
-            var next = _player.Next();
-            Assert.Equal(4, next.Id);
-            next.Ended.SetResult();
-            Assert.Equal(5, _player.Next().Id);
+            Assert.Equal(9, _player.Next().Id);
+            Assert.False(_player.Started.TryTake(out var late, 300), "the replaced reply still played: " + late?.Id);
         }
 
         [Fact]

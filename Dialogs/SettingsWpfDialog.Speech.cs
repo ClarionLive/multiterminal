@@ -65,7 +65,7 @@ namespace MultiTerminal.Dialogs
         }
 
         private void SpeechTestButton_Click(object sender, RoutedEventArgs e) =>
-            _speech?.Speak(SpeechTestKey, new[] { "Hi, this is how I will sound.", "The build is ready. Shall I start on the next ticket?" }, SelectedSpeech);
+            _speech?.Speak(SpeechTestKey, new[] { "Hi, this is how I will sound.", "The build is ready. Shall I start on the next ticket?" }, SelectedSpeech, interrupt: true);
 
         private async void SpeechDownloadButton_Click(object sender, RoutedEventArgs e)
         {

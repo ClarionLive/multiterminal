@@ -45,17 +45,33 @@ namespace MultiTerminal.Services.Speech
         /// <summary>That reply ended: finished, stopped or failed. Raised once for each <see cref="Started"/>, on a worker thread.</summary>
         public event Action<string> Ended;
 
-        /// <summary>Says the sentences for this terminal, replacing whatever it was saying or had waiting.</summary>
+        /// <summary>How many replies one terminal may have waiting; a newer one beyond this drops its oldest waiting one.</summary>
+        public const int MaxWaitingPerTerminal = 3;
+
+        /// <summary>
+        /// Says the sentences for this terminal after everything already waiting (ticket 41e0cb05: an agent never cuts
+        /// itself off). With <paramref name="interrupt"/>, it replaces what this terminal is saying or has waiting instead.
+        /// </summary>
         /// <param name="terminal">Who is speaking: a pane's id, or Settings' Test button.</param>
         /// <param name="sentences">What to say, one sentence at a time.</param>
         /// <param name="choice">A voice and speed to use instead of the saved ones.</param>
-        public void Speak(string terminal, IReadOnlyList<string> sentences, (string Voice, float Speed)? choice = null)
+        /// <param name="interrupt">Cut in, for a sample the Owner just asked to hear.</param>
+        public void Speak(string terminal, IReadOnlyList<string> sentences, (string Voice, float Speed)? choice = null, bool interrupt = false)
         {
             if (string.IsNullOrEmpty(terminal) || sentences == null || sentences.Count == 0) return;
             lock (_lock)
             {
                 if (_disposed) return;
-                StopLocked(terminal);
+                if (interrupt)
+                {
+                    StopLocked(terminal);
+                }
+                else
+                {
+                    var mine = _waiting.Where(u => u.Terminal == terminal).ToList();
+                    for (int i = 0; i <= mine.Count - MaxWaitingPerTerminal; i++) _waiting.Remove(mine[i]);
+                }
+
                 _waiting.Add(new Utterance(terminal, sentences, choice));
                 _idleTimer.Change(Timeout.Infinite, Timeout.Infinite);
                 if (_running) return;
@@ -64,7 +80,7 @@ namespace MultiTerminal.Services.Speech
             }
         }
 
-        /// <summary>Silences this terminal at once. Others keep their turn.</summary>
+        /// <summary>Silences this terminal at once and drops its waiting replies. Others keep their turn.</summary>
         public void Stop(string terminal)
         {
             lock (_lock) StopLocked(terminal);
