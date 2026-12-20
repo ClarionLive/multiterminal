@@ -414,13 +414,14 @@
     const label = document.getElementById('speakingName');
     box.classList.toggle('hidden', !name);
     label.textContent = '';
+    fitActions(); // the bar may have room again
     if (!name) return;
     const wave = document.createElement('span');
     wave.className = 'wave';
     wave.textContent = '\u{1F50A} ';
     label.append(wave, name + ' is speaking');
     label.title = 'Go to ' + name + "'s terminal";
-    fitActions();
+    fitActions(); // and with the label shown, maybe not
   }
 
   function updatePanelState(panel, visible) {
