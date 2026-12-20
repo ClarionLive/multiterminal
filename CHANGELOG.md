@@ -137,7 +137,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the terminal stops it. Settings > Spoken replies picks the voice and speed
   and downloads the voice file (310 MB, once). Speech is made on your PC and
   nothing is sent anywhere. Off until you turn it on. (Needs the matching
-  plugin update.)
+  plugin update.) Right-click the speaker to give each agent its own voice.
 - **Move Project.** Project Settings > Paths can move a project's folder, on the
   same drive or to another, and updates its notes, sessions, task worktrees and
   Claude Code history to match. "Folder was moved…" re-points a project whose

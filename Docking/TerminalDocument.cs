@@ -43,6 +43,7 @@ namespace MultiTerminal.Docking
         private bool _speaksReplies;
         private string _speakerProblem;
         private bool _speakerOnDark = true;
+        private string _speakerVoiceName;
         private HudTabContainer _hudTabContainer;
         private HudDashboardRenderer _hudDashboard;
         private HudNotesRenderer _hudNotes;
@@ -267,6 +268,27 @@ namespace MultiTerminal.Docking
 
         /// <summary>The speaker button was clicked (ticket 733eeaf4); MainForm decides and sets <see cref="SpeaksReplies"/>.</summary>
         public event EventHandler SpeakerClicked;
+
+        /// <summary>The speaker button was right-clicked (ticket 9c87624e): MainForm shows the voice menu at this point on the button.</summary>
+        public event EventHandler<Point> SpeakerMenuRequested;
+
+        /// <summary>The pointer reached the speaker button, so its tooltip is about to show: a chance to refresh it.</summary>
+        public event EventHandler SpeakerHovered;
+
+        /// <summary>The name of the voice this pane speaks with, for the button's tooltip. Set by MainForm.</summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public string SpeakerVoiceName
+        {
+            get => _speakerVoiceName;
+            set
+            {
+                _speakerVoiceName = value;
+                ShowSpeakerState();
+            }
+        }
+
+        /// <summary>The speaker button, for placing its menu.</summary>
+        public Control SpeakerButton => _speakerButton;
 
         /// <summary>Whether this pane's replies are spoken aloud. Off in every new pane.</summary>
         [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
@@ -1286,6 +1308,11 @@ namespace MultiTerminal.Docking
                 AccessibleName = "Speak replies"
             };
             _speakerButton.FlatAppearance.BorderSize = 0;
+            _speakerButton.MouseUp += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Right) SpeakerMenuRequested?.Invoke(this, e.Location);
+            };
+            _speakerButton.MouseEnter += (s, e) => SpeakerHovered?.Invoke(this, EventArgs.Empty);
             _speakerButton.Click += (s, e) =>
             {
                 SpeakerClicked?.Invoke(this, EventArgs.Empty);
@@ -4590,7 +4617,8 @@ namespace MultiTerminal.Docking
                 : _speaksReplies ? (_speakerOnDark ? Color.FromArgb(80, 180, 255) : Color.FromArgb(0, 95, 185))
                 : (_speakerOnDark ? Color.FromArgb(140, 140, 160) : Color.FromArgb(120, 120, 140));
             _speakerToolTip.SetToolTip(_speakerButton, _speakerProblem != null ? "Speech stopped. " + _speakerProblem
-                : _speaksReplies ? "Replies are spoken. Click to turn off." : "Speak replies aloud");
+                : (_speaksReplies ? "Replies are spoken. Click to turn off." : "Speak replies aloud.")
+                    + (string.IsNullOrEmpty(_speakerVoiceName) ? string.Empty : "\nVoice: " + _speakerVoiceName + " (right-click to change)"));
         }
 
         private void ShowDropHighlight()
