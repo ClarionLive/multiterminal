@@ -512,6 +512,15 @@
                                   FontSize="13"
                                   Margin="0,12,0,0"
                                   VerticalContentAlignment="Center"/>
+                        <!-- Close the tab when its session exits (ticket ec017bcb) -->
+                        <CheckBox x:Name="CloseTabOnExitCheck"
+                                  Content="Close the tab when its session exits"
+                                  Foreground="#E0E0E0"
+                                  FontFamily="Segoe UI"
+                                  FontSize="13"
+                                  Margin="0,12,0,0"
+                                  VerticalContentAlignment="Center"
+                                  ToolTip="When a terminal's session ends, for example after typing exit, close its tab instead of showing Home. The Home button still goes Home, and the last terminal tab stays open on Home."/>
                         <!-- Remote Control for every Claude terminal (ticket d096464f) -->
                         <CheckBox x:Name="RemoteControlAllCheck"
                                   Content="Remote Control for every Claude terminal"
@@ -522,6 +531,18 @@
                                   VerticalContentAlignment="Center"
                                   ToolTip="Starts each Claude terminal with --remote-control, so you can reach it by name from claude.ai/code and the Claude app. Needs a claude.ai login (not an API key). Applies to terminals started after you save."/>
                         <TextBlock Text="Terminals started from now on. The session can run tools, as the terminal can; only your claude.ai account sees it."
+                                   Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
+                                   TextWrapping="Wrap" Margin="20,2,0,0"/>
+                        <!-- Subagent cards beside a terminal (ticket df722d0d) -->
+                        <CheckBox x:Name="ShowSubagentPanelCheck"
+                                  Content="Display subagents in a side panel"
+                                  Foreground="#E0E0E0"
+                                  FontFamily="Segoe UI"
+                                  FontSize="13"
+                                  Margin="0,12,0,0"
+                                  VerticalContentAlignment="Center"
+                                  ToolTip="Shows a card for each subagent and agent-team member beside the terminal that started it. Claude Code's own terminal now shows subagents working, so this is off unless you turn it on."/>
+                        <TextBlock Text="For subagents started from now on. Agents started with spawn_agent always get their panel."
                                    Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
                                    TextWrapping="Wrap" Margin="20,2,0,0"/>
                         <!-- MultiTerminal plugin version and updater (task 4dc459e4) -->
@@ -631,6 +652,31 @@
                         <TextBlock Foreground="#808080" FontFamily="Segoe UI" FontSize="11"
                                    TextWrapping="Wrap" Margin="0,8,0,0"
                                    Text="Applies to terminals started after you save. Terminals already running keep their model."/>
+                        <!-- Permission mode (ticket f5ba0186). Items are in ClaudePermissionMode order. -->
+                        <TextBlock Text="Permission mode"
+                                   Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
+                                   FontWeight="SemiBold" Margin="0,14,0,6"/>
+                        <ComboBox x:Name="PermissionModeCombo"
+                                  Style="{StaticResource DarkComboBox}"
+                                  Height="28"
+                                  ToolTip="What the Claude terminals MultiTerminal starts may do without asking. A project can set its own in its settings."/>
+                        <TextBlock Foreground="#808080" FontFamily="Segoe UI" FontSize="11"
+                                   TextWrapping="Wrap" Margin="0,8,0,0"
+                                   Text="Bypass: no checks. Auto: Claude Code reviews each action and blocks risky ones (where it cannot, it starts in Manual). Manual: Claude asks before edits and commands; helpers use Auto instead, because nobody is there to answer. For terminals started after you save; Shift+Tab changes a running one."/>
+                        <TextBlock Text="Max helpers at once"
+                                   Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
+                                   FontWeight="SemiBold" Margin="0,14,0,6"/>
+                        <TextBox x:Name="MaxHelpersText"
+                                 Style="{StaticResource DarkTextBox}"
+                                 Foreground="#FFFFFF"
+                                 Height="28"
+                                 Width="80"
+                                 FontSize="12"
+                                 HorizontalAlignment="Left"
+                                 ToolTip="A whole number from 1 to 32."/>
+                        <TextBlock Foreground="#808080" FontFamily="Segoe UI" FontSize="11"
+                                   TextWrapping="Wrap" Margin="0,8,0,0"
+                                   Text="How many helper terminals one project may run at once. Each is a full Claude session; several building or testing together slow the machine. A project can override this in its settings."/>
                     </StackPanel>
                 </GroupBox>
 
@@ -842,6 +888,48 @@
                 </GroupBox>
 
                 <!-- SECTION 5: User Profile -->
+                <GroupBox Header="Spoken replies"
+                          Style="{StaticResource DarkGroupBox}"
+                          Margin="0,0,0,10">
+                    <StackPanel Margin="4,8,4,4">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="90"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <ComboBox x:Name="SpeechVoiceCombo"
+                                      Style="{StaticResource DarkComboBox}"
+                                      Height="28"
+                                      ToolTip="Voice"/>
+                            <ComboBox x:Name="SpeechSpeedCombo"
+                                      Grid.Column="1"
+                                      Style="{StaticResource DarkComboBox}"
+                                      Height="28" Margin="8,0,0,0"
+                                      ToolTip="Speed"/>
+                            <Button x:Name="SpeechTestButton"
+                                    Grid.Column="2"
+                                    Content="Test"
+                                    Style="{StaticResource SmallActionButton}"
+                                    Width="60" Height="26" Margin="8,0,0,0"
+                                    Click="SpeechTestButton_Click"/>
+                        </Grid>
+                        <CheckBox x:Name="SpeechSayNameCheck"
+                                  Content="Agents say their name first (&quot;Alice here.&quot;)"
+                                  Foreground="#E0E0E0" FontFamily="Segoe UI" FontSize="13"
+                                  Margin="0,8,0,0"/>
+                        <TextBlock x:Name="SpeechStatusText"
+                                   Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
+                                   TextWrapping="Wrap" Margin="0,8,0,0"/>
+                        <Button x:Name="SpeechDownloadButton"
+                                Content="Download voice"
+                                Style="{StaticResource SmallActionButton}"
+                                Width="120" Height="26" Margin="0,8,0,0"
+                                HorizontalAlignment="Left"
+                                Click="SpeechDownloadButton_Click"/>
+                    </StackPanel>
+                </GroupBox>
+
                 <GroupBox Header="User Profile"
                           Style="{StaticResource DarkGroupBox}"
                           Margin="0,0,0,10">

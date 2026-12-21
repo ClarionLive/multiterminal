@@ -330,6 +330,7 @@ namespace MultiTerminal.ProjectSettings
         private ProjectSettingsOptions GatherOptions(Project project)
         {
             var options = new ProjectSettingsOptions();
+            options.GlobalMaxHelpers = SettingsService.Default.GetMaxHelpersAtOnce();
 
             IReadOnlyList<ClaudeProfile> profiles = null;
             try { profiles = ClaudeProfileResolver.GetAllProfiles(); }

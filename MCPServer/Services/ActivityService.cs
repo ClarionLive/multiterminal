@@ -27,6 +27,15 @@ namespace MultiTerminal.MCPServer.Services
         }
 
         /// <summary>
+        /// Who is online, from connected terminal rows rather than the stored profile flag (task
+        /// cd0c3383, Adversary run 2). Wired to <c>MessageBroker.GetOnlineAgentNames</c> by the REST
+        /// server. While a registration write is deferred the profile still reads offline, and filtering
+        /// on it made this view disagree with the terminal list. Null (unwired, e.g. tests) keeps the
+        /// old profile-flag filter.
+        /// </summary>
+        public Func<IEnumerable<string>> OnlineAgentNames { get; set; }
+
+        /// <summary>
         /// Update activity status for a terminal.
         /// Called automatically by tool hooks or manually via MCP tool.
         /// </summary>
@@ -61,16 +70,18 @@ namespace MultiTerminal.MCPServer.Services
 
         /// <summary>
         /// Get activity for all online terminals, marking stale entries.
-        /// Only returns activities for terminals with online profiles.
+        /// Only returns activities for terminals that are online (see <see cref="OnlineAgentNames"/>).
         /// </summary>
         public List<TerminalActivity> GetTeamActivity()
         {
             var activities = _db.GetAllTerminalActivities();
             var staleThreshold = DateTime.UtcNow - _stalenessThreshold;
 
-            // Get all profiles to check online status
-            var profiles = _db.LoadAllProfiles();
-            var onlineProfiles = profiles.Where(p => p.IsOnline && p.Id != "Unassigned").Select(p => p.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            // Who is online: connected terminals when wired, else the stored profile flag.
+            var source = OnlineAgentNames;
+            var onlineProfiles = source != null
+                ? source().Where(n => n != "Unassigned").ToHashSet(StringComparer.OrdinalIgnoreCase)
+                : _db.LoadAllProfiles().Where(p => p.IsOnline && p.Id != "Unassigned").Select(p => p.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             // Filter activities to only online terminals and mark stale entries
             var filteredActivities = new List<TerminalActivity>();

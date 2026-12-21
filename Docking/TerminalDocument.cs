@@ -38,6 +38,14 @@ namespace MultiTerminal.Docking
         private Splitter _statusBarSplitter;
         private Panel _dropZone;
         private Label _dropZoneLabel;
+        private Button _speakerButton;
+        private ToolTip _speakerToolTip;
+        private bool _speaksReplies;
+        private string _speakerProblem;
+        private bool _speakerOnDark = true;
+        private string _speakerVoiceName;
+        private System.Windows.Forms.Timer _speakerPulse;
+        private bool _speakerPulseBright;
         private HudTabContainer _hudTabContainer;
         private HudDashboardRenderer _hudDashboard;
         private HudNotesRenderer _hudNotes;
@@ -260,6 +268,83 @@ namespace MultiTerminal.Docking
         /// </summary>
         public event EventHandler TerminalExited;
 
+        /// <summary>The speaker button was clicked (ticket 733eeaf4); MainForm decides and sets <see cref="SpeaksReplies"/>.</summary>
+        public event EventHandler SpeakerClicked;
+
+        /// <summary>The speaker button was right-clicked (ticket 9c87624e): MainForm shows the voice menu at this point on the button.</summary>
+        public event EventHandler<Point> SpeakerMenuRequested;
+
+        /// <summary>The pointer reached the speaker button, so its tooltip is about to show: a chance to refresh it.</summary>
+        public event EventHandler SpeakerHovered;
+
+        /// <summary>The name of the voice this pane speaks with, for the button's tooltip. Set by MainForm.</summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public string SpeakerVoiceName
+        {
+            get => _speakerVoiceName;
+            set
+            {
+                _speakerVoiceName = value;
+                ShowSpeakerState();
+            }
+        }
+
+        /// <summary>This pane's reply is being heard: the speaker button pulses until <paramref name="speaking"/> is false (ticket ed6ad40e).</summary>
+        public void SetSpeaking(bool speaking)
+        {
+            if (_speakerButton == null) return;
+            if (speaking)
+            {
+                if (_speakerPulse == null)
+                {
+                    _speakerPulse = new System.Windows.Forms.Timer { Interval = 450 };
+                    _speakerPulse.Tick += (s, e) =>
+                    {
+                        _speakerPulseBright = !_speakerPulseBright;
+                        ShowSpeakerState();
+                    };
+                }
+
+                _speakerPulse.Start();
+                return;
+            }
+
+            _speakerPulse?.Stop();
+            _speakerPulseBright = false;
+            ShowSpeakerState();
+        }
+
+        /// <summary>The speaker button, for placing its menu.</summary>
+        public Control SpeakerButton => _speakerButton;
+
+        /// <summary>Whether this pane's replies are spoken aloud. Off in every new pane.</summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        public bool SpeaksReplies
+        {
+            get => _speaksReplies;
+            set
+            {
+                _speaksReplies = value;
+                _speakerProblem = null;
+                ShowSpeakerState();
+            }
+        }
+
+        /// <summary>Speech failed: the button goes off, turns amber and says why until it is clicked again.</summary>
+        public void TurnSpeakerOff(string problem)
+        {
+            _speaksReplies = false;
+            _speakerProblem = problem;
+            ShowSpeakerState();
+        }
+
+        /// <summary>
+        /// The pane's own process ended by itself (the user typed exit, claude quit). Raised after
+        /// <see cref="TerminalExited"/>, which also fires for Home, "Launch as..." and a refused launch;
+        /// this one does not, so MainForm can close the tab on it (ticket ec017bcb).
+        /// </summary>
+        public event EventHandler SessionExited;
+
         /// <summary>
         /// Event fired when user requests to save selected text as a prompt.
         /// </summary>
@@ -408,6 +493,9 @@ namespace MultiTerminal.Docking
         /// MainForm launches Claude Code with no project, no skills, just MT config flags.
         /// </summary>
         public event EventHandler StartScreenJustClaudeRequested;
+
+        /// <summary>Home's "Launch Monitor" (task a54d93bd), forwarded to MainForm.</summary>
+        public event EventHandler StartScreenLaunchMonitorRequested;
 
         /// <summary>
         /// Forwarded from StartScreenControl: user clicked a project card's trash button.
@@ -1236,7 +1324,34 @@ namespace MultiTerminal.Docking
                 Padding = new Padding(0),
                 AllowDrop = true
             };
+            _speakerButton = new Button
+            {
+                Dock = DockStyle.Right,
+                Width = 34,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Segoe UI Emoji", 9f),
+                BackColor = Color.Transparent,
+                TabStop = false,
+                Cursor = Cursors.Hand,
+                AccessibleName = "Speak replies"
+            };
+            _speakerButton.FlatAppearance.BorderSize = 0;
+            _speakerButton.MouseUp += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Right) SpeakerMenuRequested?.Invoke(this, e.Location);
+            };
+            _speakerButton.MouseEnter += (s, e) => SpeakerHovered?.Invoke(this, EventArgs.Empty);
+            _speakerButton.Click += (s, e) =>
+            {
+                SpeakerClicked?.Invoke(this, EventArgs.Empty);
+                FocusTerminal(); // a focused button would swallow the next keys
+            };
+            _speakerToolTip = new ToolTip();
+            ShowSpeakerState();
+
+            // The label fills what the button leaves, so it is added first.
             _dropZone.Controls.Add(_dropZoneLabel);
+            _dropZone.Controls.Add(_speakerButton);
             _dropZoneLabel.AllowDrop = true;
             _dropZoneLabel.DragEnter += OnTaskDragEnter;
             _dropZoneLabel.DragOver += OnTaskDragOver;
@@ -1263,6 +1378,7 @@ namespace MultiTerminal.Docking
             _startScreen.OpenPowerShellRequested += (s, e) => StartScreenOpenPowerShellRequested?.Invoke(this, e);
             _startScreen.NewProjectRequested += (s, e) => StartScreenNewProjectRequested?.Invoke(this, e);
             _startScreen.JustClaudeRequested += (s, e) => StartScreenJustClaudeRequested?.Invoke(this, e);
+            _startScreen.LaunchMonitorRequested += (s, e) => StartScreenLaunchMonitorRequested?.Invoke(this, e);
             _startScreen.ProjectDeleteRequested += (s, id) => StartScreenProjectDeleteRequested?.Invoke(this, id);
             _startScreen.ProjectSettingsRequested += (s, id) => ProjectSettingsRequested?.Invoke(this, id);
             Controls.Add(_startScreen);
@@ -1603,7 +1719,8 @@ namespace MultiTerminal.Docking
         /// <param name="launchKind">The <see cref="PaneLaunchKind"/> of this launch, for the launch record, when the caller knows it (pipeline Run 1, task 7d20e94c). Null derives it from <paramref name="autoRunCommand"/>.</param>
         /// <param name="launchQuietStart">Quiet start whatever the project says ("Just Claude", ticket ae3d0193). A helper is still never quiet.</param>
         /// <param name="subagentModel">The model for CLAUDE_CODE_SUBAGENT_MODEL (ticket b0d2f090), from <see cref="MultiTerminal.Services.ClaudeModelLaunchPolicy"/>; null sets none. Reset on every launch.</param>
-        public void StartTerminal(string workingDirectory = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string quietStartProjectId = null, MultiTerminal.Models.ClaudeProfile claudeProfile = null, string resumeSessionId = null, string launchKind = null, bool launchQuietStart = false, string subagentModel = null)
+        /// <param name="purpose">What this launch is FOR when project and spawner do not say it: Home's "Launch Monitor" (task a54d93bd). Normal for every other launch.</param>
+        public void StartTerminal(string workingDirectory = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string quietStartProjectId = null, MultiTerminal.Models.ClaudeProfile claudeProfile = null, string resumeSessionId = null, string launchKind = null, bool launchQuietStart = false, string subagentModel = null, MultiTerminal.Terminal.TerminalLaunchKind purpose = MultiTerminal.Terminal.TerminalLaunchKind.Normal)
         {
             // Per launch, like the role below: a reused pane must not keep the last launch's profile.
             _launchClaudeProfile = new MultiTerminal.Services.ClaudePaneProfile(
@@ -1621,8 +1738,11 @@ namespace MultiTerminal.Docking
 
             // The tab's role label, from the SAME resolver that decides MULTITERMINAL_PROJECT_PM for this
             // launch (task ad7f6721) — so a tab can never advertise a role the session-start hook withheld.
-            _terminalRole = MultiTerminal.Terminal.TerminalRoles.Resolve(projectId, spawnerName);
+            _terminalRole = MultiTerminal.Terminal.TerminalRoles.Resolve(projectId, spawnerName, purpose);
             _launchProjectId = projectId;
+            _launchSpawnerName = string.IsNullOrWhiteSpace(spawnerName) ? null : spawnerName;
+            HelperLimitProjectId = null;   // per launch: the spawn path sets it right after AddNewTerminal
+            StartedFromPhone = false;      // per launch, like HelperLimitProjectId
             _currentProjectId = projectId;
             _currentProjectKnown = true;   // the launch id IS the authoritative answer for where we start
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"terminalRole: '{_terminalRole}' launchProjectId: '{projectId}'");
@@ -1728,7 +1848,7 @@ namespace MultiTerminal.Docking
             _debugLogService?.Trace("TerminalDocument.StartTerminal", $"Calling _terminal.Start...");
             try
             {
-                _terminal.Start(workingDirectory, _docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, _launch.LaunchNonce, claudeProfile);
+                _terminal.Start(workingDirectory, _docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, _launch.LaunchNonce, claudeProfile, purpose);
             }
             catch
             {
@@ -1820,6 +1940,8 @@ namespace MultiTerminal.Docking
                 _dropZoneLabel.ForeColor = theme.IsDark
                     ? Color.FromArgb(140, 140, 160)
                     : Color.FromArgb(120, 120, 140);
+                _speakerOnDark = theme.IsDark;
+                ShowSpeakerState();
             }
 
             // Theme the splitter handle
@@ -2555,9 +2677,10 @@ namespace MultiTerminal.Docking
         /// Types text into the terminal character-by-character via xterm.js.
         /// Mimics real keyboard typing to avoid paste detection.
         /// </summary>
-        public void TypeInput(string text, string lineEnding = "cr", int charDelayMs = 15)
+        /// <returns>Completes when the text has been typed (ticket f7b472c9).</returns>
+        public System.Threading.Tasks.Task TypeInput(string text, string lineEnding = "cr", int charDelayMs = 15)
         {
-            _terminal?.TypeInput(text, lineEnding, charDelayMs);
+            return _terminal?.TypeInput(text, lineEnding, charDelayMs) ?? System.Threading.Tasks.Task.CompletedTask;
         }
 
         /// <summary>
@@ -2771,7 +2894,7 @@ namespace MultiTerminal.Docking
             _debugLogService?.Warning("TerminalDocument", $"Launch refused over its Claude profile; returning pane '{_docId}' to its start screen.");
             _launchClaudeProfile = null;
             StopStatusLinePolling();
-            OnTerminalProcessExited(sender, e);
+            EndLaunchAndShowStartScreen();
             TerminalStartFailed?.Invoke(this, EventArgs.Empty);
         }
 
@@ -2783,6 +2906,12 @@ namespace MultiTerminal.Docking
                 return;
             }
 
+            EndLaunchAndShowStartScreen();
+            SessionExited?.Invoke(this, EventArgs.Empty);
+        }
+
+        private void EndLaunchAndShowStartScreen()
+        {
             // Reset terminal state so the tab can be reused for a new session
             _isTerminalStarted = false;
             _claudeSession.EndLaunch();   // the process is gone (task ec2ed636)
@@ -3516,6 +3645,34 @@ namespace MultiTerminal.Docking
 
         /// <summary>True when this pane's CURRENT launch was a <c>spawn_helper</c> spawn.</summary>
         internal bool LaunchedAsHelper => _terminalRole == MultiTerminal.Terminal.TerminalRole.Helper;
+
+        private string _launchSpawnerName;
+
+        /// <summary>
+        /// The spawner name this pane's CURRENT launch was started with, or null. Set per launch, so a
+        /// reused pane does not keep the last launch's spawner. Used by the helper limit (ticket 6294c8d9)
+        /// to count a spawner's helpers that have no project.
+        /// </summary>
+        internal string LaunchSpawnerName => _launchSpawnerName;
+
+        /// <summary>
+        /// The project this pane's CURRENT helper launch counts against for "Max helpers at once" (ticket
+        /// 6294c8d9), when that differs from <see cref="LaunchProjectId"/>: a helper spawned into a project
+        /// subfolder or task worktree is launched with no project (no project.json there) but still counts
+        /// against the registered project that contains its folder. Null otherwise. Reset by
+        /// <c>StartTerminal</c>, so a reused pane does not keep it; set by MainForm.OnSpawnRequested in the
+        /// same UI-thread call that created the pane.
+        /// </summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        internal string HelperLimitProjectId { get; set; }
+
+        /// <summary>
+        /// True when the Owner started this pane's CURRENT launch from the phone (ticket 00166111), so it does
+        /// not count toward "Max helpers at once". Set by MainForm.OnSpawnRequested from the gateway route, in
+        /// the same UI-thread call that created the pane; reset by <c>StartTerminal</c>.
+        /// </summary>
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+        internal bool StartedFromPhone { get; set; }
 
         /// <summary>
         /// The role this pane's tab shows right now, so the Attention rail's PM tag and the tab's
@@ -4503,6 +4660,22 @@ namespace MultiTerminal.Docking
             }
         }
 
+        private void ShowSpeakerState()
+        {
+            if (_speakerButton == null) return;
+            _speakerButton.Text = _speaksReplies ? "\U0001F50A" : "\U0001F507";
+            bool pulsing = _speakerPulse?.Enabled == true;
+            _speakerButton.BackColor = pulsing && _speakerPulseBright
+                ? (_speakerOnDark ? Color.FromArgb(40, 70, 110) : Color.FromArgb(200, 222, 250))
+                : Color.Transparent;
+            _speakerButton.ForeColor = _speakerProblem != null ? (_speakerOnDark ? Color.FromArgb(255, 180, 60) : Color.FromArgb(180, 95, 0))
+                : _speaksReplies ? (_speakerOnDark ? Color.FromArgb(80, 180, 255) : Color.FromArgb(0, 95, 185))
+                : (_speakerOnDark ? Color.FromArgb(140, 140, 160) : Color.FromArgb(120, 120, 140));
+            _speakerToolTip.SetToolTip(_speakerButton, _speakerProblem != null ? "Speech stopped. " + _speakerProblem
+                : (_speaksReplies ? "Replies are spoken. Click to turn off." : "Speak replies aloud.")
+                    + (string.IsNullOrEmpty(_speakerVoiceName) ? string.Empty : "\nVoice: " + _speakerVoiceName + " (right-click to change)"));
+        }
+
         private void ShowDropHighlight()
         {
             if (_originalBackColor.HasValue) return; // already highlighted
@@ -4587,6 +4760,11 @@ namespace MultiTerminal.Docking
                     _dropZone.Dispose();
                     _dropZone = null;
                     _dropZoneLabel = null;
+                    _speakerButton = null; // disposed with the drop zone
+                    _speakerToolTip?.Dispose();
+                    _speakerPulse?.Dispose();
+                    _speakerPulse = null;
+                    _speakerToolTip = null;
                 }
 
                 if (_statusBarSplitter != null)

@@ -88,7 +88,7 @@ namespace MultiTerminal.MCPServer.Services
             "TOOL_QUIET",
         };
 
-        private const string TurnEndType = "TURN_END";
+        internal const string TurnEndType = "TURN_END";
 
         private readonly IActivityFeedReader _feed;
         private readonly AgentAttentionService _attention;

@@ -20,6 +20,9 @@ namespace MultiTerminal.ProjectSettings
 
         /// <summary>One line: can this project's GitHub repo be watched, and how did the last check go (task 92eeeb47).</summary>
         public string GitHubWatchStatus { get; set; } = string.Empty;
+
+        /// <summary>The global Max helpers at once (ticket 6294c8d9), shown as what a blank field means.</summary>
+        public int GlobalMaxHelpers { get; set; } = MaxHelpersSetting.Default;
     }
 
     /// <summary>
@@ -81,6 +84,9 @@ namespace MultiTerminal.ProjectSettings
                     projectTypes = ProjectTypes.Select(t => new { value = t, label = t.Length == 0 ? "(none)" : t }),
                     statuses = Project.StatusValues.Select(s => new { value = s.ToLowerInvariant(), label = s }),
                     claudeModels = ClaudeModelChoices.ProjectFormOptions().Select(m => new { value = m.Value, label = m.Label }),
+                    claudePermissionModes = new[] { ClaudePermissionMode.Bypass, ClaudePermissionMode.Auto, ClaudePermissionMode.Manual }
+                        .Select(m => new { value = ClaudePermissionModePolicy.ToStorage(m), label = ClaudePermissionModePolicy.Label(m) }),
+                    globalMaxHelpers = options.GlobalMaxHelpers,
                     launchModes = new[]
                     {
                         new { value = Project.LaunchModeToStorage(ProjectLaunchMode.Ask), label = "Ask each time" },

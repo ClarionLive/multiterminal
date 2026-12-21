@@ -58,6 +58,13 @@
     <PackageReference Include="DockPanelSuite.ThemeVS2015" Version="3.1.1" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3800.47" />
     <PackageReference Include="SmartComponents.LocalEmbeddings" Version="0.1.0-preview10148" />
+    <!-- Spoken replies (ticket 733eeaf4): Kokoro on this PC's CPU. Brings ONNX Runtime 1.22, which
+         SmartComponents.LocalEmbeddings above then shares (its vectors were checked identical to 1.17's).
+         The voice model itself is not in the package; Settings downloads it when the Owner agrees. -->
+    <PackageReference Include="KokoroSharp.CPU" Version="0.8.5" />
+    <!-- Its own build step copies every voice AFTER CopyToStaged has run, so it is switched off and the English
+         voices are copied as Content below. -->
+    <PackageReference Include="KokoroSharp" Version="0.8.5" GeneratePathProperty="true" ExcludeAssets="build;buildTransitive" PrivateAssets="build;buildTransitive" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.12.0" />
     <PackageReference Include="System.Data.SQLite.Core" Version="1.0.119" />
     <!-- System.Text.Json is not referenced: net10 ships it in the shared framework and the SDK
@@ -257,6 +264,20 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
   </ItemGroup>
+
+  <!-- Spoken replies: the English voices (SpeechVoices.All) beside the exe, as voices\. -->
+  <ItemGroup>
+    <Content Include="$(PkgKokoroSharp)\content\voices\af_*.npy;$(PkgKokoroSharp)\content\voices\am_*.npy;$(PkgKokoroSharp)\content\voices\bf_*.npy;$(PkgKokoroSharp)\content\voices\bm_*.npy;$(PkgKokoroSharp)\content\voices\LICENSE"
+             Link="voices\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
+  <!-- MT plays through NAudio, so KokoroSharp's OpenAL library is left out. -->
+  <Target Name="TrimSpeechFiles" AfterTargets="ResolvePackageAssets">
+    <ItemGroup>
+      <RuntimeTargetsCopyLocalItems Remove="@(RuntimeTargetsCopyLocalItems)" Condition="'%(RuntimeTargetsCopyLocalItems.NuGetPackageId)' == 'Silk.NET.OpenAL.Soft.Native'" />
+      <NativeCopyLocalItems Remove="@(NativeCopyLocalItems)" Condition="'%(NativeCopyLocalItems.NuGetPackageId)' == 'Silk.NET.OpenAL.Soft.Native'" />
+    </ItemGroup>
+  </Target>
 
   <!--
     Shared staged folder: every worktree's build mirrors output here so John can

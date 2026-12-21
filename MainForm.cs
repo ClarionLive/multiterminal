@@ -1297,6 +1297,8 @@ namespace MultiTerminal
                 // Wire up BranchMetadataService — per-branch outcome strings for the HUD Git tree (HudGitRenderer reads via broker; REST controllers get their own DI instance)
                 _mcpServer.Broker.BranchMetadata = new Services.BranchMetadataService(_mcpServer.Broker);
 
+                StartSpokenReplies();
+
                 // Wire up ChangelogAttributionService (Phase 4b, task d42423e3 D3) — drives the HUD Git
                 // auto-link pass that routes .claude/project.json changelog edits to the right kanban
                 // task instead of "Needs a quick task". Parser list is built explicitly per D3 ("no
@@ -1541,7 +1543,10 @@ namespace MultiTerminal
                     throw new InvalidOperationException("SpawnService is null");
                 }
                 _debugLogService?.Trace("InitializeMcpServerAndChatPanel", "Step 18: Setting OnSpawnRequested");
-                _mcpServer.SpawnService.OnSpawnRequested = OnSpawnRequested;
+                _mcpServer.SpawnService.OnSpawnRequested = (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel, helperWorktreePath) =>
+                    OnSpawnRequested(agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel, helperWorktreePath, fromPhone: false);
+                _mcpServer.SpawnService.OnPhoneSpawnRequested = (agentName, workingDir, spawnerName) =>
+                    OnSpawnRequested(agentName, null, workingDir, null, spawnerName, null, null, null, fromPhone: true);
                 _mcpServer.SpawnService.OnSpawnAgentRequested = OnSpawnAgentRequested;
                 _mcpServer.SpawnService.OnCloseRequested = OnSpawnedPaneCloseRequested;
                 _mcpServer.SpawnService.Jobs.Collected += OnSpawnJobCollected;
@@ -1549,6 +1554,12 @@ namespace MultiTerminal
                 {
                     _mcpServer.ProjectOpenService.OnOpenRequested = OnProjectOpenRequested;
                     _mcpServer.ProjectOpenService.OnOpenStateRequested = OnProjectOpenStateRequested;
+                }
+                if (_mcpServer.GitHubForkService != null)
+                {
+                    _mcpServer.GitHubForkService.Accounts = () => _sourceControlAccountService?.GetAll();
+                    _mcpServer.GitHubForkService.TokenForAccount = id => _sourceControlAccountService?.GetToken(id);
+                    _mcpServer.GitHubForkService.Confirm = ConfirmForkAsync;
                 }
 
                 // The launch record (task 7d20e94c): one recorder per MT process, on the broker's
@@ -2072,23 +2083,19 @@ namespace MultiTerminal
                 bool agentClear = e.Text != null && e.Text.Trim().Equals("/clear", StringComparison.Ordinal);
                 var clearTerminal = targetDoc.Terminal;
                 if (agentClear)
-                    clearTerminal.ArmClearContinue(e.ContinueAfterClear);
+                {
+                    // Any older note is dropped now; this clear's note is armed when its /clear is typed.
+                    clearTerminal.ArmClearContinue(null);
+                    // Typed only once the agent's turn is over (ticket f7b472c9): clear_my_context runs inside that
+                    // turn, and a /clear typed then waits in Claude Code's input queue, where a message delivered
+                    // before the turn ends is submitted together with it and nothing is cleared.
+                    StartAgentClearWhenIdle(targetDoc, e);
+                    return;
+                }
 
                 _ = targetDoc.InjectInputAsync(e.Text).ContinueWith(
-                    t =>
-                    {
-                        bool typed = t.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && t.Result;
-                        if (t.IsFaulted)
-                            _debugLogService?.Error("MainForm", $"TerminalInjectRequested(submit) for '{e.AgentName}' faulted: {t.Exception?.GetBaseException().Message}");
-                        if (agentClear && typed)
-                            clearTerminal.NoteClearContinueTyped();
-                        if (agentClear && !typed)
-                        {
-                            clearTerminal.DisarmClearContinue();
-                            _debugLogService?.Warning("MainForm", $"/clear for '{e.AgentName}' was not typed; its continue note was dropped");
-                        }
-                    },
-                    System.Threading.Tasks.TaskScheduler.Default);
+                    t => _debugLogService?.Error("MainForm", $"TerminalInjectRequested(submit) for '{e.AgentName}' faulted: {t.Exception?.GetBaseException().Message}"),
+                    System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted);
                 return;
             }
 
@@ -2271,6 +2278,121 @@ namespace MultiTerminal
 
             _ = System.Threading.Tasks.Task.Run(runner.RunAsync).ContinueWith(
                 t => _debugLogService?.Error("MainForm", $"compact-continue for '{e.AgentName}' faulted: {t.Exception?.GetBaseException().Message}"),
+                System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted);
+        }
+
+        /// <summary>
+        /// Types an agent-requested <c>/clear</c> once its pane is idle (ticket f7b472c9), the way the compact
+        /// continue waits (<see cref="CompactContinueRunner"/>: a TURN_END with no later work, or 10 s with no
+        /// activity over healthy feed reads, read from the feed position taken here, when the request arrived).
+        /// MT's own messages to the pane are held meanwhile (<see cref="ClearMessageHold"/>). Not typed when
+        /// someone types in the pane after the request or has text on its input line, or the agent is still
+        /// working after 5 min (a permission prompt would take the Enter): the note is dropped, the hold released,
+        /// and a warning logged. With no activity feed it is typed at once, as before. A newer request for the
+        /// same pane supersedes this one: this one then types nothing and leaves the newer one's note and hold alone.
+        /// </summary>
+        private void StartAgentClearWhenIdle(TerminalDocument targetDoc, TerminalInjectEventArgs e)
+        {
+            var terminal = targetDoc.Terminal;
+            var requestedUtc = DateTime.UtcNow;
+            int generation = terminal.MessageHold.Begin(requestedUtc);
+
+            var feed = _mcpServer?.Broker?.ActivityFeedService;
+            long? watermark = null;
+            try
+            {
+                if (feed != null) watermark = feed.GetMaxActivityId();
+            }
+            catch (Exception ex)
+            {
+                // The runner takes it at its first read instead.
+                _debugLogService?.Trace("MainForm", $"agent /clear for '{e.AgentName}': feed position not read now ({ex.Message})");
+            }
+
+            bool typed = false;
+            bool superseded = false;
+
+            // On the UI thread. The continue note is armed, and the note and the hold marked typed, right BEFORE the
+            // /clear goes in: the note expires 2 min after it is armed and the wait for the turn can be longer, and
+            // in an idle pane the clear runs at once, so its SessionStart hook can arrive before a mark made after
+            // typing. A /clear that could not be typed undoes both below.
+            System.Threading.Tasks.Task<bool> TypeClear()
+            {
+                if (!terminal.MessageHold.IsCurrent(generation))
+                {
+                    superseded = true;
+                    return System.Threading.Tasks.Task.FromResult(false);
+                }
+
+                if (terminal.InputLineHasTypedText)
+                {
+                    _debugLogService?.Warning("MainForm", $"agent /clear for '{e.AgentName}': the input line has text on it; not typing into it");
+                    return System.Threading.Tasks.Task.FromResult(false);
+                }
+
+                terminal.ArmClearContinue(e.ContinueAfterClear);
+                terminal.NoteClearContinueTyped();
+                terminal.MessageHold.ClearTyped(DateTime.UtcNow);
+                return targetDoc.InjectInputAsync("/clear");
+            }
+
+            var runner = new CompactContinueRunner(
+                feed,
+                e.AgentName,
+                paneAlive: () => OnUiThread(() => !terminal.IsDisposed && terminal.IsLiveForInjection, false),
+                lastUserInput: () => OnUiThread(() => terminal.LastUserInputUtc, (DateTime?)null),
+                type: _ => OnUiThread(
+                    () => TypeClear().ContinueWith(
+                        t =>
+                        {
+                            if (t.IsFaulted)
+                                _debugLogService?.Warning("MainForm", $"agent /clear for '{e.AgentName}': typing failed ({t.Exception?.GetBaseException().Message})");
+                            typed = t.Status == System.Threading.Tasks.TaskStatus.RanToCompletion && t.Result;
+                        },
+                        System.Threading.Tasks.TaskScheduler.Default),
+                    System.Threading.Tasks.Task.CompletedTask),
+                sendEnter: () => System.Threading.Tasks.Task.FromResult(false),
+                log: msg => _debugLogService?.Info("MainForm", msg),
+                ownerInputSinceUtc: requestedUtc,
+                text: "/clear",
+                label: "agent /clear",
+                verifyAfterTyping: false,
+                initialWatermark: watermark);
+
+            void Undo()
+            {
+                if (superseded || !terminal.MessageHold.IsCurrent(generation))
+                {
+                    _debugLogService?.Info("MainForm", $"agent /clear for '{e.AgentName}': superseded by a newer request; not typed");
+                    return;
+                }
+
+                terminal.DisarmClearContinue();
+                terminal.MessageHold.Release(generation);
+                _debugLogService?.Warning("MainForm", $"/clear for '{e.AgentName}' was not typed; its continue note was dropped");
+            }
+
+            async System.Threading.Tasks.Task RunAsync()
+            {
+                if (feed == null)
+                {
+                    _debugLogService?.Warning("MainForm", $"agent /clear for '{e.AgentName}': no activity feed, so the turn's end cannot be seen; typing it now");
+                    typed = await OnUiThread(TypeClear, System.Threading.Tasks.Task.FromResult(false)).ConfigureAwait(false);
+                }
+                else
+                {
+                    await runner.RunAsync().ConfigureAwait(false);
+                }
+
+                if (!typed) Undo();
+            }
+
+            _ = System.Threading.Tasks.Task.Run(RunAsync).ContinueWith(
+                t =>
+                {
+                    _debugLogService?.Error("MainForm", $"agent /clear for '{e.AgentName}' faulted: {t.Exception?.GetBaseException().Message}");
+                    Undo();
+                },
                 System.Threading.Tasks.TaskContinuationOptions.OnlyOnFaulted);
         }
 
@@ -2549,30 +2671,67 @@ namespace MultiTerminal
             // route: the pane's nonce, title and identity only change on the UI thread, so a binding
             // decided and committed there cannot be overtaken by the pane ending its launch and being
             // relaunched. See TerminalRegistrationRouter for why this beat a per-route generation check.
-            // CRITICAL: this event fires on an MCP server background thread; Invoke keeps the old
-            // synchronous hand-off (the broker raises it outside _registrationLock).
+            // This event fires on an MCP server background thread. The step is POSTED, not invoked
+            // (task cd0c3383, kept when 5e1dea4c's router arrived): a synchronous Invoke made the
+            // register_terminal request wait for a UI thread that is busy right after startup, when
+            // most terminals register (measured 2026-12-11: 11.7 s for the first one). The router runs
+            // snapshot, resolve and commit together whenever the step runs, so deferring it keeps
+            // 5e1dea4c's guarantee; posts run in order. PostRegistrationStep catches and logs what the
+            // step throws (the synchronous Invoke used to hand that back to the broker's RaiseSafe)
+            // and logs a step it cannot post.
             TerminalRegistrationRouter.Route(
-                RunOnUiThreadSync,
+                step => PostRegistrationStep(e.Name, step),
                 () => _gridManager.GetAllTerminalDocuments(),
                 d => new PaneIdentity(d.DocId, d.OriginalAgentName, d.CustomTitle, d.LaunchNonce),
                 e.Name, e.DocId, e.LaunchNonce,
                 (binding, targetDoc) => CommitRegistrationBinding(e, binding, targetDoc));
 
-            // Auto-seed activity data for new terminal so Activity Panel shows it immediately
-            _mcpServer?.Broker?.ActivityService?.UpdateActivity(
-                e.Name,
-                "idle",
-                "Just connected"
-            );
+            // Auto-seed activity data for new terminal so Activity Panel shows it immediately.
+            // Through the broker's bounded registration-write path (task cd0c3383), not a direct
+            // UpdateActivity: that waits up to the write gate's 10s default on the register_terminal
+            // request thread, behind a code-graph chunk right after startup. Now it waits at most
+            // ConnectedActivitySeedBudgetMs, then lands in the background in registration order.
+            _mcpServer?.Broker?.SeedConnectedActivity(e.Name);
+
             _debugLogService?.Info("MainForm", $"Terminal registered: {e.Name}, seeded initial activity");
         }
 
-        private void RunOnUiThreadSync(Action action)
+        /// <summary>
+        /// Posts a registration's binding step to the UI thread (task cd0c3383). An exception in the step is
+        /// logged, not left to the WinForms ThreadException dialog: posted work has no caller to rethrow to.
+        /// A step that cannot be posted (no handle yet, or the form is closing) is logged by name; the
+        /// terminal's next registration binds it.
+        /// </summary>
+        private void PostRegistrationStep(string name, Action step)
         {
-            if (InvokeRequired)
-                Invoke(action);
-            else
-                action();
+            void Run()
+            {
+                try
+                {
+                    step();
+                }
+#pragma warning disable CA1031 // Posted UI work: any failure is logged; the terminal still works over its channel or inbox.
+                catch (Exception ex)
+#pragma warning restore CA1031
+                {
+                    _debugLogService?.Error("MainForm", $"Registration binding for '{name}' failed: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
+            try
+            {
+                if (!IsDisposed && !Disposing && IsHandleCreated)
+                {
+                    BeginInvoke(new Action(Run));
+                    return;
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                // The handle went away between the check and the post; logged below.
+            }
+
+            _debugLogService?.Warning("MainForm", $"Registration binding for '{name}' not posted: the window is not ready or is closing. Its next registration binds it.");
         }
 
         /// <summary>
@@ -2742,6 +2901,76 @@ namespace MultiTerminal
         }
 
         /// <summary>
+        /// The "Max helpers at once" limit for a spawn into <paramref name="projectId"/> (null: no project).
+        /// The one place the limit is read (ticket 6294c8d9).
+        /// </summary>
+        private int ResolveHelperLimit(string projectId)
+        {
+            // Read from the project row, not the Project passed in: OnSpawnRequested's project comes from
+            // DiscoverProject (the folder's project.json), which does not carry this setting.
+            int? projectValue = null;
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(projectId))
+                    projectValue = _sharedProjectDatabase?.GetRichProject(projectId)?.MaxHelpers;
+            }
+            catch (Exception ex)
+            {
+                _debugLogService?.Warning("HelperLimit", $"Project '{projectId}': reading Max helpers at once failed, using the global setting: {ex.Message}");
+            }
+
+            int global = _settings?.GetMaxHelpersAtOnce() ?? MaxHelpersSetting.Default;
+            return MaxHelpersSetting.Effective(projectValue, global);
+        }
+
+        /// <summary>
+        /// The refusal for a spawn when the project (or, with no project, this spawner) already has its
+        /// limit of helpers open, or null. UI thread only: it must run in the same UI-thread call that
+        /// creates the pane, so no other spawn can create one between the count and the creation.
+        /// </summary>
+        private string CheckHelperLimit(string limitProjectId, string limitProjectName, string spawnerName)
+        {
+            // A pane counts against the project it was LIMITED under (a helper in a subfolder or task
+            // worktree has no launch project but a limit project), else its launch project.
+            // Contents, not Documents: Documents leaves out a pane floated into its own window (ticket 00166111).
+            // A terminal the Owner started from the phone is not an agent's helper for this count.
+            var panes = _dockPanel.Contents.OfType<TerminalDocument>()
+                .Where(d => !d.IsDisposed)
+                .Select(d => new HelperLimitPolicy.OpenPane(d.LaunchedAsHelper && !d.StartedFromPhone, d.IsTerminalStarted, d.HelperLimitProjectId ?? d.LaunchProjectId, d.LaunchSpawnerName));
+            int open = HelperLimitPolicy.CountOpenHelpers(panes, limitProjectId, spawnerName);
+            int limit = ResolveHelperLimit(limitProjectId);
+            return HelperLimitPolicy.RefusalOrNull(open, limit, limitProjectName ?? limitProjectId);
+        }
+
+        /// <summary>
+        /// The registered projects' folders (path and source path) for <see cref="HelperLimitPolicy.FindLimitProject"/>.
+        /// A database read, so called off the UI thread before the spawn's Invoke. Never throws: a failed read
+        /// gives no folders, and a spawn outside a project.json folder then counts as no project.
+        /// </summary>
+        private List<HelperLimitPolicy.RegisteredProject> ReadHelperLimitProjects()
+        {
+            var result = new List<HelperLimitPolicy.RegisteredProject>();
+            try
+            {
+                foreach (var p in _sharedProjectDatabase?.GetAllRichProjects() ?? new List<Models.Project>())
+                {
+                    if (p == null || string.IsNullOrWhiteSpace(p.Id))
+                        continue;
+                    if (!string.IsNullOrWhiteSpace(p.Path))
+                        result.Add(new HelperLimitPolicy.RegisteredProject(p.Id, p.Name, p.Path));
+                    if (!string.IsNullOrWhiteSpace(p.SourcePath))
+                        result.Add(new HelperLimitPolicy.RegisteredProject(p.Id, p.Name, p.SourcePath));
+                }
+            }
+            catch (Exception ex)
+            {
+                _debugLogService?.Warning("HelperLimit", $"Reading the registered projects failed; a spawn outside a project folder counts as no project: {ex.Message}");
+            }
+
+            return result;
+        }
+
+        /// <summary>
         /// Callback for spawning new teammate terminals via MCP tool.
         /// </summary>
         private async Task<(bool success, string docId, string error, string terminalName)> OnSpawnRequested(
@@ -2751,11 +2980,13 @@ namespace MultiTerminal
             string initialPrompt,
             string spawnerName,
             string spawnerDocId,
-            string requestedModel)
+            string requestedModel,
+            string helperWorktreePath,
+            bool fromPhone)
         {
             try
             {
-                _debugLogService?.Info("MainForm", $"Spawn requested: {agentName} ({agentType}) in {workingDir}");
+                _debugLogService?.Info("MainForm", $"Spawn requested: {agentName} ({agentType}) in {workingDir}{(helperWorktreePath == null ? string.Empty : $", worktree {helperWorktreePath}")}");
 
                 // A model name from the spawner goes onto a command line (ticket b0d2f090): refuse an invalid one
                 // before anything is created, whatever route the request came by.
@@ -2820,8 +3051,14 @@ namespace MultiTerminal
                 // Set when the helper's Claude profile cannot be honoured (ticket c8ee0eec). Returned as
                 // the spawn's error, like bootstrapError: the spawner is told, and no pane is left behind.
                 string profileRefusal = null;
+
+                // Set when the project already has its limit of helpers open (ticket 6294c8d9).
+                string limitRefusal = null;
                 await Task.Run(() =>
                 {
+                    // Read off the UI thread: the limit project for a folder with no project.json.
+                    var limitProjects = ReadHelperLimitProjects();
+
                     Invoke(new Action(() =>
                     {
                         // Route through LaunchCommandBuilder like every other launch path (task
@@ -2844,6 +3081,28 @@ namespace MultiTerminal
                             _debugLogService?.Warning("MainForm", $"Spawn: project discovery failed for '{workingDir}', launching without project context: {ex.Message}");
                         }
 
+                        // Max helpers at once (ticket 6294c8d9), before anything is created or registered.
+                        // The count and AddNewTerminal below run in this ONE UI-thread call, and every pane is
+                        // created on the UI thread, so two spawns arriving together are serialised here: the
+                        // second one counts the first one's pane (already started, so IsTerminalStarted).
+                        // The LIMIT project is decided apart from the launch project: DiscoverProject reads only
+                        // this folder's project.json, so a helper sent into a project subfolder or a task
+                        // worktree would otherwise count as "no project" and escape the project's limit. The
+                        // pane is still launched with `project` (model, worktree and role follow it).
+                        string limitProjectId = project?.Id, limitProjectName = project?.Name;
+                        if (string.IsNullOrWhiteSpace(limitProjectId))
+                        {
+                            var owner = HelperLimitPolicy.FindLimitProject(workingDir, limitProjects);
+                            limitProjectId = owner?.Id;
+                            limitProjectName = owner?.Name;
+                        }
+
+                        // The limit is on agents: the Owner's own phone starts are not refused (ticket 00166111).
+                        if (!fromPhone)
+                            limitRefusal = CheckHelperLimit(limitProjectId, limitProjectName, spawnerName);
+                        if (limitRefusal != null)
+                            return;
+
                         // The cwd is passed EXPLICITLY. BuildFlags reads the cwd's
                         // .claude/settings.local.json to merge the project's hooks/deny before it
                         // decides whether dropping the LOCAL settings source is safe; computed
@@ -2854,7 +3113,7 @@ namespace MultiTerminal
                         var spawnModel = DecideLaunchClaudeModel(ClaudeModelRole.Helper, project?.Id, workingDir, requestedModel, $"helper '{agentName}'");
                         var launchCmd = WithLaunchExtraArgs(
                             Services.LaunchCommandBuilder.BuildCommand(kind, project, workingDirectory: workingDir, model: spawnModel.Model),
-                            kind, project?.Id, workingDir, agentName, $"helper '{agentName}'");
+                            kind, project?.Id, workingDir, agentName, $"helper '{agentName}'", attended: false);
                         if (!string.IsNullOrEmpty(launchCmd.BootstrapError))
                         {
                             // Not HandleBootstrapErrorIfAny: that shows a modal MessageBox, which
@@ -2923,7 +3182,25 @@ namespace MultiTerminal
                             onClaudeProfileRefused: refusal => profileRefusal = refusal,
                             launchKind: Services.PaneLaunchKind.From(kind),
                             yieldFocusToTyping: true,
-                            subagentModel: kind == Models.TerminalKind.ClaudeCode ? spawnModel.SubagentModel : null);
+                            subagentModel: kind == Models.TerminalKind.ClaudeCode ? spawnModel.SubagentModel : null,
+                            helperWorktreePath: helperWorktreePath);
+
+                        if (fromPhone && !string.IsNullOrEmpty(resolvedDocId))
+                        {
+                            var phoneDoc = _dockPanel.Contents.OfType<TerminalDocument>().FirstOrDefault(d => d.DocId == resolvedDocId);
+                            if (phoneDoc != null)
+                                phoneDoc.StartedFromPhone = true;
+                        }
+
+                        // Record the limit project on the new pane (ticket 6294c8d9) in this same UI-thread
+                        // call, so the next spawn's count sees it. Only when it differs from the launch project.
+                        if (!string.IsNullOrEmpty(resolvedDocId) && !string.IsNullOrWhiteSpace(limitProjectId)
+                            && !string.Equals(limitProjectId, project?.Id, StringComparison.OrdinalIgnoreCase))
+                        {
+                            var limitDoc = _gridManager.GetAllTerminalDocuments().FirstOrDefault(d => d.DocId == resolvedDocId);
+                            if (limitDoc != null)
+                                limitDoc.HelperLimitProjectId = limitProjectId;
+                        }
 
                         // Task 7d20e94c: the helper's launch row points at the launch its PROVEN spawner
                         // pane is running (spawnerDocId comes from the caller's launch nonce, never from
@@ -2937,6 +3214,12 @@ namespace MultiTerminal
                         }
                     }));
                 });
+
+                if (limitRefusal != null)
+                {
+                    _debugLogService?.Info("MainForm", $"Spawn of '{agentName}' refused at the helper limit: {limitRefusal}");
+                    return (false, null, limitRefusal, null);
+                }
 
                 if (bootstrapError != null)
                     return (false, null, $"Launch command could not be built: {bootstrapError}", null);
@@ -3151,6 +3434,9 @@ namespace MultiTerminal
                 // Claude profile, read from the database (ticket c8ee0eec). A profile this machine
                 // cannot honour fails the spawn; the writer never runs on another account instead.
                 // No folder is passed: its cwd is the app directory, which belongs to no project.
+                const string glossModel = "haiku";
+                if (!TryGetHeadlessPermissionMode(_mcpServer?.Broker?.GetTask(taskId)?.ProjectId, null, glossModel, $"gloss writer for task {taskId}", out string glossPermissionMode, out string glossModeRefusal))
+                    return (false, glossModeRefusal);
                 var glossProfile = DecideLaunchClaudeProfile(
                     _mcpServer?.Broker?.GetTask(taskId)?.ProjectId, null, $"gloss writer for task {taskId}", unattended: true);
                 if (!glossProfile.CanLaunch)
@@ -3208,7 +3494,8 @@ namespace MultiTerminal
                         prompt: prompt,
                         workingDir: AppDomain.CurrentDomain.BaseDirectory,
                         mcpConfigPath: mcpConfigPath,
-                        extraArgs: new[] { "--model", "haiku", "--no-session-persistence" },
+                        permissionMode: glossPermissionMode,
+                        extraArgs: new[] { "--model", glossModel, "--no-session-persistence" },
                         claudeProfile: glossProfile.Profile);
 
                     pending = null;   // the exit handler owns it from here
@@ -3304,11 +3591,14 @@ namespace MultiTerminal
                     return (false, null, agentProfile.Refusal);
 
                 var agentModel = DecideLaunchClaudeModel(ClaudeModelRole.Helper, null, workingDir, null, $"headless agent '{agentName}'");
+                if (!TryGetHeadlessPermissionMode(null, workingDir, agentModel.Model, $"headless agent '{agentName}'", out string agentPermissionMode, out string agentModeRefusal))
+                    return (false, null, agentModeRefusal);
                 var agent = new AgentProcess();
                 await agent.SpawnAsync(
                     prompt: initialPrompt,
                     workingDir: workingDir,
                     mcpConfigPath: mcpConfigPath,
+                    permissionMode: agentPermissionMode,
                     environmentVars: spawnEnv,
                     claudeProfile: agentProfile.Profile,
                     model: agentModel.Model,
@@ -3378,7 +3668,11 @@ namespace MultiTerminal
             }
         }
 
-        private async Task<bool> OnMcpMessageDelivery(string messageId, string recipientId, string sender, string message)
+        private Task<bool> OnMcpMessageDelivery(string messageId, string recipientId, string sender, string message)
+            => DeliverChatMessageAsync(messageId, recipientId, sender, message, allowHold: true);
+
+        /// <param name="allowHold">False when replaying a message held for an agent /clear (ticket f7b472c9).</param>
+        private async Task<bool> DeliverChatMessageAsync(string messageId, string recipientId, string sender, string message, bool allowHold)
         {
             _debugLogService?.Trace("MainForm", $"OnMcpMessageDelivery ENTRY: messageId={messageId}, from={sender}, to={recipientId}");
             _debugLogService.Trace("MainForm", $"OnMcpMessageDelivery: messageId={messageId}, from={sender}, to={recipientId}, msg={message.Substring(0, Math.Min(50, message.Length))}...");
@@ -3404,6 +3698,11 @@ namespace MultiTerminal
 
             var recipientTerminal = _mcpServer.Broker.GetTerminal(recipientId);
             string recipientName = recipientTerminal?.Name ?? recipientId;
+
+            // Held while the recipient's agent /clear is on the way (ticket f7b472c9); replayed through this whole
+            // path, with its fallbacks, when the hold ends. Not added to the duplicate cache until really delivered.
+            if (allowHold && TryHoldForClear(recipientName, sender, () => DeliverChatMessageAsync(messageId, recipientId, sender, message, allowHold: false)))
+                return true;
 
             // ORACLE: Always-on — Oracle's channel delivery is handled by the normal path below.
             // No special spawn logic needed since Oracle starts with MultiTerminal.
@@ -3501,7 +3800,14 @@ namespace MultiTerminal
             bool fileDelivery = InboxFileWriter.WriteMessage(recipientName, messageId, sender, message);
             if (fileDelivery)
             {
-                _debugLogService.Warning("MainForm", $"Message {messageId} to {recipientName} BUFFERED to inbox file (no channel port) — best-effort, NOT confirmed surfaced; an idle non-channel terminal may not read it until its next hook fires.");
+                // Ticket 587152ca: say WHY it was not delivered natively. A Claude pane with no stored ingress was
+                // invisible in the log (Vela-2, 2026-11-30, all day); its MCP server now re-posts the credentials when
+                // MT reports none, and register_terminal in that session does it at once.
+                bool hasNative = _sessionInjector != null && _mcpServer?.Broker?.MessagingCredentials.Has(recipientName) == true;
+                string why = hasNative
+                    ? "native delivery failed"
+                    : "MT holds no native credentials for it (its MCP server re-posts them on its next tool call; register_terminal in that session does it at once)";
+                _debugLogService.Warning("MainForm", $"Message {messageId} to {recipientName} BUFFERED to inbox file: {why}. Best-effort, NOT confirmed surfaced; an idle terminal may not read it until its next hook fires.");
                 lock (_deduplicationLock)
                 {
                     _deliveredMessageCache[messageId] = DateTime.Now;
@@ -3679,7 +3985,9 @@ namespace MultiTerminal
                     string termName = t.Name;
                     deliveries.Add(Task.Run(async () =>
                     {
-                        bool ok = await DeliverToSessionAsync(termName, port, "MultiTerminal", payload).ConfigureAwait(false);
+                        // Never held for an agent /clear (ticket f7b472c9): this broadcast's result decides whether
+                        // the prune waits, so a held message must not count as delivered.
+                        bool ok = await DeliverToSessionAsync(termName, port, "MultiTerminal", payload, allowHold: false).ConfigureAwait(false);
                         if (!ok)
                         {
                             System.Threading.Interlocked.Increment(ref failureCount);
@@ -3738,8 +4046,15 @@ namespace MultiTerminal
         /// ingress and no channel is exactly the post-item-7 shape. <paramref name="channelPort"/>
         /// is null when there is no channel to fall back to.</para>
         /// </remarks>
-        private async Task<bool> DeliverToSessionAsync(string recipientName, int? channelPort, string sender, string message)
+        /// <param name="allowHold">
+        /// False for a message that must not wait for an agent /clear (worktree_pruning: the broker defers the prune
+        /// on a failed delivery, so a held one would be counted as delivered), and when replaying a held one.
+        /// </param>
+        private async Task<bool> DeliverToSessionAsync(string recipientName, int? channelPort, string sender, string message, bool allowHold = true)
         {
+            if (allowHold && TryHoldForClear(recipientName, sender, () => DeliverToSessionAsync(recipientName, channelPort, sender, message, allowHold: false)))
+                return true;
+
             if (_sessionInjector != null && !string.IsNullOrEmpty(recipientName))
             {
                 try
@@ -3756,6 +4071,122 @@ namespace MultiTerminal
 
             if (channelPort == null) return false;
             return await DeliverViaChannel(channelPort.Value, sender, message, "normal", recipientName: recipientName).ConfigureAwait(false);
+        }
+
+        // Deliveries MT holds for a pane whose agent /clear is on the way (ticket f7b472c9), by agent name, in arrival
+        // order, each a replay of its own full delivery path; and which names have a flush loop. Guarded by _clearHoldLock.
+        private readonly Dictionary<string, Queue<(string Sender, Func<Task<bool>> Deliver)>> _heldForClear = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _heldFlushing = new(StringComparer.OrdinalIgnoreCase);
+        private readonly object _clearHoldLock = new object();
+
+        /// <summary>
+        /// Queues <paramref name="deliver"/> when <paramref name="recipientName"/>'s pane has an agent <c>/clear</c> on
+        /// the way (<see cref="ClearMessageHold"/>, ticket f7b472c9), and returns true; false means deliver now. A
+        /// message delivered in that window was submitted together with the queued <c>/clear</c> (2026-11-29, Owen)
+        /// and nothing was cleared. Once something is queued for a name, later messages join the queue, so the order
+        /// is kept. The caller reports the message delivered; <see cref="FlushHeldForClearAsync"/> replays it through
+        /// its normal path, fallbacks included, when the hold ends, and logs one that still fails.
+        /// </summary>
+        private bool TryHoldForClear(string recipientName, string sender, Func<Task<bool>> deliver)
+        {
+            var hold = FindClearHold(recipientName);
+            if (hold == null) return false;
+
+            bool startFlusher;
+            lock (_clearHoldLock)
+            {
+                bool queued = _heldForClear.TryGetValue(recipientName, out var pending) && pending.Count > 0;
+                if (!queued && !hold.IsHolding(DateTime.UtcNow)) return false;
+
+                if (pending == null)
+                {
+                    pending = new Queue<(string Sender, Func<Task<bool>> Deliver)>();
+                    _heldForClear[recipientName] = pending;
+                }
+
+                pending.Enqueue((sender, deliver));
+                startFlusher = _heldFlushing.Add(recipientName);
+                _debugLogService?.Info("MainForm", $"message from '{sender}' to '{recipientName}' held: its /clear is on the way ({pending.Count} held)");
+            }
+
+            if (startFlusher)
+                _ = Task.Run(() => FlushHeldForClearAsync(recipientName));
+            return true;
+        }
+
+        /// <summary>The clear hold of the pane registered under <paramref name="agentName"/>, or null.</summary>
+        private ClearMessageHold FindClearHold(string agentName)
+        {
+            if (string.IsNullOrWhiteSpace(agentName)) return null;
+            TerminalDocument doc;
+            lock (_terminalDocMapLock)
+            {
+                _agentNameToTerminalDoc.TryGetValue(agentName, out doc);
+            }
+
+            return doc?.Terminal?.MessageHold;
+        }
+
+        /// <summary>Waits for <paramref name="agentName"/>'s clear hold to end, then replays its held deliveries in order.</summary>
+        private async Task FlushHeldForClearAsync(string agentName)
+        {
+            try
+            {
+                while (true)
+                {
+                    var hold = FindClearHold(agentName);
+                    if (hold != null && hold.IsHolding(DateTime.UtcNow))
+                    {
+                        await Task.Delay(500).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    (string Sender, Func<Task<bool>> Deliver) next;
+                    lock (_clearHoldLock)
+                    {
+                        if (!_heldForClear.TryGetValue(agentName, out var pending) || pending.Count == 0)
+                        {
+                            _heldForClear.Remove(agentName);
+                            _heldFlushing.Remove(agentName);
+                            return;
+                        }
+
+                        next = pending.Peek();
+                    }
+
+                    bool ok = false;
+                    try
+                    {
+                        ok = await next.Deliver().ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _debugLogService?.Warning("MainForm", $"held message from '{next.Sender}' to '{agentName}' threw on delivery: {ex.Message}");
+                    }
+
+                    // Dequeued only now, so a message arriving during this delivery queues behind it, not ahead.
+                    lock (_clearHoldLock)
+                    {
+                        if (_heldForClear.TryGetValue(agentName, out var pending) && pending.Count > 0)
+                            pending.Dequeue();
+                    }
+
+                    if (ok)
+                        _debugLogService?.Info("MainForm", $"held message from '{next.Sender}' delivered to '{agentName}' after its /clear");
+                    else
+                        _debugLogService?.Warning("MainForm", $"held message from '{next.Sender}' to '{agentName}' could not be delivered after its /clear by any route; dropped (it is still in MT's chat record)");
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_clearHoldLock)
+                {
+                    _heldForClear.Remove(agentName);
+                    _heldFlushing.Remove(agentName);
+                }
+
+                _debugLogService?.Error("MainForm", $"flushing held messages for '{agentName}' failed: {ex.Message}");
+            }
         }
 
         /// <summary>
@@ -3933,6 +4364,8 @@ namespace MultiTerminal
             // missing docs/html/index.html surfaces a MessageBox instead of silently
             // no-op'ing, and the open logic lives in one place.
             _dashboardHeader.DocsRequested += () => OpenHelpDocs();
+            _dashboardHeader.SpeakingShowRequested += ShowSpeakingPane; // ticket ed6ad40e
+            _dashboardHeader.SpeakingStopRequested += () => _speech?.Stop(_speakingDocId);
 
             _dashboardHeader.TogglePanelRequested += (panel) =>
             {
@@ -4349,7 +4782,7 @@ namespace MultiTerminal
         private void ShowSettingsDialog()
         {
             string homeViewBefore = _settings.GetStartScreenHomeView();
-            var dialog = new SettingsWpfDialog(_settings, _currentTheme.IsDark, _ownerProfileService, _sourceControlAccountService);
+            var dialog = new SettingsWpfDialog(_settings, _currentTheme.IsDark, _ownerProfileService, _sourceControlAccountService, _speech, _speechModel);
             new WindowInteropHelper(dialog) { Owner = DialogOwner().Handle };
             if (dialog.ShowDialog() == true)
             {
@@ -4679,7 +5112,7 @@ namespace MultiTerminal
         /// behalf (spawn_helper, helpers resumed with their PM). Focus then stays in the pane the Owner is
         /// typing in (<see cref="Services.PaneFocusGuard.ShouldKeepFocus"/>).</para>
         /// </summary>
-        public (string Name, string DocId) AddNewTerminal(string workingDirectory = null, float? fontSize = null, bool forceTabMode = false, string identityName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, bool atomicIdentityUniqueness = false, bool failClosedIdentity = false, Models.ClaudeProfile decidedClaudeProfile = null, string inheritedClaudeProfileName = null, Action<string> onClaudeProfileRefused = null, string resumeSessionId = null, bool pinWorkingDirectory = false, string launchKind = null, bool yieldFocusToTyping = false, string subagentModel = null)
+        public (string Name, string DocId) AddNewTerminal(string workingDirectory = null, float? fontSize = null, bool forceTabMode = false, string identityName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, bool atomicIdentityUniqueness = false, bool failClosedIdentity = false, Models.ClaudeProfile decidedClaudeProfile = null, string inheritedClaudeProfileName = null, Action<string> onClaudeProfileRefused = null, string resumeSessionId = null, bool pinWorkingDirectory = false, string launchKind = null, bool yieldFocusToTyping = false, string subagentModel = null, string helperWorktreePath = null)
         {
             _debugLogService?.Trace("AddNewTerminal", "===== START =====");
 
@@ -4880,8 +5313,17 @@ namespace MultiTerminal
                 // 28d71d14): the name's active task may belong to an older agent of the same name in
                 // another repo, and must not move this launch there. A launch with no folder still
                 // follows the task.
+                //
+                // A spawned helper given its own worktree (task dbb3165a) starts INSIDE it instead: the spawner
+                // chose that tree, and it wins over whatever task the name happens to own. A helper's worktree
+                // is removed by its PM after the helper is closed, not by a task-done prune.
                 string taskWorktreePath = null;
-                if (!pinWorkingDirectory)
+                if (!string.IsNullOrEmpty(helperWorktreePath))
+                {
+                    dir = helperWorktreePath;
+                    taskWorktreePath = helperWorktreePath;
+                }
+                else if (!pinWorkingDirectory)
                     dir = ResolveSpawnDir(terminalName, dir, out taskWorktreePath, explicitTargetDir: workingDirectory);
 
                 _debugLogService?.Trace("AddNewTerminal", $"Starting terminal...");
@@ -4970,6 +5412,7 @@ namespace MultiTerminal
             doc.ProjectLaunched += OnStartScreenProjectLaunched;
             doc.StartScreenOpenPowerShellRequested += OnStartScreenOpenPowerShell;
             doc.StartScreenJustClaudeRequested += OnStartScreenJustClaude;
+            doc.StartScreenLaunchMonitorRequested += OnStartScreenLaunchMonitor;
             doc.StartScreenNewProjectRequested += OnStartScreenNewProject;
             doc.StartScreenProjectDeleteRequested += OnStartScreenProjectDeleteRequested;
             doc.ProjectSettingsRequested += (s, projectId) => OpenProjectSettings(projectId);
@@ -5531,7 +5974,7 @@ namespace MultiTerminal
                 // terminalName the name the broker registered (a held name comes back suffixed, Vella-2), and the
                 // agent row is picked by that name (pipeline Run 1, debugger).
                 if (kind == TerminalKind.ClaudeCode)
-                    autoRunCommand = WithLaunchExtraArgs(autoRunCommand, project.Id, null, terminalName, $"project '{project.Name}'");
+                    autoRunCommand = WithLaunchExtraArgs(autoRunCommand, project.Id, null, terminalName, $"project '{project.Name}'", attended: true);
                 doc.StartTerminal(launchDir, terminalName, autoRunCommand, projectId: project.Id, isTeamLead: isTeamLead, gatewayProfile: gatewayProfile, taskWorktreePath: taskWorktreePath, claudeProfile: claudeProfile,
                     resumeSessionId: resumeSession?.Entry.SessionId, launchKind: Services.PaneLaunchKind.From(kind),
                     subagentModel: kind == TerminalKind.ClaudeCode ? projectModel.SubagentModel : null);
@@ -5637,6 +6080,64 @@ namespace MultiTerminal
             var (ran, result) = await Services.UiThreadCall.RunAsync<ProjectOpenOutcome>(
                 work => BeginInvoke(work), () => OpenProjectOnUiThread(projectId), Services.UiThreadCall.DefaultTimeout).ConfigureAwait(false);
             return ran ? result : new ProjectOpenOutcome(ProjectOpenResult.Failed, projectId, Error: "MultiTerminal is busy; try again.");
+        }
+
+        /// <summary>
+        /// Asks the Owner, on the UI thread, whether MT may make this fork (task 5268da3a). True only when they
+        /// pressed "Make the fork"; null when MT could not ask.
+        /// </summary>
+        private async Task<bool?> ConfirmForkAsync(Services.GitHubForkQuestion question, System.Threading.CancellationToken cancel)
+        {
+            if (IsDisposed || !IsHandleCreated)
+                return null;
+
+            var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Dialogs.ForkConfirmDialog window = null;
+            var (ran, _) = await Services.UiThreadCall.RunAsync(
+                work => BeginInvoke(work),
+                () =>
+                {
+                    var shown = new Dialogs.ForkConfirmDialog(question);
+                    window = shown;
+                    shown.FormClosed += (_, _) =>
+                    {
+                        answer.TrySetResult(shown.Approved);
+                        shown.Dispose();
+                    };
+                    // Not modal and not owned: MT stays usable, and a minimized MT does not hide the question.
+                    var area = Screen.FromControl(this).WorkingArea;
+                    shown.Location = new Point(area.Left + (area.Width / 3), area.Top + (area.Height / 3));
+                    shown.Show();
+                    Terminal.NativeMethods.FlashTaskbarUntilForeground(shown.Handle);
+                    return true;
+                },
+                Services.UiThreadCall.DefaultTimeout).ConfigureAwait(false);
+
+            // Not shown in time: a stalled UI thread may still show it, so a close is queued behind that.
+            void CloseWindow()
+            {
+                answer.TrySetResult(false); // a no from here on, even if the UI thread never gets to the close
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (window != null && !window.IsDisposed) window.Close();
+                    }));
+                }
+                catch (InvalidOperationException)
+                {
+                    // MT is closing; the window goes with it.
+                }
+            }
+
+            if (!ran)
+            {
+                CloseWindow();
+                return null;
+            }
+
+            using var stop = cancel.Register(CloseWindow);
+            return await answer.Task.ConfigureAwait(false);
         }
 
         // Launches started by POST /api/projects/{id}/open that have not finished yet (review of PR #103).
@@ -5798,7 +6299,8 @@ namespace MultiTerminal
         {
             panes = _dockPanel.Contents.OfType<TerminalDocument>().Where(d => !d.IsDisposed).ToList();
             return panes.Select(d => new OpenPaneFacts(
-                d.DocId, d.LaunchProjectId, d.LaunchRole, d.Terminal?.IsRunning == true, d.IsStartScreenVisible, d.TabText)).ToList();
+                d.DocId, d.LaunchProjectId, d.LaunchRole, d.Terminal?.IsRunning == true, d.IsStartScreenVisible, d.TabText,
+                d.LastLaunchArgs?.Kind)).ToList();
         }
 
         /// <summary>
@@ -6144,7 +6646,7 @@ namespace MultiTerminal
                     var resumeModel = DecideLaunchClaudeModel(ClaudeModelRole.Helper, project.Id, null, null, $"resumed helper '{helperName}'");
                     var launchCmd = WithLaunchExtraArgs(
                         Services.LaunchCommandBuilder.BuildCommand(TerminalKind.ClaudeCode, project, check.Cwd, entry.SessionId, resumeModel.Model),
-                        TerminalKind.ClaudeCode, project.Id, null, helperName, $"resumed helper '{helperName}'");
+                        TerminalKind.ClaudeCode, project.Id, null, helperName, $"resumed helper '{helperName}'", attended: false);
                     if (!string.IsNullOrEmpty(launchCmd.BootstrapError))
                     {
                         report.AddSkipped(helperName, $"its launch command could not be built ({launchCmd.BootstrapError.TrimEnd('.')})");
@@ -6819,7 +7321,7 @@ namespace MultiTerminal
                 // belongs to one) is added now, in the place the builder would have put it.
                 var justClaudeModel = DecideLaunchClaudeModel(ClaudeModelRole.ProjectPane, null, workingDir, null, $"Claude in '{workingDir}'");
                 string justClaudeCommand = WithLaunchExtraArgs(
-                    Services.LaunchCommandBuilder.WithModel(launch.AutoRunCommand, justClaudeModel.Model), null, workingDir, terminalName, $"Claude in '{workingDir}'");
+                    Services.LaunchCommandBuilder.WithModel(launch.AutoRunCommand, justClaudeModel.Model), null, workingDir, terminalName, $"Claude in '{workingDir}'", attended: true);
                 doc.StartTerminal(workingDir, terminalName, justClaudeCommand, isTeamLead: isTeamLead, taskWorktreePath: taskWorktreePath, claudeProfile: claudeProfile,
                     launchKind: Services.PaneLaunchKind.Claude, launchQuietStart: true, subagentModel: justClaudeModel.SubagentModel);
 
@@ -6832,6 +7334,134 @@ namespace MultiTerminal
                 _debugLogService?.Error("StartScreen", $"OnStartScreenJustClaude error: {ex.Message}");
                 doc.ShowStartScreen();
                 MessageBox.Show($"Failed to launch Claude: {ex.Message}", "Launch Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        /// <summary>
+        /// Handles "Launch Monitor" from the start screen (task a54d93bd): a terminal whose job is to
+        /// WATCH other terminals and report to the Owner, never to touch their work.
+        ///
+        /// <para>Deliberately the Just Claude launch — same identity/folder picker, no project — with two
+        /// differences: the launch is tagged <see cref="Terminal.TerminalLaunchKind.Monitor"/> so the tab
+        /// reads "(Monitor)" and the PM role is withheld, and <c>/monitor-agents</c> is injected once
+        /// Claude Code is up, the way the New Project flow injects <c>/new-project</c>.</para>
+        ///
+        /// <para>No project is passed, and no target picker is shown. WHO to watch and WHAT to report is
+        /// the first thing the skill settles in chat: the second half of that is a sentence, not a
+        /// checkbox list, and getting it wrong is what turns twenty rounds of monitoring into noise.</para>
+        /// </summary>
+        private void OnStartScreenLaunchMonitor(object sender, EventArgs e)
+        {
+            if (sender is not TerminalDocument doc) return;
+
+            try
+            {
+                var launch = Services.LaunchCommandBuilder.BuildClaudeCommand(null);
+
+                string defaultFolder = _settings?.GetDefaultWorkingDirectory() ?? launch.WorkingDirectory;
+                var recentFolders = _settings?.GetRecentDirectories() ?? new List<string>();
+
+                // The same picker as Just Claude, Claude profile choice included.
+                var identities = GetAvailableIdentities(defaultFolder);
+                using var picker = new Dialogs.IdentityPickerDialog(
+                    null, identities, _currentTheme,
+                    isSelectionMode: true,
+                    defaultFolder: defaultFolder,
+                    recentFolders: recentFolders,
+                    claudeProfileNames: GetClaudeProfileNamesForPicker(),
+                    describeProfileChoice: DescribeClaudeProfileChoice,
+                    profileHint: DescribeClaudeProfileHint);
+
+                if (picker.ShowDialog(DialogOwner()) != DialogResult.OK)
+                    return; // User cancelled
+
+                // "Unassigned" gets its own unique, non-team name exactly as in Just Claude, and fails
+                // closed without the reserved-name census.
+                HashSet<string> reserved = null;
+                if (Services.JustClaudeLaunchIdentity.IsDefaultChoice(picker.SelectedIdentity)
+                    && !TryTakeJustClaudeReservedNames(identities, out reserved, out string censusError))
+                {
+                    doc.ShowStartScreen();
+                    ShowReservedCensusFailed(censusError);
+                    return;
+                }
+
+                var identity = Services.JustClaudeLaunchIdentity.FromPickerSelection(picker.SelectedIdentity, doc.DocId, reserved);
+                string workingDir = picker.SelectedFolder ?? defaultFolder;
+                bool isTeamLead = identity.IsTeamLead;
+
+                _settings?.AddRecentDirectory(workingDir);
+
+                // A folder owned by a registered project runs under that project's Claude profile
+                // (ticket c8ee0eec); a refusal leaves the pane on its start screen.
+                if (!TryGetLaunchClaudeProfile(null, workingDir, $"Monitor in '{workingDir}'", out var claudeProfile,
+                        requestedProfileName: picker.SelectedClaudeProfileName))
+                {
+                    return;
+                }
+
+                if (!Services.JustClaudeLaunchIdentity.TryRegister(
+                        identity,
+                        (string requested, out string resolved, out string error) =>
+                            TryRegisterProjectIdentity(doc.DocId, requested, doc.LaunchNonce, out resolved, out error),
+                        named => _mcpServer?.Broker != null
+                            ? PreRegisterTerminalWithName(doc.DocId, named, isTeamLead, launchNonce: doc.LaunchNonce)
+                            : named,
+                        out string terminalName,
+                        out string refusal))
+                {
+                    doc.ShowStartScreen();
+                    ShowProjectIdentityRefused(identity.TerminalName, refusal);
+                    return;
+                }
+
+                // A monitor reads OTHER agents' work and must not adopt a task worktree of its own, so
+                // the picker's folder is used as chosen: no ResolveSpawnDir, unlike Just Claude.
+                // Always a quiet start, so the session-start menu never opens and /monitor-agents (below)
+                // is the only thing typed, as with New Project (GitHub #91).
+                var monitorModel = DecideLaunchClaudeModel(ClaudeModelRole.ProjectPane, null, workingDir, null, $"Monitor in '{workingDir}'");
+                string monitorCommand = WithLaunchExtraArgs(
+                    Services.LaunchCommandBuilder.WithModel(launch.AutoRunCommand, monitorModel.Model), null, workingDir, terminalName, $"Monitor in '{workingDir}'", attended: true);
+                doc.StartTerminal(workingDir, terminalName, monitorCommand, isTeamLead: isTeamLead, claudeProfile: claudeProfile,
+                    launchKind: Services.PaneLaunchKind.Claude, launchQuietStart: true, subagentModel: monitorModel.SubagentModel,
+                    purpose: Terminal.TerminalLaunchKind.Monitor);
+
+                // Claude Code only: inject /monitor-agents once the CLI is up, mirroring the New Project
+                // flow. A one-shot handler, unsubscribed on first fire, so a later restart of the same
+                // pane does not re-inject.
+                //
+                // This joins the UNSERIALIZED injection path (task f420feeb): InjectInputAsync writes
+                // straight to ConPTY with no ordering against typed input. Accepted here for the same
+                // reason as /new-project — the pane was just created by this very handler, so nobody is
+                // typing into it yet. Registered in InjectionPathCensusTests, which fails until a new
+                // caller is listed; that failure is how this comment came to be written.
+                EventHandler monitorSkillHandler = null;
+                monitorSkillHandler = async (s, ev) =>
+                {
+                    doc.ClaudeCodeDetected -= monitorSkillHandler;
+
+                    await Task.Delay(3000);   // let the standard "initializing..." injection settle
+                    _debugLogService?.Trace("MainForm", "Monitor flow: injecting /monitor-agents");
+
+                    bool injected = await doc.InjectInputAsync("/monitor-agents");
+                    if (!injected)
+                    {
+                        _debugLogService?.Error("MainForm", "/monitor-agents JS injection failed, trying direct write");
+                        try { doc.Terminal.Write("/monitor-agents\r"); }
+                        catch (Exception ex) { _debugLogService?.Error("MainForm", $"/monitor-agents fallback failed: {ex.Message}"); }
+                    }
+                };
+                doc.ClaudeCodeDetected += monitorSkillHandler;
+
+                doc.Activate();
+                doc.FocusTerminal();
+                _lastActiveTerminal = doc;
+            }
+            catch (Exception ex)
+            {
+                _debugLogService?.Error("StartScreen", $"OnStartScreenLaunchMonitor error: {ex.Message}");
+                doc.ShowStartScreen();
+                MessageBox.Show($"Failed to launch the monitor: {ex.Message}", "Launch Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -6850,7 +7480,8 @@ namespace MultiTerminal
             var wpfDialog = new Dialogs.NewProjectWpfDialog(_currentTheme.IsDark, teamLeads,
                 initialQuietStart: _settings?.GetLastNewProjectQuietStart() ?? false,
                 findExistingProject: folder => _mcpServer?.Broker?.FindExistingProjectAtPath(folder)
-                                               ?? Services.ExistingProjectMatch.None);
+                                               ?? Services.ExistingProjectMatch.None,
+                initialMaxHelpers: _settings?.GetMaxHelpersAtOnce() ?? Services.MaxHelpersSetting.Default);
             var helper = new System.Windows.Interop.WindowInteropHelper(wpfDialog);
             // Owned by the window holding the start screen it was opened from (GH #74: that may be a
             // floating window while the main window is minimised).
@@ -6916,6 +7547,14 @@ namespace MultiTerminal
                 project.QuietStart = wpfDialog.SelectedQuietStart;
                 _settings?.SetLastNewProjectQuietStart(wpfDialog.SelectedQuietStart);
 
+                // Max helpers at once (ticket 6294c8d9), out-of-band like Quiet start. Stored only when it
+                // differs from the global value; the prefilled value leaves NULL so the project keeps
+                // following the global setting if that changes later.
+                int? maxHelpers = Services.MaxHelpersSetting.ForNewProject(
+                    wpfDialog.SelectedMaxHelpers, _settings?.GetMaxHelpersAtOnce() ?? Services.MaxHelpersSetting.Default);
+                if (maxHelpers.HasValue)
+                    _sharedProjectDatabase?.SetMaxHelpers(project.Id, maxHelpers);
+
                 // Claude profile (ticket c8ee0eec), from the row just written. A new project has none
                 // unless the folder's project.json carried one, and then it must be one this machine has.
                 if (!TryGetLaunchClaudeProfile(project.Id, projectFolder, $"project '{project.Name}'", out var claudeProfile2,
@@ -6930,7 +7569,7 @@ namespace MultiTerminal
                 var newProjectModel = DecideLaunchClaudeModel(ClaudeModelRole.ProjectPane, project.Id, null, null, $"new project '{project.Name}'");
                 var launchCmd = WithLaunchExtraArgs(
                     Services.LaunchCommandBuilder.BuildCommand(terminalKind, project, model: newProjectModel.Model),
-                    terminalKind, project.Id, null, null, $"new project '{project.Name}'");
+                    terminalKind, project.Id, null, null, $"new project '{project.Name}'", attended: true);
 
                 // Bootstrap gate — tail message tweaked because the project was created
                 // but no terminal started, so the user can retry from the project card.
@@ -7455,7 +8094,7 @@ namespace MultiTerminal
         /// <param name="requestedModel">spawn_helper's model, or null.</param>
         private ClaudeModelDecision DecideLaunchClaudeModel(ClaudeModelRole role, string projectId, string folder, string requestedModel, string launchLabel)
         {
-            string projectModel = null, projectHelperModel = null;
+            string projectModel = null, projectHelperModel = null, projectSubagentModel = null;
             try
             {
                 if (string.IsNullOrWhiteSpace(projectId) && !string.IsNullOrWhiteSpace(folder))
@@ -7464,16 +8103,76 @@ namespace MultiTerminal
                 var row = string.IsNullOrWhiteSpace(projectId) ? null : _sharedProjectDatabase?.GetRichProject(projectId);
                 projectModel = row?.ClaudeModel;
                 projectHelperModel = row?.ClaudeHelperModel;
+                projectSubagentModel = row?.ClaudeSubagentModel;
             }
             catch (Exception ex)
             {
                 _debugLogService?.Warning("ClaudeModel", $"{launchLabel}: project model lookup failed, using the global settings: {ex.Message}");
             }
 
-            var decision = ClaudeModelLaunchPolicy.Decide(role, requestedModel, projectModel, projectHelperModel, _settings?.GetClaudeModelSettings());
+            var decision = ClaudeModelLaunchPolicy.Decide(role, requestedModel, projectModel, projectHelperModel, projectSubagentModel, _settings?.GetClaudeModelSettings());
             if (decision.Problem != null)
                 _debugLogService?.Warning("ClaudeModel", $"{launchLabel}: {decision.Problem}");
             _debugLogService?.Info("ClaudeModel", $"{launchLabel}: {role} model '{decision.Model ?? "(Claude Code default)"}' (from {decision.Source}), subagent model '{decision.SubagentModel ?? "(none)"}'.");
+            return decision;
+        }
+
+        /// <summary>
+        /// The <c>--permission-mode</c> value for a headless Claude (ticket f5ba0186): the same decision as a pane,
+        /// as a launch nobody watches. Without it an agent the Owner put in Auto or Manual could ask
+        /// <c>POST api/spawn/agent</c> for one with no checks. False, with the reason, when auto mode cannot run
+        /// on <paramref name="model"/>.
+        /// </summary>
+        private bool TryGetHeadlessPermissionMode(string projectId, string folder, string model, string launchLabel, out string permissionMode, out string refusal)
+        {
+            var mode = DecideLaunchPermissionMode(projectId, folder, attended: false, launchLabel).Mode;
+            permissionMode = ClaudePermissionModePolicy.ToCliValue(mode);
+            refusal = mode == ClaudePermissionMode.Auto ? ClaudePermissionModePolicy.WhyAutoIsUnavailable(model) : null;
+            if (refusal != null)
+                _debugLogService?.Warning("ClaudePermissionMode", $"{launchLabel} refused: {refusal}");
+            return refusal == null;
+        }
+
+        private readonly HashSet<string> _autoUnavailableTold = new HashSet<string>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Says that Claude will start in Manual because the model cannot use auto mode (ticket f5ba0186), once
+        /// per model while MT runs. Posted, so the terminal starts behind it.
+        /// </summary>
+        private void TellAutoUnavailableOnce(string reason)
+        {
+            if (_autoUnavailableTold.Add(reason))
+                PostUi(() => MessageBox.Show(this,
+                    reason + "\n\nClaude starts in Manual instead and asks before edits and commands.",
+                    "Permission mode", MessageBoxButtons.OK, MessageBoxIcon.Information));
+        }
+
+        /// <summary>
+        /// THE decision of which permission mode a Claude launch uses (ticket f5ba0186); the rules are
+        /// <see cref="ClaudePermissionModePolicy"/>'s. The project is found like the model's
+        /// (<see cref="DecideLaunchClaudeModel"/>) and its row is read fresh, so a change applies at the next
+        /// launch. Never throws: a project that cannot be read does not become Bypass.
+        /// </summary>
+        private ClaudePermissionModeDecision DecideLaunchPermissionMode(string projectId, string folder, bool attended, string launchLabel)
+        {
+            string projectValue = null;
+            bool unreadable = false;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(projectId) && !string.IsNullOrWhiteSpace(folder))
+                    projectId = _projectService?.DiscoverProject(folder)?.Id;
+                projectValue = string.IsNullOrWhiteSpace(projectId) ? null : _sharedProjectDatabase?.GetRichProject(projectId)?.ClaudePermissionMode;
+            }
+            catch (Exception ex)
+            {
+                unreadable = true;
+                _debugLogService?.Warning("ClaudePermissionMode", $"{launchLabel}: project lookup failed: {ex.Message}");
+            }
+
+            var decision = ClaudePermissionModePolicy.Decide(projectValue, _settings?.GetClaudePermissionMode(), attended, unreadable);
+            if (decision.Note != null)
+                _debugLogService?.Warning("ClaudePermissionMode", $"{launchLabel}: {decision.Note}");
+            _debugLogService?.Info("ClaudePermissionMode", $"{launchLabel}: {decision.Mode} (from {decision.Source}).");
             return decision;
         }
 
@@ -7513,21 +8212,47 @@ namespace MultiTerminal
         /// <paramref name="launch"/> with the decided extra Claude flags added (ticket 5380b6fb). Only a Claude
         /// launch that built a command gets them; Codex and PowerShell are returned as they are.
         /// </summary>
-        private Services.LaunchCommand WithLaunchExtraArgs(Services.LaunchCommand launch, Models.TerminalKind kind, string projectId, string folder, string agentName, string launchLabel)
+        private Services.LaunchCommand WithLaunchExtraArgs(Services.LaunchCommand launch, Models.TerminalKind kind, string projectId, string folder, string agentName, string launchLabel, bool attended)
         {
             if (launch == null || kind != Models.TerminalKind.ClaudeCode || string.IsNullOrEmpty(launch.AutoRunCommand) || !string.IsNullOrEmpty(launch.BootstrapError))
                 return launch;
-            launch.AutoRunCommand = WithLaunchExtraArgs(launch.AutoRunCommand, projectId, folder, agentName, launchLabel);
+            launch.AutoRunCommand = WithLaunchExtraArgs(launch.AutoRunCommand, projectId, folder, agentName, launchLabel, attended, out string autoUnavailable);
+            // Nobody is there to answer the prompts Claude would show instead, so a helper is refused with the
+            // reason, through the channel its callers already check, and not left waiting (ticket f5ba0186).
+            if (autoUnavailable != null && !attended)
+                launch.BootstrapError = $"{autoUnavailable} Choose another helper model, or another Permission mode in Settings or the project's settings.";
             return launch;
         }
 
         /// <summary>
         /// A built Claude command with the decided extra flags added; the one place every launch site goes
-        /// through. Never throws: a command the builder cannot place them in is launched without them and
+        /// through. A command the builder cannot place the extra flags in is launched without them and
         /// logged, like a failed lookup (code review, run 1).
+        /// <para>Since ticket f5ba0186 it also sets the decided permission mode, for the same reason: no launch site
+        /// can forget it. <paramref name="attended"/> (a person opened this terminal at the desk) has no default on
+        /// purpose. That step does throw for a command the builder did not make, rather than start with no checks.</para>
         /// </summary>
-        private string WithLaunchExtraArgs(string autoRunCommand, string projectId, string folder, string agentName, string launchLabel)
+        private string WithLaunchExtraArgs(string autoRunCommand, string projectId, string folder, string agentName, string launchLabel, bool attended) =>
+            WithLaunchExtraArgs(autoRunCommand, projectId, folder, agentName, launchLabel, attended, out _);
+
+        private string WithLaunchExtraArgs(string autoRunCommand, string projectId, string folder, string agentName, string launchLabel, bool attended, out string autoUnavailable)
         {
+            var mode = DecideLaunchPermissionMode(projectId, folder, attended, launchLabel).Mode;
+            autoRunCommand = Services.LaunchCommandBuilder.WithPermissionMode(autoRunCommand, mode);
+
+            autoUnavailable = mode == ClaudePermissionMode.Auto
+                ? ClaudePermissionModePolicy.WhyAutoIsUnavailable(Services.LaunchCommandBuilder.ModelOf(autoRunCommand)) : null;
+            if (autoUnavailable != null)
+            {
+                _debugLogService?.Warning("ClaudePermissionMode", $"{launchLabel}: {autoUnavailable}");
+                if (attended)
+                {
+                    // Ask for Manual outright, so what the message says does not depend on Claude's own fallback.
+                    autoRunCommand = Services.LaunchCommandBuilder.WithPermissionMode(autoRunCommand, ClaudePermissionMode.Manual);
+                    TellAutoUnavailableOnce(autoUnavailable);
+                }
+            }
+
             var extra = DecideLaunchExtraArgs(projectId, folder, agentName, launchLabel);
             if (extra.Formatted.Length == 0)
                 return autoRunCommand;
@@ -8205,7 +8930,7 @@ namespace MultiTerminal
                 // may not be ready yet. Wait 1.5s for the prompt to appear.
                 await Task.Delay(1500);
                 _debugLogService?.Trace("MainForm", "Post-detection delay complete, injecting 'initializing...' via TypeInput");
-                doc.TypeInput("initializing...", "cr", 20);
+                _ = doc.TypeInput("initializing...", "cr", 20);
             }
             else
             {
@@ -8725,6 +9450,8 @@ namespace MultiTerminal
             doc.ClaudeSessionAdopted += OnPaneClaudeSessionAdopted;
             doc.FormClosing += OnPaneFormClosing;
             doc.BatchCloseRequested += OnPaneBatchCloseRequested;
+            doc.SessionExited += OnPaneSessionExited;
+            WireSpokenReplies(doc);
 
             // Task 3d51315b: the owner answering a turn-end question (or simply taking their turn)
             // clears that card at once, instead of when the agent's reply next runs a tool. Wired here
@@ -9099,8 +9826,8 @@ namespace MultiTerminal
 
         private void OnTerminalExited(object sender, EventArgs e)
         {
-            // Terminal exited - could auto-close or prompt
-            // For now, just leave it open showing "[Exited]"
+            // The pane stays open here. Whether its tab then closes is OnPaneSessionExited's decision
+            // (ticket ec017bcb); this also runs for Home, "Launch as..." and a refused launch.
 
             // Remove from MCP terminal map and unregister terminal
             if (sender is TerminalDocument doc)
@@ -9124,6 +9851,55 @@ namespace MultiTerminal
                     foreach (var key in keysToRemove)
                         _terminalDocMap.Remove(key);
                 }
+            }
+        }
+
+        /// <summary>
+        /// The pane's session ended by itself. Posted, so the pane finishes its own exit handling before
+        /// it is closed (ticket ec017bcb).
+        /// </summary>
+        private void OnPaneSessionExited(object sender, EventArgs e)
+        {
+            if (sender is TerminalDocument doc)
+                PostUi(() => CloseTabAfterExit(doc));
+        }
+
+        /// <summary>
+        /// Closes the tab of a pane whose session exited, when Settings > General says so
+        /// (<see cref="SessionExitTab.ShouldClose"/>). The close is the tab ✕'s own, so a PM with open helpers
+        /// is still asked about them, and Cancel leaves the pane on Home.
+        /// </summary>
+        private void CloseTabAfterExit(TerminalDocument doc)
+        {
+            try
+            {
+                if (doc.IsDisposed || IsDisposed)
+                    return;
+
+                // This pane's open helpers do not count as panes that stay: the close below may take them too.
+                var helpers = _paneLaunches?.GetOpenHelperDocIds(doc.DocId);
+                int othersStaying = _dockPanel.Contents.OfType<TerminalDocument>()
+                    .Count(d => d != doc && !d.IsDisposed && helpers?.Contains(d.DocId, StringComparer.Ordinal) != true);
+                if (!SessionExitTab.ShouldClose(
+                        _settings?.GetCloseTabOnExit() == true,
+                        _paneLaunches?.IsShuttingDown == true,
+                        doc.IsTerminalStarted,
+                        othersStaying))
+                {
+                    return;
+                }
+
+                bool hadFocus = doc.ContainsFocus || ReferenceEquals(ActiveTerminalPane(), doc);
+                _debugLogService?.Info("MainForm", $"Session exited: closing tab docId={doc.DocId} name='{doc.CustomTitle}' (ticket ec017bcb)");
+                doc.Close();
+
+                // Keep the keyboard in a terminal, so exit needs no mouse. Skipped while another app is active.
+                if (hadFocus && doc.DockPanel == null && Form.ActiveForm != null)
+                    ActiveTerminalPane()?.FocusTerminal();
+            }
+            catch (Exception ex)
+            {
+                _debugLogService?.Error("MainForm", $"Closing the tab after its session exited failed (docId={doc.DocId}): {ex.Message}");
             }
         }
 
@@ -9171,6 +9947,8 @@ namespace MultiTerminal
             // SPAWNER keeps no power over the helpers it spawned (task 7f389704, pipeline Run 1).
             _mcpServer?.SpawnService?.Panes.Forget(doc.DocId);
             _mcpServer?.SpawnService?.Panes.ForgetSpawner(doc.DocId);
+            _mcpServer?.SpawnService?.HelperWorktrees.Forget(doc.DocId);
+            _mcpServer?.SpawnService?.BlockUsage.Forget(doc.DocId);
 
             // The Owner closed the pane (task 7d20e94c). A close_helper close already ended the launch
             // first, and nothing is written once MT is shutting down.
@@ -9247,6 +10025,10 @@ namespace MultiTerminal
                 if (profilePicker.ShowDialog(DialogOwner()) != DialogResult.OK)
                     return;
 
+                // The session may have exited and its tab closed while the picker was up (ticket ec017bcb).
+                if (doc.IsDisposed)
+                    return;
+
                 pickedProfileName = profilePicker.SelectedClaudeProfileName;
 
                 // From here the pick replaces the pane's profile as the one a folder with no owner
@@ -9315,7 +10097,7 @@ namespace MultiTerminal
             var launchAsModel = DecideLaunchClaudeModel(ClaudeModelRole.ProjectPane, null, workingDirectory, null, launchAsLabel);
             string autoRunCommand = LaunchCommandBuilder.BuildClaudeCommand(null, workingDirectory, model: launchAsModel.Model).AutoRunCommand;
             // The registered name (a held name comes back suffixed), not the one asked for (pipeline Run 1).
-            autoRunCommand = WithLaunchExtraArgs(autoRunCommand, null, workingDirectory, terminalName, launchAsLabel);
+            autoRunCommand = WithLaunchExtraArgs(autoRunCommand, null, workingDirectory, terminalName, launchAsLabel, attended: true);
 
             // Quiet start (GitHub #34, pipeline run 1): "Launch as..." is not a project launch, so it passes
             // no projectId (that would also set MULTITERMINAL_PROJECT_PM and the "(PM)" badge, which this
@@ -10845,6 +11627,21 @@ namespace MultiTerminal
         }
 
         /// <summary>
+        /// Whether a subagent or agent-team member found by the team watcher gets a new card beside its
+        /// terminal: Settings "Display subagents in a side panel", off by default (ticket df722d0d). Read at
+        /// each discovery, so a change applies to subagents found after it. The watcher still runs either
+        /// way (Office pane, the header's subagents count, idle-subagent reminders) and still stops the
+        /// agent's transcript reader when it finishes. spawn_agent processes do not come through here.
+        /// </summary>
+        private bool SubagentCardsWanted(string agentName)
+        {
+            if (_settings?.GetShowSubagentPanel() == true)
+                return true;
+            _debugLogService?.Trace("MainForm", $"No side card for {agentName}: Display subagents in a side panel is off");
+            return false;
+        }
+
+        /// <summary>
         /// Take down one embedded agent card that the caller has already removed from
         /// <c>_embeddedAgentMap</c> (925c8cff: the one teardown every card-removal path uses). Detaches
         /// the agent first, so its Stopped cannot reach the card again; then removes the slot, disposes
@@ -10984,6 +11781,11 @@ namespace MultiTerminal
                             _debugLogService?.Info("MainForm", $"Replacing the {(stale ? "stale" : "earlier")} card of {e.MemberName} with the new agent's card");
                         }
 
+                        // Settings "Display subagents in a side panel", off by default (ticket df722d0d): no NEW
+                        // card (a replaced one was removed above). A card already showing keeps being updated.
+                        if (!SubagentCardsWanted(cardName))
+                            return;
+
                         CreateAgentPanel(e.Tailer, cardName, panelKey, resolvedSpawner, e.TaskDescription, e.SubagentType, isTeamAgent: true, preferredTarget: spawnerDoc);
                     }
 
@@ -11063,7 +11865,7 @@ namespace MultiTerminal
                             TearDownAgentCard(finished, collapseIfEmpty: false);
                         }
 
-                        if (!_embeddedAgentMap.ContainsKey(panelKey))
+                        if (!_embeddedAgentMap.ContainsKey(panelKey) && SubagentCardsWanted(e.MemberName))
                             CreateAgentPanel(e.Tailer, e.MemberName, panelKey, resolvedSpawner, e.TaskDescription, e.SubagentType);
                     }
 
@@ -12402,6 +13204,7 @@ namespace MultiTerminal
                 _messageQueueTimer?.Dispose();
                 _sessionSyncTimer?.Stop();
                 _sessionSyncTimer?.Dispose();
+                _speech?.Dispose();
                 _teamWatcher?.Dispose();
                 _codeGraphWatcher?.Dispose();
                 // Before the project DB it reads and writes (task 92eeeb47).

@@ -205,6 +205,22 @@ namespace MultiTerminal.Models
         /// <summary>This project's Claude model for helpers, or null to use the global Helper model (<c>projects.claude_helper_model</c>).</summary>
         public string ClaudeHelperModel { get; set; }
 
+        /// <summary>This project's model for Task-tool subagents, or null to use the global Subagent model (<c>projects.claude_subagent_model</c>).</summary>
+        public string ClaudeSubagentModel { get; set; }
+
+        /// <summary>
+        /// This project's permission mode for its Claude terminals (bypass, auto or manual; ticket f5ba0186), or
+        /// null to use the global one. SQLite-only (<c>projects.claude_permission_mode</c>). Owner-only: agents
+        /// cannot set it through update_project. Rules in <c>ClaudePermissionModePolicy</c>.
+        /// </summary>
+        public string ClaudePermissionMode { get; set; }
+
+        /// <summary>
+        /// How many helper terminals this project may run at once (ticket 6294c8d9), or null to use the
+        /// global Max helpers at once setting (<c>projects.max_helpers</c>). Rules in <c>Services/MaxHelpersSetting</c>.
+        /// </summary>
+        public int? MaxHelpers { get; set; }
+
         /// <summary>
         /// Extra Claude Code flags for every Claude terminal of this project (ticket 5380b6fb), or null for
         /// none. SQLite-only (<c>projects.claude_extra_args</c>) like <see cref="ClaudeModel"/>; written through

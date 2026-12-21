@@ -98,11 +98,15 @@ namespace MultiTerminal.Dialogs
 
         public SettingsWpfDialog(SettingsService settings, bool isDark,
             OwnerProfileService ownerProfileService = null,
-            SourceControlAccountService sourceControlAccountService = null)
+            SourceControlAccountService sourceControlAccountService = null,
+            Services.Speech.SpeechService speech = null,
+            Services.Speech.SpeechModelStore speechModel = null)
         {
             _settings = settings ?? throw new ArgumentNullException(nameof(settings));
             _ownerProfileService = ownerProfileService;
             _sourceControlAccountService = sourceControlAccountService;
+            _speech = speech;
+            _speechModel = speechModel;
             _commands = new List<ClaudeCommand>();
 
             InitializeComponent();
@@ -113,6 +117,7 @@ namespace MultiTerminal.Dialogs
             LoadMultiConnect();
             LoadClaudeProfiles();
             LoadPluginVersion();
+            LoadSpeech();
 
             // Source control accounts manager is only available when its service is injected.
             ManageSourceControlAccountsButton.IsEnabled = _sourceControlAccountService != null;
@@ -323,12 +328,20 @@ namespace MultiTerminal.Dialogs
             DefaultWorkingDirText.Text = _settings.GetDefaultWorkingDirectory() ?? "";
             HomeViewCombo.SelectedIndex = Math.Max(0, Array.IndexOf(HomeViewChoice, _settings.GetStartScreenHomeView()));
             ConfirmExitCheck.IsChecked = _settings.GetConfirmExit();
+            CloseTabOnExitCheck.IsChecked = _settings.GetCloseTabOnExit();
             RemoteControlAllCheck.IsChecked = _settings.GetRemoteControlAllTerminals();
+            ShowSubagentPanelCheck.IsChecked = _settings.GetShowSubagentPanel();
 
             var models = _settings.GetClaudeModelSettings();
             LoadModelPick(ProjectModelCombo, ProjectModelText, models.GlobalProjectModel, ClaudeModelLaunchPolicy.BuiltInProjectModel);
             LoadModelPick(HelperModelCombo, HelperModelText, models.GlobalHelperModel, ClaudeModelLaunchPolicy.BuiltInHelperModel);
             LoadModelPick(SubagentModelCombo, SubagentModelText, models.GlobalSubagentModel, ClaudeModelLaunchPolicy.BuiltInSubagentModel);
+            PermissionModeCombo.ItemsSource = Enum.GetValues<ClaudePermissionMode>().Select(ClaudePermissionModePolicy.Label).ToList();
+            // Never set means Bypass; a stored value this build does not know shows as Manual, which is what a launch uses.
+            string storedPermissionMode = _settings.GetClaudePermissionMode();
+            PermissionModeCombo.SelectedIndex = storedPermissionMode == null ? (int)ClaudePermissionMode.Bypass
+                : ClaudePermissionModePolicy.TryParse(storedPermissionMode, out var permissionMode) ? (int)permissionMode : (int)ClaudePermissionMode.Manual;
+            MaxHelpersText.Text = _settings.GetMaxHelpersAtOnce().ToString(System.Globalization.CultureInfo.InvariantCulture);
 
             // Git: per-task worktree isolation
             WorktreeModeCheck.IsChecked = string.Equals(
@@ -364,6 +377,20 @@ namespace MultiTerminal.Dialogs
         private string _modelsToSaveProject;
         private string _modelsToSaveHelper;
         private string _modelsToSaveSubagent;
+        private int _maxHelpersToSave = MaxHelpersSetting.Default;
+
+        // Max helpers at once (ticket 6294c8d9): a whole number 1..32, checked before anything is written.
+        private bool TryReadMaxHelpers(out int value)
+        {
+            int? parsed = MaxHelpersSetting.Parse(MaxHelpersText.Text);
+            value = parsed ?? MaxHelpersSetting.Default;
+            if (parsed.HasValue)
+                return true;
+            MessageBox.Show(this,
+                MaxHelpersSetting.RangeMessage,
+                "Max helpers at once", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return false;
+        }
 
         private void SaveSettings()
         {
@@ -384,8 +411,12 @@ namespace MultiTerminal.Dialogs
                 _settings.SetDefaultWorkingDirectory(DefaultWorkingDirText.Text?.Trim());
                 _settings.SetStartScreenHomeView(HomeViewChoice[Math.Max(0, HomeViewCombo.SelectedIndex)]);
                 _settings.SetConfirmExit(ConfirmExitCheck.IsChecked == true);
+                _settings.SetCloseTabOnExit(CloseTabOnExitCheck.IsChecked == true);
                 _settings.SetRemoteControlAllTerminals(RemoteControlAllCheck.IsChecked == true);
+                _settings.SetShowSubagentPanel(ShowSubagentPanelCheck.IsChecked == true);
                 _settings.SetClaudeModelSettings(_modelsToSaveProject, _modelsToSaveHelper, _modelsToSaveSubagent);
+                _settings.SetClaudePermissionMode((ClaudePermissionMode)Math.Max(0, PermissionModeCombo.SelectedIndex));
+                _settings.SetMaxHelpersAtOnce(_maxHelpersToSave);
 
                 _settings.SetWorktreeMode(
                     WorktreeModeCheck.IsChecked == true
@@ -412,6 +443,7 @@ namespace MultiTerminal.Dialogs
                     _ => ""
                 });
 
+                SaveSpeech();
                 SaveMultiConnect();
 
                 if (_claudeProfilesToSave != null)
@@ -759,6 +791,8 @@ namespace MultiTerminal.Dialogs
 
             // Validated before anything is written, like the checks above, and kept for SaveSettings.
             if (!TryReadModelSettings(out _modelsToSaveProject, out _modelsToSaveHelper, out _modelsToSaveSubagent))
+                return;
+            if (!TryReadMaxHelpers(out _maxHelpersToSave))
                 return;
 
             SaveSettings();

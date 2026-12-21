@@ -21,8 +21,9 @@ namespace MultiTerminal.Docking
     /// on the UI thread with more ways to get it wrong. Resolving here also stops the snapshot
     /// reading WinForms controls' properties from a background thread.</para>
     ///
-    /// <para>Generic and free of WinForms so the ordering is testable: MainForm passes
-    /// <c>Control.Invoke</c> as <paramref name="runOnUiThread"/>, a test passes a queue.</para>
+    /// <para>Generic and free of WinForms so the ordering is testable: MainForm passes a
+    /// <c>BeginInvoke</c> wrapper as <c>runOnUiThread</c> (task cd0c3383: the registration does not
+    /// wait for a busy UI thread), a test passes a queue.</para>
     /// </summary>
     internal static class TerminalRegistrationRouter
     {

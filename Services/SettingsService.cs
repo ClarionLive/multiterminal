@@ -115,6 +115,7 @@ namespace MultiTerminal.Services
         private const string ClaudeProjectModelKey = "ClaudeProjectModel";
         private const string ClaudeHelperModelKey = "ClaudeHelperModel";
         private const string ClaudeSubagentModelKey = "ClaudeSubagentModel";
+        private const string MaxHelpersAtOnceKey = "MaxHelpersAtOnce";
         private const string DefaultWorkingDirectoryKey = "DefaultWorkingDirectory";
         private const string RecentDirectoriesKey = "RecentDirectories";
         private const int MaxRecentDirectories = 10;
@@ -326,6 +327,88 @@ namespace MultiTerminal.Services
         internal static bool ParseConfirmExit(string raw) =>
             !string.Equals(raw?.Trim(), "false", StringComparison.OrdinalIgnoreCase);
 
+        // ── Close the tab when its session exits (ticket ec017bcb) ─────────────────
+        private const string CloseTabOnExitKey = "CloseTabOnExit";
+
+        /// <summary>
+        /// Whether a terminal's tab closes when its own session ends (typing exit, for example) instead of going
+        /// back to Home. Off unless turned on. Read at each exit, so it also applies to terminals already open.
+        /// </summary>
+        public bool GetCloseTabOnExit() => ParseCloseTabOnExit(Get(CloseTabOnExitKey));
+
+        public void SetCloseTabOnExit(bool on) => Set(CloseTabOnExitKey, on ? "true" : "false");
+
+        /// <summary>Only a stored "true" (any case, trimmed) turns it on; blank or anything else is off.</summary>
+        internal static bool ParseCloseTabOnExit(string raw) =>
+            string.Equals(raw?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+
+        // ── Spoken replies (ticket 733eeaf4) ───────────────────────────────────────
+        private const string SpeechVoiceKey = "SpeechVoice";
+        private const string SpeechSpeedKey = "SpeechSpeed";
+
+        /// <summary>The voice that speaks replies; one MT does not ship reads as the default.</summary>
+        public string GetSpeechVoice() => Speech.SpeechVoices.Normalize(Get(SpeechVoiceKey));
+
+        public void SetSpeechVoice(string id) => Set(SpeechVoiceKey, Speech.SpeechVoices.Normalize(id));
+
+        /// <summary>How fast replies are spoken: 1 is normal, kept between 0.5 and 2.</summary>
+        public float GetSpeechSpeed() =>
+            float.TryParse(Get(SpeechSpeedKey), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float speed) && float.IsFinite(speed)
+                ? Math.Clamp(speed, 0.5f, 2f)
+                : 1f;
+
+        // ── Agents say their name first (ticket 41e0cb05) ─────────────────────────
+        private const string SpeechSayNameKey = "SpeechSayName";
+
+        /// <summary>Whether a spoken reply starts with "Alice here.". On unless turned off.</summary>
+        public bool GetSpeechSayName() => !string.Equals(Get(SpeechSayNameKey)?.Trim(), "false", StringComparison.OrdinalIgnoreCase);
+
+        public void SetSpeechSayName(bool on) => Set(SpeechSayNameKey, on ? "true" : "false");
+
+        // ── A voice per agent (ticket 9c87624e) ───────────────────────────────────
+        private const string SpeechAgentVoicesKey = "SpeechAgentVoices";
+
+        /// <summary>The voice this agent's replies use: its own when one was chosen, else <see cref="GetSpeechVoice"/>.</summary>
+        public string GetSpeechVoiceFor(string agent) =>
+            !string.IsNullOrWhiteSpace(agent) && GetSpeechAgentVoices().TryGetValue(agent.Trim(), out var voice) ? voice : GetSpeechVoice();
+
+        /// <summary>This agent's own voice, or null when it uses the Settings voice.</summary>
+        public string GetOwnSpeechVoice(string agent) =>
+            !string.IsNullOrWhiteSpace(agent) && GetSpeechAgentVoices().TryGetValue(agent.Trim(), out var voice) ? voice : null;
+
+        /// <summary>Gives the agent its own voice; null, or a voice MT does not ship, puts it back on the Settings voice.</summary>
+        public void SetSpeechVoiceFor(string agent, string voice)
+        {
+            if (string.IsNullOrWhiteSpace(agent)) return;
+            var voices = GetSpeechAgentVoices();
+            if (voice != null && Speech.SpeechVoices.IsShipped(voice)) voices[agent.Trim()] = voice;
+            else voices.Remove(agent.Trim());
+            Set(SpeechAgentVoicesKey, System.Text.Json.JsonSerializer.Serialize(voices));
+        }
+
+        /// <summary>Agent name to voice, names compared without case. Entries naming a voice MT does not ship are left out.</summary>
+        public Dictionary<string, string> GetSpeechAgentVoices()
+        {
+            var voices = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                string json = Get(SpeechAgentVoicesKey);
+                if (string.IsNullOrWhiteSpace(json)) return voices;
+                foreach (var pair in System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(json) ?? new Dictionary<string, string>())
+                {
+                    if (!string.IsNullOrWhiteSpace(pair.Key) && Speech.SpeechVoices.IsShipped(pair.Value)) voices[pair.Key.Trim()] = pair.Value;
+                }
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                // A damaged value means no agent has a voice of its own.
+            }
+
+            return voices;
+        }
+
+        public void SetSpeechSpeed(float speed) => Set(SpeechSpeedKey, speed.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture));
+
         // ── Remote Control for every Claude terminal (ticket d096464f) ─────────────
         private const string RemoteControlAllTerminalsKey = "RemoteControlAllTerminals";
 
@@ -340,6 +423,24 @@ namespace MultiTerminal.Services
 
         /// <summary>Only a stored "true" (any case, trimmed) turns it on; blank or anything else is off.</summary>
         internal static bool ParseRemoteControlAllTerminals(string raw) =>
+            string.Equals(raw?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
+
+        // ── Subagent side panel (ticket df722d0d) ─────────────────────────────────
+        private const string ShowSubagentPanelKey = "ShowSubagentSidePanel";
+
+        /// <summary>
+        /// Whether a Claude terminal's subagents and agent-team members get a card in the panel beside it.
+        /// Off unless turned on (Owner, 2026-12-17): Claude Code's terminal now shows subagents working, so the
+        /// cards repeat it. Existing installs are off too; whoever wants the cards turns them on. Read when a
+        /// subagent is found: cards already open stay. Agents started with spawn_agent always get their panel,
+        /// since they have no terminal of their own.
+        /// </summary>
+        public bool GetShowSubagentPanel() => ParseShowSubagentPanel(Get(ShowSubagentPanelKey));
+
+        public void SetShowSubagentPanel(bool on) => Set(ShowSubagentPanelKey, on ? "true" : "false");
+
+        /// <summary>Only a stored "true" (any case, trimmed) turns it on; blank or anything else is off.</summary>
+        internal static bool ParseShowSubagentPanel(string raw) =>
             string.Equals(raw?.Trim(), "true", StringComparison.OrdinalIgnoreCase);
 
         // ── Start screen (Home) preferences (ticket e20e2ce0 item 8) ──────────────
@@ -1482,10 +1583,42 @@ namespace MultiTerminal.Services
             SetOrRemoveModel(ClaudeSubagentModelKey, subagentModel);
         }
 
+        private const string ClaudePermissionModeKey = "ClaudePermissionMode";
+
+        /// <summary>
+        /// The stored global permission mode for the Claude terminals MT starts (ticket f5ba0186), or null when it
+        /// was never set, which means Bypass. Returned as stored, so the launch can tell "never set" from a value
+        /// this build does not know (<see cref="ClaudePermissionModePolicy.Decide"/>).
+        /// </summary>
+        public string GetClaudePermissionMode() => ClaudePermissionModePolicy.Normalize(Get(ClaudePermissionModeKey));
+
+        public void SetClaudePermissionMode(ClaudePermissionMode mode) =>
+            Set(ClaudePermissionModeKey, ClaudePermissionModePolicy.ToStorage(mode));
+
         private void SetOrRemoveModel(string key, string value)
         {
             string name = ClaudeModelLaunchPolicy.Normalize(value);
             if (name == null) Remove(key); else Set(key, name);
+        }
+
+        /// <summary>
+        /// Max helpers at once (ticket 6294c8d9): how many helper terminals one project may run at the
+        /// same time, unless the project overrides it. Missing, unreadable or outside
+        /// <see cref="MaxHelpersSetting.Min"/>..<see cref="MaxHelpersSetting.Max"/> reads as
+        /// <see cref="MaxHelpersSetting.Default"/> (4).
+        /// </summary>
+        public int GetMaxHelpersAtOnce() => MaxHelpersSetting.ReadGlobal(Get(MaxHelpersAtOnceKey));
+
+        /// <summary>
+        /// Stores Max helpers at once. A value outside 1..32 removes the key, so it reads as the default
+        /// rather than as a number nobody chose; the Settings window refuses such a value before calling.
+        /// </summary>
+        public void SetMaxHelpersAtOnce(int value)
+        {
+            if (MaxHelpersSetting.IsValid(value))
+                Set(MaxHelpersAtOnceKey, value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            else
+                Remove(MaxHelpersAtOnceKey);
         }
 
         /// <summary>

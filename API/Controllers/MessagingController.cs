@@ -27,7 +27,9 @@ namespace MultiTerminal.API.Controllers
         [HttpPost("register")]
         public IActionResult RegisterTerminal([FromBody] RegisterTerminalRequest request)
         {
-            var result = _broker.RegisterTerminal(request.Name, request.DocId, channelPort: request.ChannelPort, nonce: request.Nonce, ownerPid: request.OwnerPid);
+            var result = _broker.RegisterTerminal(
+                request.Name, request.DocId, channelPort: request.ChannelPort, nonce: request.Nonce, ownerPid: request.OwnerPid,
+                receivedTimestamp: RequestReceivedStamp.Get(HttpContext));
             if (!result.Success)
                 return Problem(detail: result.Error, statusCode: 400);
 
@@ -47,7 +49,7 @@ namespace MultiTerminal.API.Controllers
         /// bearer token — the exact collapse TerminalInfo.LaunchNonce is JsonIgnore'd to prevent.
         /// </remarks>
         [HttpGet("channel-identity")]
-        public IActionResult GetChannelIdentity([FromQuery] int ppid)
+        public IActionResult GetChannelIdentity([FromQuery] int ppid, [FromQuery] string socketHash = null)
         {
             if (ppid <= 0)
                 return BadRequest(new { error = "ppid must be a positive process id." });
@@ -56,7 +58,27 @@ namespace MultiTerminal.API.Controllers
             if (string.IsNullOrEmpty(name))
                 return NotFound();
 
-            return Ok(new { name });
+            // nativeRoute (ticket 587152ca): whether MT holds this name's native messaging ingress. A yes/no,
+            // never the socket or token. The session's MCP server re-posts its credentials when it reads false,
+            // so a pane whose startup post never landed (Vela-2, 2026-11-30) heals instead of being reached
+            // only through the inbox file all day.
+            return Ok(new { name, nativeRoute = HoldsRouteFor(name, socketHash) });
+        }
+
+        /// <summary>
+        /// Whether MT holds a native route for <paramref name="name"/> that belongs to the asking session (ticket
+        /// 6f0eb09f). With a <paramref name="socketHash"/> (lower-case hex SHA-256 of the asker's own socket path),
+        /// a stored credential for a DIFFERENT socket counts as none: it is stale or another session's, and the
+        /// asker's MCP server then re-posts its own, replacing it. Without one (an older MCP server) any stored
+        /// credential counts, as before. Compares hashes only; the stored socket and token never leave.
+        /// </summary>
+        private bool HoldsRouteFor(string name, string socketHash)
+        {
+            if (!_credentials.TryGet(name, out MessagingCredential stored) || stored == null) return false;
+            if (string.IsNullOrEmpty(socketHash)) return true;
+            string storedHash = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(stored.Socket ?? string.Empty)));
+            return string.Equals(storedHash, socketHash.Trim(), StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -179,6 +201,16 @@ namespace MultiTerminal.API.Controllers
         /// logged by name and verdict only, never with the body.
         /// </para>
         /// </remarks>
+        /// <summary>
+        /// A caller-supplied name as it may appear in a log line: control characters out, at most 64 characters
+        /// (ticket 587152ca security review), so a refused post cannot forge extra log lines.
+        /// </summary>
+        private static string LogSafeName(string name)
+        {
+            string clean = new string((name ?? string.Empty).Where(c => !char.IsControl(c)).ToArray());
+            return clean.Length > 64 ? clean.Substring(0, 64) + "…" : clean;
+        }
+
         [HttpPost("credentials")]
         public IActionResult StoreMessagingCredentials([FromBody] StoreMessagingCredentialsRequest request)
         {
@@ -193,7 +225,7 @@ namespace MultiTerminal.API.Controllers
             if (verdict != CredentialPostVerdict.Accepted)
             {
                 _broker.DebugLogService?.Warning("MessagingController",
-                    $"Credential post for '{request.Name}' refused: {verdict}. ticket 9a731cda");
+                    $"Credential post for '{LogSafeName(request.Name)}' refused: {verdict}. ticket 9a731cda");
             }
 
             switch (verdict)
@@ -209,6 +241,11 @@ namespace MultiTerminal.API.Controllers
                 default:
                     return Problem(detail: "Credentials could not be stored", statusCode: 400);
             }
+
+            // Ticket 587152ca: an accepted post was silent, so "did this pane's credentials ever arrive?" had no
+            // answer in the log. The name and which proofs came with it; never the socket, token or nonce value.
+            _broker.DebugLogService?.Info("MessagingController",
+                $"Native credentials stored for '{LogSafeName(request.Name)}' (ownerPid {(request.OwnerPid != null ? "sent" : "absent")}, nonce {(string.IsNullOrEmpty(request.Nonce) ? "absent" : "sent")}).");
 
             // Item 15: the name only, never the body. See MessageBroker.MessagingCredentialsStored.
             _broker.NotifyMessagingCredentialsStored(request.Name);

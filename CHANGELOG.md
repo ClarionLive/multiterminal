@@ -7,6 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Choose what Claude may do without asking.** Settings has a Permission mode:
+  Bypass (no checks, as before and still the default), Auto (Claude Code reviews
+  each action and blocks risky ones) or Manual (Claude asks first). A project can
+  set its own in its settings; blank uses the one in Settings. It applies to
+  terminals started afterwards. Helpers use Auto where you would get Manual,
+  because nobody is there to answer. Agents cannot change it.
+- **Close the tab when its session exits.** A new option in Settings > General
+  closes a terminal's tab when its session ends (for example after typing
+  `exit`) instead of showing Home, and puts the keyboard in the next terminal.
+  Off by default. The Home button still goes Home, and the last terminal tab
+  stays open on Home.
+- **MT can make a GitHub fork for you.** When the new-project wizard forks a
+  repository, MT asks in its own window and then makes the fork with the saved
+  account you chose. The account's login stays inside MT, and nothing is made
+  without your yes.
+- **A project can choose its own Subagent model.** The project settings page has a
+  Subagent model beside Model and Helper model. Blank uses the one in Settings.
+  It applies the next time a terminal for that project starts. (GitHub #106)
+- **A limit on how many helpers a project runs at once.** Settings has "Max helpers
+  at once" (4 unless you change it), and a project can set its own number. At the
+  limit, `spawn_helper` is refused and no pane opens. Only you can change it, and
+  terminals you start from your phone don't count. (GitHub #107)
+
+### Changed
+
+- **Subagent cards beside a terminal are now off unless you turn them on.** Claude
+  Code's own terminal shows subagents working, so MT's side panel of cards repeated
+  it. To keep the cards, open Settings and tick **Display subagents in a side
+  panel**. Agents started with `spawn_agent` still get their panel, and the Office
+  pane and the header's subagents count are unchanged.
+
+### Fixed
+
+- **Text MT types into a pane no longer crawls when the pane is in a background
+  tab.** MT typed one character per browser timer, and Chromium throttles timers
+  in hidden pages to about one a minute, so a helper's post-clear prompt could
+  still be arriving hours later and a later `/clear` was appended to it. MT now
+  paces the typing itself, at full speed whether the pane is visible or not.
+- **An agent's `clear_my_context` is no longer lost to a message arriving at the
+  same time.** MT typed the `/clear` while the agent's turn was still running, so
+  Claude Code queued it, and a message delivered before the turn ended was sent
+  together with it as one prompt: nothing was cleared. MT now types the `/clear`
+  once the turn is over, and holds its own messages to that agent until the
+  clear has run and its follow-up prompt is typed.
+- **Messages to an agent running a subagent no longer go to the subagent.** A
+  subagent's tool calls ran MT's inbox hook under its parent's name, so the hook
+  could hand the parent's messages to the subagent, and the agent they were sent
+  to never saw them. Only the agent itself reads its inbox now. The hook also
+  claims the inbox file before reading it, so a message MT writes at that moment
+  is no longer deleted unread. (Plugin change.)
+- **A pane whose live-messaging details never reached MT now repairs itself.**
+  Such a pane got every message only through its inbox file, possibly for a whole
+  day, and nothing said why. Its MCP server now checks every couple of minutes,
+  as the agent works, and sends the details again when MT has none. MT also logs
+  when it receives them, and a message that falls back to the inbox file says
+  why.
+- **A busy MultiTerminal no longer costs a pane its live messaging at start-up.**
+  The plugin's start-up step wrote to MT's database before sending the pane's
+  messaging details, and when the database was busy it ran out of time first
+  (one pane lost them for a whole day this way). It now sends them first. The
+  MCP server also sends them when its own start-up registration times out, and
+  details MT holds for a different session are now replaced instead of trusted.
+  (Partly a plugin change.)
+
 ## [3.0.1] — 2026-11-27
 
 ### Fixed
@@ -66,6 +132,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Spoken replies.** A speaker button on each terminal reads that agent's
+  replies aloud: the main point and any question, never code or tables. Typing
+  in the terminal stops it. Settings > Spoken replies picks the voice and speed
+  and downloads the voice file (310 MB, once). Speech is made on your PC and
+  nothing is sent anywhere. Off until you turn it on. (Needs the matching
+  plugin update.) Right-click the speaker to give each agent its own voice.
+  While an agent talks, the top bar says who (click it to go to that terminal,
+  or ■ to stop) and its speaker button pulses. Each reply starts with the agent's
+  name ("Alice here."; Settings can turn that off), and the Attention pane marks
+  the speaking agent's card.
 - **Move Project.** Project Settings > Paths can move a project's folder, on the
   same drive or to another, and updates its notes, sessions, task worktrees and
   Claude Code history to match. "Folder was moved…" re-points a project whose

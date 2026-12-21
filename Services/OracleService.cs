@@ -314,7 +314,9 @@ namespace MultiTerminal.Services
                 string safePluginDir = pluginDir.Replace("'", "''");
                 cmd += $" --plugin-dir '{safePluginDir}'";
             }
-            cmd += " --dangerously-skip-permissions";
+            // The global permission mode (ticket f5ba0186). Nobody watches the Oracle, so it is never Manual.
+            cmd += LaunchCommandBuilder.PermissionFlag(
+                ClaudePermissionModePolicy.Decide(null, SettingsService.Default?.GetClaudePermissionMode(), attended: false).Mode);
             cmd += " --disallowedTools Edit,Write,Read,Glob,Grep,Bash,NotebookEdit,PowerShell";
 
             // Force MT's statusline.js so Oracle's header context/token stats populate even

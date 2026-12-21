@@ -112,6 +112,11 @@ namespace MultiTerminal.Terminal
         public event Action<byte[]> DataReceived;
 
         /// <summary>
+        /// The person typed or pasted: raised only for what the page sends, never for text MT types itself.
+        /// </summary>
+        public event EventHandler KeyboardInput;
+
+        /// <summary>
         /// Event fired when the terminal is resized (new column/row count).
         /// </summary>
         public event EventHandler<TerminalSizeEventArgs> TerminalResized;
@@ -200,6 +205,10 @@ namespace MultiTerminal.Terminal
 
         public WebViewTerminalRenderer()
         {
+            _typer = new PacedTyper(
+                SendTypedCharacter,
+                isGone: () => _webView == null || _webView.IsDisposed,
+                logError: msg => DebugLogService?.Error("WebViewTerminalRenderer", msg));
             InitializeComponent();
         }
 
@@ -256,6 +265,7 @@ namespace MultiTerminal.Terminal
                 // Subscribe to message events
                 _webView.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
                 _webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
+                _webView.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
 
                 // Load terminal HTML
                 string htmlPath = GetTerminalHtmlPath();
@@ -266,7 +276,11 @@ namespace MultiTerminal.Terminal
                     // serve a stale copy of the document on the same file:// URL.
                     string baseUri = new Uri(htmlPath).AbsoluteUri;
                     long bust = File.GetLastWriteTimeUtc(htmlPath).Ticks;
-                    string navUri = BuildTerminalPageUri(baseUri, bust, Environment.OSVersion.Version.Build);
+                    string webglRaw = Environment.GetEnvironmentVariable(WebglEnvVar);
+                    bool webglOff = IsWebglTurnedOff(webglRaw);
+                    if (!webglOff && !IsWebglSwitchValueRecognized(webglRaw))
+                        DebugLogService?.Warning("WebViewTerminalRenderer", $"{WebglEnvVar}='{webglRaw.Trim()}' is not a recognized on/off value; treating as off.");
+                    string navUri = BuildTerminalPageUri(baseUri, bust, Environment.OSVersion.Version.Build, webglOff);
                     _webView.CoreWebView2.Navigate(navUri);
                 }
                 else
@@ -288,17 +302,45 @@ namespace MultiTerminal.Terminal
         /// <c>windowsPty.buildNumber</c> so xterm applies its ConPTY-specific handling (GitHub #51).
         /// The page builds the terminal on load, before any host message, so it has to arrive with the URL.
         /// A build of 0 or less (unknown) is left out and the page falls back to xterm's defaults.
+        /// <c>&amp;webgl=0</c> keeps the page on xterm's DOM renderer (see <see cref="WebglEnvVar"/>).
         /// </summary>
-        internal static string BuildTerminalPageUri(string baseUri, long cacheBust, int windowsBuild)
+        internal static string BuildTerminalPageUri(string baseUri, long cacheBust, int windowsBuild, bool webglOff = false)
         {
             string uri = baseUri + "?v=" + cacheBust.ToString(System.Globalization.CultureInfo.InvariantCulture);
             if (windowsBuild > 0)
                 uri += "&" + WindowsBuildParam + "=" + windowsBuild.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (webglOff)
+                uri += "&" + WebglParam + "=0";
             return uri;
         }
 
         /// <summary>The query parameter terminal.html's <c>readWindowsPty</c> reads. A string contract across files.</summary>
         internal const string WindowsBuildParam = "winbuild";
+
+        /// <summary>The query parameter terminal.html's <c>webglTurnedOff</c> reads. A string contract across files.</summary>
+        internal const string WebglParam = "webgl";
+
+        /// <summary>
+        /// Switch for the WebGL renderer (GitHub #51 part 2). Off by default (Owner decision, ticket 7fe1ca86)
+        /// until it is checked over Remote Desktop and in a VM: only <c>1</c>/<c>true</c>/<c>on</c>/<c>yes</c>/
+        /// <c>enabled</c> (any case) turn it on. Set it before starting MT; it then applies to every terminal
+        /// in that run. Any other value except the off values (<c>0</c>/<c>false</c>/<c>off</c>/<c>no</c>/
+        /// <c>disabled</c>) is logged and treated as off.
+        /// </summary>
+        internal const string WebglEnvVar = "MULTITERMINAL_TERMINAL_WEBGL";
+
+        private static readonly HashSet<string> WebglOffValues =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "0", "false", "off", "no", "disabled" };
+        private static readonly HashSet<string> WebglOnValues =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "1", "true", "on", "yes", "enabled" };
+
+        /// <summary>Pure. True unless <paramref name="raw"/> is one of the on values of <see cref="WebglEnvVar"/>.</summary>
+        internal static bool IsWebglTurnedOff(string raw)
+            => string.IsNullOrWhiteSpace(raw) || !WebglOnValues.Contains(raw.Trim());
+
+        /// <summary>Pure. True when <paramref name="raw"/> is unset, an on value or an off value.</summary>
+        internal static bool IsWebglSwitchValueRecognized(string raw)
+            => string.IsNullOrWhiteSpace(raw) || WebglOffValues.Contains(raw.Trim()) || WebglOnValues.Contains(raw.Trim());
 
         private string GetTerminalHtmlPath()
         {
@@ -348,6 +390,49 @@ namespace MultiTerminal.Terminal
                 _isInitializing = false;
             }
             // The JavaScript will send "ready" message when xterm.js is initialized
+        }
+
+        /// <summary>
+        /// Any window.open() from the terminal page. Never let WebView2 open its own pop-up: that
+        /// window runs on MT's browser profile (no sign-ins, history or extensions). A web link goes
+        /// to the default browser instead; anything else is dropped.
+        /// </summary>
+        private void OnNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
+        {
+            e.Handled = true;
+            OpenInDefaultBrowser(e.Uri);
+        }
+
+        /// <summary>
+        /// True only for an absolute http or https URL. Everything else (file:, javascript:, a custom
+        /// protocol handler, a relative path) is refused, so a link printed into the terminal cannot
+        /// launch a program or open a local file.
+        /// </summary>
+        internal static bool IsOpenableWebLink(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return false;
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)) return false;
+            return uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps;
+        }
+
+        private void OpenInDefaultBrowser(string url)
+        {
+            if (!IsOpenableWebLink(url))
+            {
+                // Log only the scheme: a URL can carry a token.
+                string scheme = url != null && url.IndexOf(':') > 0 ? url.Substring(0, Math.Min(url.IndexOf(':'), 32)) : "(none)";
+                DebugLogService?.Warning("WebViewTerminalRenderer", "Link not opened (not http/https), scheme: " + scheme);
+                return;
+            }
+            try
+            {
+                string target = new Uri(url.Trim()).AbsoluteUri;
+                using var browser = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(target) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                DebugLogService?.Warning("WebViewTerminalRenderer", "Could not open link in the default browser: " + ex.Message);
+            }
         }
 
         private void OnWebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -412,6 +497,10 @@ namespace MultiTerminal.Terminal
                     case "enterAck":
                         // Complete ONLY the waiter that asked for this Enter (task f420feeb).
                         OnEnterAcknowledged(message.EnterJobId);
+                        break;
+
+                    case "openLink":
+                        OpenInDefaultBrowser(message.Url);
                         break;
                 }
             }
@@ -487,9 +576,12 @@ namespace MultiTerminal.Terminal
                 else if (data.Length == 2 && data[0] == 0x1B && data[1] == 'v')
                 {
                     // Alt+V
+                    KeyboardInput?.Invoke(this, EventArgs.Empty);
                     AltVKeyPressed?.Invoke(this, EventArgs.Empty);
                     return; // Don't send to terminal
                 }
+
+                if (!MultiTerminal.Controls.TerminalControl.IsTerminalReport(data)) KeyboardInput?.Invoke(this, EventArgs.Empty);
 
                 bool bracketed = StartsWith(data, BracketedPasteStart);
                 if (bracketed || data.Length >= LargeInputLogThreshold)
@@ -836,12 +928,13 @@ namespace MultiTerminal.Terminal
         /// <param name="text">Text to type (without line ending - it will be appended)</param>
         /// <param name="lineEnding">Line ending to append: "cr" (\r), "lf" (\n), "crlf" (\r\n), "none"</param>
         /// <param name="charDelayMs">Delay between characters in milliseconds (default: 15ms)</param>
-        public void TypeInputViaXterm(string text, string lineEnding = "cr", int charDelayMs = 15)
+        /// <returns>Completes when the last character has been typed (ticket f7b472c9); at once when not initialized.</returns>
+        public System.Threading.Tasks.Task TypeInputViaXterm(string text, string lineEnding = "cr", int charDelayMs = 15)
         {
             if (!_isInitialized || _webView?.CoreWebView2 == null)
             {
                 DebugLogService?.Trace("WebViewTerminalRenderer", "TypeInputViaXterm: Not initialized");
-                return;
+                return System.Threading.Tasks.Task.CompletedTask;
             }
 
             string ending = lineEnding switch
@@ -854,11 +947,31 @@ namespace MultiTerminal.Terminal
             };
 
             string fullText = text + ending;
-            string base64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(fullText));
 
             DebugLogService?.Trace("WebViewTerminalRenderer", $"TypeInputViaXterm: charDelay={charDelayMs}ms, text=\"{text}\", bytes={fullText.Length}");
 
-            _webView.CoreWebView2.PostWebMessageAsString($"typeInput:{charDelayMs}:{base64}");
+            // Paced by .NET timers, not the page's (ticket f7b472c9): see PacedTyper.
+            return _typer.TypeAsync(fullText, charDelayMs);
+        }
+
+        // Built in the constructor, not on first use, so two first callers cannot get two typers and two gates.
+        private readonly PacedTyper _typer;
+
+        /// <summary>
+        /// One typed character to <see cref="DataReceived"/>. A subscriber's failure is logged and the next character
+        /// still goes, as when each character arrived as its own page message (OnTerminalInput's catch); stopping
+        /// would leave a half-typed line, with no Enter, for the next job to type onto.
+        /// </summary>
+        private void SendTypedCharacter(byte[] bytes)
+        {
+            try
+            {
+                DataReceived?.Invoke(bytes);
+            }
+            catch (Exception ex)
+            {
+                DebugLogService?.Error("WebViewTerminalRenderer", "Typed character not delivered: " + ex.Message);
+            }
         }
 
         /// <summary>
@@ -1344,6 +1457,7 @@ namespace MultiTerminal.Terminal
                     if (_webView.CoreWebView2 != null)
                     {
                         _webView.CoreWebView2.WebMessageReceived -= OnWebMessageReceived;
+                        _webView.CoreWebView2.NewWindowRequested -= OnNewWindowRequested;
                     }
                     _webView.KeyDown -= OnWebViewKeyDown;
                     _webView.KeyUp -= OnWebViewKeyUp;
@@ -1375,6 +1489,9 @@ namespace MultiTerminal.Terminal
             /// counter would parse as garbage. A string round-trips whatever the counter produces.
             /// </summary>
             public string EnterJobId { get; set; }
+
+            /// <summary>The link the user clicked, from an <c>openLink</c> message.</summary>
+            public string Url { get; set; }
 
             /// <summary>Level and text of a <c>log</c> message from the page.</summary>
             public string Level { get; set; }
@@ -1487,6 +1604,7 @@ namespace MultiTerminal.Terminal
                 case "enterjobid": msg.EnterJobId = value; break;
                 case "level": msg.Level = value; break;
                 case "message": msg.Message = value; break;
+                case "url": msg.Url = value; break;
             }
         }
 

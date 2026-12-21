@@ -465,5 +465,44 @@ namespace MultiTerminal.Tests
             Assert.Equal(CompactContinueStep.GaveUp, await runner.RunAsync());
             Assert.Empty(typedAt);
         }
+
+        /// <summary>
+        /// Ticket f7b472c9: an agent's /clear is typed with this runner, its own text and no verify. It waits out the
+        /// turn it was requested in (typing it mid-turn queued it, and a message merged with it), types "/clear"
+        /// once, and finishes there: no second Enter, nothing more typed, because MT types the post-clear prompt
+        /// next. Falsified: dropping the verifyAfterTyping return makes the run go on to verify, and it no longer
+        /// ends on Type (red at the first assertion).
+        /// </summary>
+        [Fact]
+        public async Task Runner_for_an_agent_clear_types_its_text_after_the_turn_and_stops()
+        {
+            var feed = new FakeFeed();
+            DateTime now = T0;
+            var typed = new List<(DateTime At, string Text)>();
+            int enters = 0;
+
+            var runner = new CompactContinueRunner(
+                feed, "Alice", () => true, () => null,
+                text => { typed.Add((now, text)); return Task.CompletedTask; },
+                () => { enters++; return Task.FromResult(true); }, null,
+                utcNow: () => now,
+                delay: d =>
+                {
+                    now += d;
+                    if (now == At(2)) feed.Add("Alice", "TOOL_QUIET"); // the rest of the turn that asked for the clear
+                    if (now == At(6)) feed.Add("Alice", "TURN_END");
+                    return Task.CompletedTask;
+                },
+                timing: Timing,
+                text: "/clear",
+                label: "agent /clear",
+                verifyAfterTyping: false);
+
+            Assert.Equal(CompactContinueStep.Type, await runner.RunAsync());
+            Assert.Single(typed);
+            Assert.Equal("/clear", typed[0].Text);
+            Assert.True(typed[0].At >= At(6), $"typed at +{(typed[0].At - T0).TotalSeconds}s, inside the turn");
+            Assert.Equal(0, enters);
+        }
     }
 }

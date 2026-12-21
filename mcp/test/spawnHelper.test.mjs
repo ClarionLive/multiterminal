@@ -54,6 +54,19 @@ test("spawn_helper handler calls the spawn endpoint and forwards the four fields
   }
 });
 
+test("spawn_helper offers and forwards branch/worktree/baseRef, and reports the worktree (task dbb3165a)", () => {
+  const d = defBlock();
+  const h = handlerBlock();
+  for (const field of ["branch", "worktree", "worktreePath", "baseRef"]) {
+    assert.ok(new RegExp(`\\n\\s+${field}: \\{`).test(d), `schema must declare '${field}'`);
+    assert.ok(new RegExp(`\\b${field}: args\\.${field}\\b`).test(h), `handler must forward '${field}' from args`);
+  }
+  // The result has to say where the helper was started, or the PM is back to guessing the path.
+  assert.ok(/spawned\.worktree/.test(h) && /wt\.path/.test(h), "result text must render the worktree path the server reports");
+  // Removal stays with the PM; the description must not let a caller believe MT cleans up.
+  assert.ok(/Nothing is ever removed/.test(d), "description must say MT never removes the worktree");
+});
+
 test("spawn_helper refuses a missing spawnerName instead of letting the API default it to the phone app", () => {
   const h = handlerBlock();
   assert.ok(/spawnerName is required/.test(h), "handler must refuse an omitted spawnerName");

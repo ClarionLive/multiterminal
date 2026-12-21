@@ -29,6 +29,7 @@ namespace MultiTerminal.API
         private StaleTaskService _staleService;
         private SpawnService _spawnService;
         private ProjectOpenService _projectOpenService;
+        private readonly GitHubForkService _gitHubForkService = new GitHubForkService();
         private TerminalStreamService _terminalStreamService;
         private CompanionProcessManager _companionProcessManager;
         // G8: MainForm's ProjectService instance, supplied so the REST DI shares the ONE instance the
@@ -55,6 +56,9 @@ namespace MultiTerminal.API
 
         /// <summary>Backs <c>POST /api/projects/{id}/open</c>; MainForm registers its callback.</summary>
         public ProjectOpenService ProjectOpenService => _projectOpenService;
+
+        /// <summary>Backs <c>POST /api/github/fork</c>; MainForm gives it the accounts and the confirmation window.</summary>
+        public GitHubForkService GitHubForkService => _gitHubForkService;
 
         /// <summary>
         /// The pool coordinator for multi-instance state management.
@@ -149,6 +153,7 @@ namespace MultiTerminal.API
                 builder.Services.AddSingleton(_poolCoordinator);
                 builder.Services.AddSingleton(_spawnService);
                 builder.Services.AddSingleton(_projectOpenService);
+                builder.Services.AddSingleton(_gitHubForkService);
                 builder.Services.AddSingleton<TerminalStreamService>();
 
                 // Ticket 0ff1b520 items 3-4. Register the BROKER'S INSTANCE, never the type: the
@@ -181,6 +186,7 @@ namespace MultiTerminal.API
                 builder.Services.AddSingleton<MultiTerminal.Services.VersioningService>();
                 builder.Services.AddSingleton<MultiTerminal.Services.ChangelogService>();
                 builder.Services.AddSingleton<MultiTerminal.Services.ProjectDatabase>();
+                builder.Services.AddSingleton<MultiTerminal.Services.BriefBlockStore>(); // task 744d5641: SpawnController + BriefBlocksController
                 builder.Services.AddSingleton<MultiTerminal.Services.ProjectContextService>();
                 builder.Services.AddSingleton<MultiTerminal.Services.ProjectJsonMigrationService>();
                 builder.Services.AddSingleton<MultiTerminal.Services.McpConfigService>();
@@ -272,6 +278,12 @@ namespace MultiTerminal.API
                 // logs the error to DebugLogService.
                 app.UseExceptionHandler();
 
+                // Stamp when each request is first seen (task cd0c3383), so register_terminal's EXIT
+                // line can report receivedToStartMs. Second only to the exception handler, so nothing
+                // this app does sits in front of it; queuing BEFORE any managed middleware (Kestrel to
+                // thread pool) is not visible here, and the EXIT line's pool counts are the signal for it.
+                app.Use(RequestReceivedStamp.Stamp);
+
                 // Enable WebSockets for terminal streaming
                 app.UseWebSockets();
 
@@ -288,6 +300,9 @@ namespace MultiTerminal.API
                 // Wire up ActivityService to MessageBroker for auto-update hooks
                 var activityService = app.Services.GetRequiredService<ActivityService>();
                 _broker.ActivityService = activityService;
+
+                // Online = connected terminal rows, not the profile flag (task cd0c3383).
+                activityService.OnlineAgentNames = () => _broker.GetOnlineAgentNames();
 
                 // Wire up SummaryService to MessageBroker for auto-summary generation
                 var summaryService = app.Services.GetRequiredService<SummaryService>();
@@ -496,6 +511,8 @@ namespace MultiTerminal.API
         /// </summary>
         public async Task StopAsync(CancellationToken cancellationToken = default)
         {
+            // A fork question left open must not hold the shutdown (it waits up to three minutes).
+            _gitHubForkService.CancelPending();
             lock (_lock)
             {
                 if (!_isRunning)
@@ -638,6 +655,7 @@ namespace MultiTerminal.API
                 StopAsync().GetAwaiter().GetResult();
                 _broker?.Dispose();
                 _poolCoordinator?.Dispose();
+                _gitHubForkService.Dispose();
             }
             _isDisposed = true;
         }
