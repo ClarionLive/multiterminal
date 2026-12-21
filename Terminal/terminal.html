@@ -128,7 +128,7 @@
         let webglAddon = null;
         function enableWebglRenderer() {
             if (webglTurnedOff()) {
-                sendToHost({ type: 'log', level: 'info', message: 'renderer: dom (webgl turned off by MULTITERMINAL_TERMINAL_WEBGL)' });
+                sendToHost({ type: 'log', level: 'info', message: 'renderer: dom (webgl is off; MULTITERMINAL_TERMINAL_WEBGL=1 turns it on)' });
                 return;
             }
             if (typeof WebglAddon === 'undefined') {
@@ -156,8 +156,8 @@
             }
         }
 
-        // &webgl=0 in the URL: the host's MULTITERMINAL_TERMINAL_WEBGL off switch, for a GPU or driver the
-        // WebGL renderer misrenders on.
+        // &webgl=0 in the URL: the host leaves WebGL off unless MULTITERMINAL_TERMINAL_WEBGL is on, because some
+        // GPUs and drivers misrender it.
         function webglTurnedOff() {
             try {
                 return new URLSearchParams(window.location.search).get('webgl') === '0';

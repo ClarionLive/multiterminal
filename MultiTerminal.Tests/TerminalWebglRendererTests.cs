@@ -97,16 +97,21 @@ namespace MultiTerminal.Tests
         [InlineData("OFF")]
         [InlineData(" no ")]
         [InlineData("Disabled")]
-        public void Off_values_turn_webgl_off(string raw)
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("  ")]
+        [InlineData("onn")]
+        [InlineData("2")]
+        public void Webgl_is_off_by_default_and_for_anything_but_an_on_value(string raw)
             => Assert.True(WebViewTerminalRenderer.IsWebglTurnedOff(raw));
 
         [Theory]
-        [InlineData(null)]
-        [InlineData("")]
         [InlineData("1")]
-        [InlineData("on")]
-        [InlineData("offf")]
-        public void Anything_else_leaves_webgl_on(string raw)
+        [InlineData("true")]
+        [InlineData("ON")]
+        [InlineData(" yes ")]
+        [InlineData("Enabled")]
+        public void On_values_turn_webgl_on(string raw)
             => Assert.False(WebViewTerminalRenderer.IsWebglTurnedOff(raw));
 
         [Theory]

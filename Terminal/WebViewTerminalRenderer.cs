@@ -271,7 +271,7 @@ namespace MultiTerminal.Terminal
                     string webglRaw = Environment.GetEnvironmentVariable(WebglEnvVar);
                     bool webglOff = IsWebglTurnedOff(webglRaw);
                     if (!webglOff && !IsWebglSwitchValueRecognized(webglRaw))
-                        DebugLogService?.Warning("WebViewTerminalRenderer", $"{WebglEnvVar}='{webglRaw.Trim()}' is not a recognized on/off value; treating as on.");
+                        DebugLogService?.Warning("WebViewTerminalRenderer", $"{WebglEnvVar}='{webglRaw.Trim()}' is not a recognized on/off value; treating as off.");
                     string navUri = BuildTerminalPageUri(baseUri, bust, Environment.OSVersion.Version.Build, webglOff);
                     _webView.CoreWebView2.Navigate(navUri);
                 }
@@ -313,11 +313,11 @@ namespace MultiTerminal.Terminal
         internal const string WebglParam = "webgl";
 
         /// <summary>
-        /// Off switch for the WebGL renderer (GitHub #51 part 2), for a GPU or driver it misrenders on:
-        /// <c>0</c>/<c>false</c>/<c>off</c>/<c>no</c>/<c>disabled</c> (any case) keep every terminal on the
-        /// DOM renderer. Set it before starting MT; it then applies to every terminal in that run. Any other
-        /// value except the on values (<c>1</c>/<c>true</c>/<c>on</c>/<c>yes</c>/<c>enabled</c>) is logged
-        /// and treated as on, like <c>MULTITERMINAL_CODEGRAPH_WATCH</c>.
+        /// Switch for the WebGL renderer (GitHub #51 part 2). Off by default (Owner decision, ticket 7fe1ca86)
+        /// until it is checked over Remote Desktop and in a VM: only <c>1</c>/<c>true</c>/<c>on</c>/<c>yes</c>/
+        /// <c>enabled</c> (any case) turn it on. Set it before starting MT; it then applies to every terminal
+        /// in that run. Any other value except the off values (<c>0</c>/<c>false</c>/<c>off</c>/<c>no</c>/
+        /// <c>disabled</c>) is logged and treated as off.
         /// </summary>
         internal const string WebglEnvVar = "MULTITERMINAL_TERMINAL_WEBGL";
 
@@ -326,9 +326,9 @@ namespace MultiTerminal.Terminal
         private static readonly HashSet<string> WebglOnValues =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "1", "true", "on", "yes", "enabled" };
 
-        /// <summary>Pure. True when <paramref name="raw"/> is one of the off values of <see cref="WebglEnvVar"/>.</summary>
+        /// <summary>Pure. True unless <paramref name="raw"/> is one of the on values of <see cref="WebglEnvVar"/>.</summary>
         internal static bool IsWebglTurnedOff(string raw)
-            => !string.IsNullOrWhiteSpace(raw) && WebglOffValues.Contains(raw.Trim());
+            => string.IsNullOrWhiteSpace(raw) || !WebglOnValues.Contains(raw.Trim());
 
         /// <summary>Pure. True when <paramref name="raw"/> is unset, an on value or an off value.</summary>
         internal static bool IsWebglSwitchValueRecognized(string raw)
