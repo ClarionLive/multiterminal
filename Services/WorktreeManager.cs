@@ -459,7 +459,10 @@ namespace MultiTerminal.Services
             // brokers first — but only for an MT-shaped worktree path, and only when the remove
             // can succeed: git refuses a worktree with modified/untracked files or a lock, and
             // killing a broker the user may still be using for a prune that then fails is pure loss.
+            // The broker lookup comes before the git queries: most prunes have no broker, and
+            // then need neither.
             bool reapAllowed = IsReapableWorktreePath(record.WorktreePath, repoRoot)
+                && await HasStoppableCodexBrokerInAsync(record.WorktreePath).ConfigureAwait(false)
                 && await IsRemovableWorktreeAsync(repoRoot, record.WorktreePath).ConfigureAwait(false);
             if (reapAllowed)
             {
@@ -469,8 +472,8 @@ namespace MultiTerminal.Services
             var (exitCode, stdout, stderr) = await GitExec.RunAsync(
                 repoRoot, "worktree", "remove", record.WorktreePath).ConfigureAwait(false);
 
-            // Still registered after a failure that the pre-check said git would not refuse:
-            // a broker may have started (or survived) since. Reap and retry the remove once.
+            // Still registered after a failure that the pre-check said git would not refuse: the
+            // broker may have survived, or been restarted. Reap and retry the remove once.
             if (exitCode != 0 && reapAllowed
                 && !await IsWorktreeUnregisteredAsync(repoRoot, record.WorktreePath).ConfigureAwait(false)
                 && await StopCodexBrokersInAsync(record.WorktreePath).ConfigureAwait(false) > 0)
@@ -563,6 +566,17 @@ namespace MultiTerminal.Services
 
             _db.MarkWorktreePruned(record.TaskId, record.AgentName);
             return true;
+        }
+
+        /// <summary>
+        /// True when a Codex plugin broker that may be stopped is running in the worktree. Off the
+        /// caller's thread because it reads the process table. Never throws.
+        /// </summary>
+        private async Task<bool> HasStoppableCodexBrokerInAsync(string worktreePath)
+        {
+            var reaper = BrokerReaper;
+            return reaper != null
+                && await Task.Run(() => reaper.HasStoppableBrokerIn(worktreePath)).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -670,7 +684,8 @@ namespace MultiTerminal.Services
 
         /// <summary>
         /// rmdir (non-recursive) with a bounded retry: a just-stopped holder's handles can take
-        /// a moment to close. Rethrows the last failure after <see cref="RmdirRetryAttempts"/>.
+        /// a moment to close. Rethrows the last failure after <see cref="RmdirRetryAttempts"/>, or
+        /// at once when the folder has entries, since waiting cannot help then.
         /// </summary>
         internal static async Task DeleteEmptyDirWithRetryAsync(string dir)
         {
@@ -685,12 +700,26 @@ namespace MultiTerminal.Services
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                 {
                     last = ex;
+                    if (HasEntries(dir)) break;
                     if (attempt < RmdirRetryAttempts)
                         await Task.Delay(RmdirRetryDelayMs).ConfigureAwait(false);
                 }
             }
 
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(last);
+        }
+
+        /// <summary>True when the folder is known to have entries; false when empty, gone or unreadable.</summary>
+        private static bool HasEntries(string dir)
+        {
+            try
+            {
+                return Directory.EnumerateFileSystemEntries(dir).Any();
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                return false;
+            }
         }
 
         /// <summary>

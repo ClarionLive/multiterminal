@@ -23,6 +23,7 @@ namespace MultiTerminal.Tests
     {
         private const string Node = "\"C:\\Program Files\\nodejs\\node.exe\"";
         private const string Script = "C:\\Users\\x\\.claude\\plugins\\cache\\openai-codex\\codex\\1.0.6\\scripts\\app-server-broker.mjs";
+        private const string JobScript = "C:\\Users\\x\\.claude\\plugins\\cache\\openai-codex\\codex\\1.0.6\\scripts\\codex-companion.mjs";
         private const string Folder = "F:\\github\\clarionclone\\.claude\\worktrees\\52d15963";
 
         private readonly List<Process> _holders = new List<Process>();
@@ -74,6 +75,8 @@ namespace MultiTerminal.Tests
             // --cwd=value form.
             $"{Node} {Script} serve --cwd={Folder}",
             $"{Node} {Script} serve \"--cwd={Folder}\"",
+            // Repeated --cwd: the last one counts, as in the plugin's parser.
+            $"{Node} {Script} serve --cwd C:\\elsewhere --cwd {Folder}",
             // A folder inside the worktree.
             $"{Node} {Script} serve --cwd {Folder}\\sub\\dir",
             // Unquoted node path, forward-slash script path.
@@ -112,6 +115,8 @@ namespace MultiTerminal.Tests
             $"{Node} C:\\evil\\scripts\\app-server-broker.mjs serve --cwd {Folder}",
             $"{Node} C:\\Users\\x\\.claude\\plugins\\cache\\openai-codex\\codex\\1.0.6\\app-server-broker.mjs serve --cwd {Folder}",
             $"{Node} app-server-broker.mjs serve --cwd {Folder}",
+            // Repeated --cwd where the last one is elsewhere.
+            $"{Node} {Script} serve --cwd {Folder} --cwd C:\\elsewhere",
             // Broker with no or empty cwd, or a relative one.
             $"{Node} {Script} serve --endpoint x",
             $"{Node} {Script} serve --cwd",
@@ -226,6 +231,24 @@ namespace MultiTerminal.Tests
             Assert.Equal(new[] { 10 }, host.Killed);
         }
 
+        [Theory]
+        [InlineData("task-worker --cwd \"" + Folder + "\" --job-id j1", true)]
+        [InlineData("adversarial-review --cwd " + Folder + "\\sub --wait", true)]
+        [InlineData("task-worker --cwd " + Folder + "52 --job-id j1", false)]  // a job in a sibling folder
+        [InlineData("task-worker --job-id j1", false)]                         // names no folder
+        public void StopBrokersIn_LeavesBrokerRunning_WhileAJobRunsInTheFolder(string jobArgs, bool jobIsInFolder)
+        {
+            var host = new FakeHost();
+            host.Add(15, "node", $"{Node} {Script} serve --cwd {Folder}");
+            host.Add(16, "node", $"{Node} {JobScript} {jobArgs}");
+            var reaper = new CodexBrokerReaper(host);
+
+            Assert.Equal(!jobIsInFolder, reaper.HasStoppableBrokerIn(Folder));
+            Assert.Empty(host.Killed);
+            Assert.Equal(jobIsInFolder ? 0 : 1, reaper.StopBrokersIn(Folder));
+            Assert.Equal(jobIsInFolder ? Array.Empty<int>() : new[] { 15 }, host.Killed);
+        }
+
         [Fact]
         public void StopBrokersIn_PidReusedBetweenFindAndKill_IsNotKilled()
         {
@@ -255,6 +278,7 @@ namespace MultiTerminal.Tests
         public void StopBrokersIn_NeverThrows()
         {
             var host = new FakeHost { ThrowOnList = true };
+            Assert.False(new CodexBrokerReaper(host).HasStoppableBrokerIn(Folder));
             Assert.Equal(0, new CodexBrokerReaper(host).StopBrokersIn(Folder));
 
             var host2 = new FakeHost { ThrowOnKill = true };
@@ -433,7 +457,7 @@ namespace MultiTerminal.Tests
 
             var holder = StartHolder(wt.WorktreePath);
             var host = new FakeHost();
-            host.Add(holder.Id, "node", $"{Node} {Script} serve --cwd {wt.WorktreePath.Replace('\\', '/')}");
+            host.Add(holder.Id, "node", $"{Node} {Script} serve --cwd \"{wt.WorktreePath.Replace('\\', '/')}\"");
             bool registeredAtKill = false;
             host.OnKill = _ =>
             {
@@ -461,7 +485,7 @@ namespace MultiTerminal.Tests
             var wt = await mgr.CreateForTaskAsync("cd012346", "Alice", isAssignee: true, repo);
 
             var host = new FakeHost();
-            host.Add(4242, "node", $"{Node} {Script} serve --cwd {wt.WorktreePath}-other");
+            host.Add(4242, "node", $"{Node} {Script} serve --cwd \"{wt.WorktreePath}-other\"");
             mgr.BrokerReaper = new CodexBrokerReaper(host);
 
             Assert.True(await mgr.PruneForTaskAsync("cd012346", "Alice", repo));
@@ -478,7 +502,7 @@ namespace MultiTerminal.Tests
             File.WriteAllText(Path.Combine(wt.WorktreePath, "untracked.txt"), "work in progress");
 
             var host = new FakeHost();
-            host.Add(4243, "node", $"{Node} {Script} serve --cwd {wt.WorktreePath}");
+            host.Add(4243, "node", $"{Node} {Script} serve --cwd \"{wt.WorktreePath}\"");
             mgr.BrokerReaper = new CodexBrokerReaper(host);
 
             // git refuses the dirty tree, so the prune fails — and the broker must survive it.
@@ -496,7 +520,7 @@ namespace MultiTerminal.Tests
             RunGit(repo, "worktree", "lock", wt.WorktreePath);
 
             var host = new FakeHost();
-            host.Add(4244, "node", $"{Node} {Script} serve --cwd {wt.WorktreePath}");
+            host.Add(4244, "node", $"{Node} {Script} serve --cwd \"{wt.WorktreePath}\"");
             mgr.BrokerReaper = new CodexBrokerReaper(host);
 
             await Assert.ThrowsAsync<InvalidOperationException>(() => mgr.PruneForTaskAsync("cd012348", "Alice", repo));
@@ -518,7 +542,7 @@ namespace MultiTerminal.Tests
 
             var holder = StartHolder(wt.WorktreePath);
             var host = new FakeHost();
-            host.Add(holder.Id, "node", $"{Node} {Script} serve --cwd {wt.WorktreePath}", visibleFromListCall: 2);
+            host.Add(holder.Id, "node", $"{Node} {Script} serve --cwd \"{wt.WorktreePath}\"", visibleFromListCall: 2);
             host.OnKill = _ =>
             {
                 holder.Kill();
@@ -548,7 +572,7 @@ namespace MultiTerminal.Tests
             RunGit(repo, "worktree", "prune");
 
             var host = new FakeHost();
-            host.Add(4246, "node", $"{Node} {Script} serve --cwd {wt.WorktreePath}");
+            host.Add(4246, "node", $"{Node} {Script} serve --cwd \"{wt.WorktreePath}\"");
             mgr.BrokerReaper = new CodexBrokerReaper(host);
 
             await Record.ExceptionAsync(() => mgr.PruneForTaskAsync("cd01234b", "Alice", repo));
@@ -568,12 +592,25 @@ namespace MultiTerminal.Tests
             _db.SaveWorktreeRecord("cd01234a", agentName: "Alice", worktreePath: odd, branchName: "task/odd", isCanonical: true);
 
             var host = new FakeHost();
-            host.Add(4245, "node", $"{Node} {Script} serve --cwd {odd}");
+            host.Add(4245, "node", $"{Node} {Script} serve --cwd \"{odd}\"");
             mgr.BrokerReaper = new CodexBrokerReaper(host);
 
             Assert.True(await mgr.PruneForTaskAsync("cd01234a", "Alice", repo));
             Assert.Empty(host.Killed);
             Assert.Equal(0, host.ListCalls);
+        }
+
+        [Fact]
+        public async Task DeleteEmptyDirWithRetry_NonEmptyFolder_FailsWithoutWaiting()
+        {
+            string dir = NewTempDir("mt_reaper_nonempty");
+            File.WriteAllText(Path.Combine(dir, "keep.txt"), "x");
+
+            var sw = Stopwatch.StartNew();
+            await Assert.ThrowsAsync<IOException>(() => WorktreeManager.DeleteEmptyDirWithRetryAsync(dir));
+
+            Assert.True(sw.ElapsedMilliseconds < 600, $"took {sw.ElapsedMilliseconds} ms; the full retry is 800 ms");
+            Assert.True(File.Exists(Path.Combine(dir, "keep.txt")));
         }
 
         // ---- janitor Pass 3 --------------------------------------------------------------------
@@ -628,7 +665,7 @@ namespace MultiTerminal.Tests
             var wt = await mgr.CreateForTaskAsync("abcd9999", "Alice", isAssignee: true, repo);
 
             var host = new FakeHost();
-            host.Add(77, "node", $"{Node} {Script} serve --cwd {wt.WorktreePath}");
+            host.Add(77, "node", $"{Node} {Script} serve --cwd \"{wt.WorktreePath}\"");
             var janitor = new WorktreeJanitorService(_db) { BrokerReaper = new CodexBrokerReaper(host) };
 
             await janitor.SweepAsync(_ => repo, (_, _, _) => true);

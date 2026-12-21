@@ -29,16 +29,19 @@ namespace MultiTerminal.Services
     /// Nothing here throws: a failure is logged and the caller's removal proceeds as it would have
     /// without the reaper.</para>
     ///
-    /// <para>Deliberately NOT matched: the plugin's detached job process
-    /// (<c>codex-companion.mjs task-worker --cwd &lt;wt&gt;</c>). Stopping it would cancel a Codex job
-    /// that may still be running; if one does pin a pruned worktree, the janitor's next sweep
-    /// removes the dir once the job ends.</para>
+    /// <para>A Codex job talks to Codex THROUGH the broker, so stopping the broker ends the job,
+    /// and a read-only review leaves the worktree clean. While a plugin job process for the folder
+    /// is running (<c>codex-companion.mjs … --cwd &lt;wt&gt;</c>, e.g. the detached
+    /// <c>task-worker</c>) no broker there is stopped; if that strands the dir, a later janitor
+    /// sweep removes it once the job has ended. A job started without <c>--cwd</c> names no folder
+    /// on its command line and cannot be recognised this way.</para>
     /// </summary>
     internal sealed class CodexBrokerReaper
     {
         private const string LogSource = "CodexBrokerReaper";
         private const string BrokerScriptName = "app-server-broker.mjs";
-        private const string BrokerScriptDir = "scripts";
+        private const string JobScriptName = "codex-companion.mjs";
+        private const string PluginScriptDir = "scripts";
         private const string PluginFolderPrefix = "openai-codex";
 
         private static DebugLogService _log;
@@ -67,8 +70,27 @@ namespace MultiTerminal.Services
         public static void SetLogger(DebugLogService logger) => _log = logger;
 
         /// <summary>
+        /// True when <see cref="StopBrokersIn"/> would find a broker to stop: one is running for
+        /// the folder and no Codex job is. Read-only. Never throws.
+        /// </summary>
+        public bool HasStoppableBrokerIn(string folder)
+        {
+            try
+            {
+                string target = NormalizeFolder(folder);
+                return target != null && FindStoppableBrokers(target).Count > 0;
+            }
+            catch (Exception ex)
+            {
+                Log(DebugLogLevel.Error, $"HasStoppableBrokerIn({folder}) failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Stops every Codex broker whose <c>--cwd</c> is <paramref name="folder"/> or inside it,
         /// with its whole process tree, then clears the plugin's broker state for the folder.
+        /// Stops nothing while a Codex job for the folder is running.
         /// Returns how many brokers were stopped. Never throws.
         /// </summary>
         public int StopBrokersIn(string folder)
@@ -81,18 +103,8 @@ namespace MultiTerminal.Services
                     return 0;
                 }
 
-                // Find: a snapshot of node processes whose command line names a broker for the folder.
-                var matches = new List<int>();
-                foreach (var candidate in _host.ListCandidates())
-                {
-                    if (IsNodeProcessName(candidate.ProcessName) && IsBrokerForFolder(candidate.CommandLine, target))
-                    {
-                        matches.Add(candidate.Pid);
-                    }
-                }
-
                 int stopped = 0;
-                foreach (int pid in matches)
+                foreach (int pid in FindStoppableBrokers(target))
                 {
                     if (TryStop(pid, target))
                     {
@@ -121,6 +133,40 @@ namespace MultiTerminal.Services
                 Log(DebugLogLevel.Error, $"StopBrokersIn({folder}) failed: {ex.Message}");
                 return 0;
             }
+        }
+
+        /// <summary>
+        /// Pids of the brokers for the folder, from one process snapshot; empty while a Codex job
+        /// for the folder is running, because the job would die with its broker.
+        /// </summary>
+        private List<int> FindStoppableBrokers(string target)
+        {
+            var brokers = new List<int>();
+            int jobPid = 0;
+            foreach (var candidate in _host.ListCandidates())
+            {
+                if (!IsNodeProcessName(candidate.ProcessName))
+                {
+                    continue;
+                }
+
+                if (IsBrokerForFolder(candidate.CommandLine, target))
+                {
+                    brokers.Add(candidate.Pid);
+                }
+                else if (IsJobForFolder(candidate.CommandLine, target))
+                {
+                    jobPid = candidate.Pid;
+                }
+            }
+
+            if (brokers.Count > 0 && jobPid != 0)
+            {
+                Log(DebugLogLevel.Info, $"Codex job pid {jobPid} is running in {target}; its broker is left running");
+                brokers.Clear();
+            }
+
+            return brokers;
         }
 
         private bool TryStop(int pid, string target)
@@ -172,16 +218,21 @@ namespace MultiTerminal.Services
         /// <paramref name="folder"/> or lies inside it. <paramref name="folder"/> may be
         /// un-normalised; an empty, relative or drive-root folder never matches.
         /// </summary>
-        internal static bool IsBrokerForFolder(string commandLine, string folder)
+        internal static bool IsBrokerForFolder(string commandLine, string folder) =>
+            IsInsideFolder(TryGetBrokerCwd(commandLine), folder);
+
+        /// <summary>
+        /// True when <paramref name="commandLine"/> is a Codex plugin job process
+        /// (<c>codex-companion.mjs</c>, any subcommand) whose <c>--cwd</c> equals
+        /// <paramref name="folder"/> or lies inside it.
+        /// </summary>
+        internal static bool IsJobForFolder(string commandLine, string folder) =>
+            IsInsideFolder(TryGetPluginScriptCwd(commandLine, JobScriptName, requiredSubcommand: null), folder);
+
+        private static bool IsInsideFolder(string cwd, string folder)
         {
             string target = NormalizeFolder(folder);
-            if (target == null)
-            {
-                return false;
-            }
-
-            string cwd = TryGetBrokerCwd(commandLine);
-            if (cwd == null)
+            if (target == null || cwd == null)
             {
                 return false;
             }
@@ -200,9 +251,12 @@ namespace MultiTerminal.Services
         /// Returns the <c>--cwd</c> value of a Codex broker command line, or null when the command
         /// line is not a broker (executable not node, no Codex-plugin <c>app-server-broker.mjs</c>
         /// followed by <c>serve</c>) or names no cwd. Accepts <c>--cwd value</c> and
-        /// <c>--cwd=value</c>.
+        /// <c>--cwd=value</c>; when repeated, the last one counts, as in the plugin's own parser.
         /// </summary>
-        internal static string TryGetBrokerCwd(string commandLine)
+        internal static string TryGetBrokerCwd(string commandLine) =>
+            TryGetPluginScriptCwd(commandLine, BrokerScriptName, requiredSubcommand: "serve");
+
+        private static string TryGetPluginScriptCwd(string commandLine, string scriptName, string requiredSubcommand)
         {
             if (string.IsNullOrWhiteSpace(commandLine))
             {
@@ -215,46 +269,46 @@ namespace MultiTerminal.Services
                 return null;
             }
 
-            int brokerIndex = -1;
+            int scriptIndex = -1;
             for (int i = 1; i < args.Count - 1; i++)
             {
-                if (IsCodexBrokerScript(args[i]) && string.Equals(args[i + 1], "serve", StringComparison.Ordinal))
+                if (IsCodexPluginScript(args[i], scriptName)
+                    && (requiredSubcommand == null || string.Equals(args[i + 1], requiredSubcommand, StringComparison.Ordinal)))
                 {
-                    brokerIndex = i;
+                    scriptIndex = i;
                     break;
                 }
             }
 
-            if (brokerIndex < 0)
+            if (scriptIndex < 0)
             {
                 return null;
             }
 
-            for (int i = brokerIndex + 2; i < args.Count; i++)
+            string cwd = null;
+            for (int i = scriptIndex + 2; i < args.Count; i++)
             {
                 string arg = args[i];
                 if (string.Equals(arg, "--cwd", StringComparison.Ordinal))
                 {
-                    return i + 1 < args.Count && args[i + 1].Length > 0 ? args[i + 1] : null;
+                    cwd = i + 1 < args.Count ? args[++i] : null;
                 }
-
-                if (arg.StartsWith("--cwd=", StringComparison.Ordinal))
+                else if (arg.StartsWith("--cwd=", StringComparison.Ordinal))
                 {
-                    string value = arg.Substring("--cwd=".Length);
-                    return value.Length > 0 ? value : null;
+                    cwd = arg.Substring("--cwd=".Length);
                 }
             }
 
-            return null;
+            return string.IsNullOrEmpty(cwd) ? null : cwd;
         }
 
         /// <summary>
-        /// True for <c>…\&lt;openai-codex*&gt;\…\scripts\app-server-broker.mjs</c> in either
+        /// True for <c>…\&lt;openai-codex*&gt;\…\scripts\&lt;scriptName&gt;</c> in either
         /// separator. Real installs are <c>.claude\plugins\cache\openai-codex\codex\&lt;ver&gt;\scripts\</c>
         /// and <c>.claude\plugins\marketplaces\openai-codex\plugins\codex\scripts\</c>; any version or
         /// install root is accepted as long as an ancestor folder is named <c>openai-codex…</c>.
         /// </summary>
-        internal static bool IsCodexBrokerScript(string path)
+        private static bool IsCodexPluginScript(string path, string scriptName)
         {
             if (string.IsNullOrEmpty(path))
             {
@@ -264,8 +318,8 @@ namespace MultiTerminal.Services
             var segments = path.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
             int n = segments.Length;
             if (n < 3
-                || !string.Equals(segments[n - 1], BrokerScriptName, StringComparison.OrdinalIgnoreCase)
-                || !string.Equals(segments[n - 2], BrokerScriptDir, StringComparison.OrdinalIgnoreCase))
+                || !string.Equals(segments[n - 1], scriptName, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(segments[n - 2], PluginScriptDir, StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
