@@ -163,7 +163,8 @@ Sonnet for helpers, Sonnet for subagents; they are settings, because Anthropic's
   them in. No site reads a setting itself. Order, first match wins: spawn_helper's model (helpers only);
   a helper: the project's `claude_helper_model`, then Settings > General "Helper model"; a project pane:
   the project's `claude_model`, then "Project model"; then the built-in default (`opus` / `sonnet`).
-  `default` at any level means no `--model` flag. Subagent model: Settings only (`sonnet` unless set).
+  `default` at any level means no `--model` flag. Subagent model: the
+  project's `claude_subagent_model`, then Settings > General "Subagent model", then `sonnet`.
 - **Roles.** Launch Project (new or resume), Just Claude, Launch as and New Project are project panes.
   spawn_helper, a headless agent and a helper resumed with its PM (`ResumeHelpersInto`) are helpers: a
   helper resumed with its PM must keep using the helper branch, or it would silently run on the PM's model.
@@ -195,6 +196,30 @@ Sonnet for helpers, Sonnet for subagents; they are settings, because Anthropic's
   assignments. That each MainForm site passes the decision on, and that Claude Code honours `--model` on
   `--resume`, were not run. Check by resuming a session last run on another model and reading the model
   of its new turns in the transcript.
+
+## Which permission mode a launch uses (ticket f5ba0186)
+
+Owner, 2026-12-18: a global setting and a per-project one that overrides it; a project's default is the global.
+
+- `Services/ClaudePermissionModePolicy.Decide` is the one decision: `projects.claude_permission_mode`, else the
+  setting `ClaudePermissionMode`, else Bypass. Values `bypass`, `auto`, `manual`.
+- `LaunchCommandBuilder.BuildClaudeCommand` still writes `--dangerously-skip-permissions`;
+  `MainForm.WithLaunchExtraArgs`, which every pane launch goes through, replaces it (`WithPermissionMode`). A new
+  launch site must go through it and state `attended` (it has no default). Manual is `--permission-mode default`.
+- `attended: false` (spawn_helper, phone starts, helpers resumed with their PM): Manual becomes Auto.
+- A stored value this build does not know, or a project row that cannot be read, is Manual (attended) or Auto
+  (unattended), never Bypass.
+- A model auto mode does not support: an attended launch starts in Manual and MT says so once per model; an
+  unattended one is refused through `BootstrapError`. NOT detected: an old Claude Code, an administrator's
+  `disableAutoMode`, and what an alias ("haiku") stands for; Claude then starts in Manual by itself, and a helper
+  can wait at a prompt.
+- On `--resume` the flag overrides the mode stored in the session.
+- Headless agents (`POST api/spawn/agent`, the gloss writer) and the Oracle use the same decision as unattended
+  launches; the Oracle has no project, so only the global setting.
+- Owner-only: `PATCH /api/projects` (update_project) refuses the field, and `DELETE /api/projects/{id}` refuses a
+  project that has its own mode, so an agent cannot switch off its own checks or delete them away. An agent in
+  Bypass can still edit MT's files directly; nothing here stops that. A project's mode covers launches for that
+  project: an agent can still spawn a helper in another folder, which follows that folder or the global setting.
 
 ## Extra Claude flags per project and per agent (ticket 5380b6fb)
 

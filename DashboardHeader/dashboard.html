@@ -197,6 +197,19 @@
   .no-task { font-size: 13px; color: var(--text-dim); font-style: italic; }
 
   .gap-sm { width: 6px; flex-shrink: 0; }
+
+  /* Who is speaking (ticket ed6ad40e): shown only while a reply is heard. */
+  .speaking { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+  .speaking.hidden { display: none; }
+  .speaking button {
+    border: 1px solid var(--pill-border); background: rgba(137,180,250,0.12); color: var(--accent);
+    font: inherit; font-size: 13px; height: 30px; padding: 0 10px; cursor: pointer; white-space: nowrap;
+  }
+  .speaking button:hover { background: var(--bg-hover); }
+  #speakingName { border-radius: 15px 0 0 15px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+  #speakingStop { border-radius: 0 15px 15px 0; border-left: none; padding: 0 9px; }
+  .speaking .wave { display: inline-block; animation: speakPulse 1s ease-in-out infinite; }
+  @keyframes speakPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 </style>
 </head>
 <body>
@@ -256,6 +269,12 @@
     <button class="icon-btn" id="btn-debug" title="Debug" onclick="sendAction('toggle_debug')">&#128027;</button>
     <button class="icon-btn" id="btn-preview" title="Preview" onclick="sendAction('toggle_preview')">&#128196;</button>
     <button class="icon-btn" id="btn-history" title="History" onclick="sendAction('toggle_history')">&#128340;</button>
+  </div>
+
+  <!-- Who is speaking (ticket ed6ad40e) -->
+  <div class="speaking hidden" id="speaking">
+    <button id="speakingName" title="Go to this terminal" onclick="sendAction('speaking_show')"></button>
+    <button id="speakingStop" title="Stop speaking" aria-label="Stop speaking" onclick="sendAction('speaking_stop')">&#9632;</button>
   </div>
 
   <div class="divider"></div>
@@ -338,6 +357,8 @@
         updateInboxBadge(msg.count);
       } else if (msg.type === 'panel_state') {
         updatePanelState(msg.panel, msg.visible);
+      } else if (msg.type === 'speaking') {
+        updateSpeaking(msg.name);
       } else if (msg.type === 'version') {
         document.getElementById('appVersion').textContent = 'MultiTerminal ' + msg.version;
       }
@@ -386,6 +407,21 @@
     } else {
       badge.classList.add('hidden');
     }
+  }
+
+  function updateSpeaking(name) {
+    const box = document.getElementById('speaking');
+    const label = document.getElementById('speakingName');
+    box.classList.toggle('hidden', !name);
+    label.textContent = '';
+    fitActions(); // the bar may have room again
+    if (!name) return;
+    const wave = document.createElement('span');
+    wave.className = 'wave';
+    wave.textContent = '\u{1F50A} ';
+    label.append(wave, name + ' is speaking');
+    label.title = 'Go to ' + name + "'s terminal";
+    fitActions(); // and with the label shown, maybe not
   }
 
   function updatePanelState(panel, visible) {

@@ -344,7 +344,7 @@ namespace MultiTerminal.Tests
                 Broker.RegisterTerminal("Carol", docId: OtherDocId, nonce: OtherNonce);
                 Service = new SpawnService
                 {
-                    OnSpawnRequested = (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel)
+                    OnSpawnRequested = (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel, _)
                         => Task.FromResult((true, HelperDocId, (string)null!, agentName)),
                     OnCloseRequested = docId =>
                     {

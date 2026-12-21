@@ -48,8 +48,11 @@ Tuning env vars (all optional; `MULTITERMINAL_*` convention, read once at startu
 | `MULTITERMINAL_CODEGRAPH_WATCH` | on | `0`/`false`/`off`/`no`/`disabled` disable (case-insensitive); `1`/`true`/`on`/`yes`/`enabled` enable | Master switch; when off, no watchers install. Unrecognized values log a warning and are treated as on. |
 | `MULTITERMINAL_CODEGRAPH_DEBOUNCE_MS` | `12000` | clamped to `[3000, 600000]` | Quiet window after the last `.cs` change before a reindex fires. |
 | `MULTITERMINAL_CODEGRAPH_MIN_INTERVAL_MS` | `300000` | clamped to `[0, 86400000]` (0 disables floor) | Per-project freshness floor — skip/defer reindex if the project was indexed within this window. |
+| `MULTITERMINAL_CODEGRAPH_STARTUP_DELAY_MS` | `60000` | clamped to `[0, 3600000]` (0 = the old ~2 s sweep) | How long after startup the staleness sweep may begin, so a stale graph's reindex does not hold the write gate while terminals are registering (task cd0c3383). Runs on its own timer: real `.cs` edits keep their debounce, and a project onboarded mid-session still bootstraps after ~2 s. |
 
 Present-but-unparseable or clamped values are logged (`DebugLogService` "CodeGraphWatcher") so a typo is distinguishable from intent.
+
+Between write chunks the indexer calls `SqliteWriteGate.YieldToWaiters()`, which hands the write gate to a waiting writer (up to 100 ms) before the next chunk takes it. The gate's semaphore is not FIFO, so without this the indexer usually re-won it and a 2 s-budget writer such as `register_terminal` fell through behind a run of chunks (task cd0c3383).
 
 ## Critical Files
 

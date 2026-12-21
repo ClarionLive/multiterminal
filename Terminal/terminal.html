@@ -54,6 +54,12 @@
     <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.11.0/lib/addon-fit.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.12.0/lib/addon-web-links.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-unicode11@0.9.0/lib/addon-unicode11.min.js"></script>
+    <!-- The file published in the npm package (lib/addon-webgl.js, already minified), not jsDelivr's own
+         .min.js, which jsDelivr generates and may regenerate. Pinned by its SHA-384 so a changed copy is
+         refused; the terminal then keeps the DOM renderer. Re-hash when the version changes. -->
+    <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-webgl@0.19.0/lib/addon-webgl.js"
+            integrity="sha384-8/2DNT7OeuMQVc7wBPoMHAQ+NmEoYSx27k7IdbsItiomGC5D9+LTrbo8jtY6YZv8"
+            crossorigin="anonymous"></script>
 
     <script>
         // Theme definitions matching TerminalTheme.cs
@@ -112,6 +118,53 @@
         let fitAddon = null;
         let currentFontSize = 10;
         let isInitialized = false;
+
+        // xterm.js's GPU renderer (GitHub #51). Much cheaper than the default DOM renderer for the
+        // constant redraws of a full-screen app like Claude Code. Whenever WebGL is not available here
+        // (the script did not load, no GPU context, some RDP/VM setups) the terminal simply keeps the
+        // DOM renderer; if the GPU context is lost later (a driver reset, or the browser reclaiming
+        // contexts when many panes are open) the addon is disposed and xterm goes back to the DOM
+        // renderer on its own. Which renderer a pane ended up on is logged to the host.
+        let webglAddon = null;
+        function enableWebglRenderer() {
+            if (webglTurnedOff()) {
+                sendToHost({ type: 'log', level: 'info', message: 'renderer: dom (webgl is off; MULTITERMINAL_TERMINAL_WEBGL=1 turns it on)' });
+                return;
+            }
+            if (typeof WebglAddon === 'undefined') {
+                sendToHost({ type: 'log', level: 'info', message: 'renderer: dom (webgl addon not loaded)' });
+                return;
+            }
+            let addon = null;
+            try {
+                addon = new WebglAddon.WebglAddon();
+                addon.onContextLoss(() => {
+                    try { addon.dispose(); } catch (e) { }
+                    if (webglAddon === addon) webglAddon = null;
+                    // Redraw at once on the DOM renderer rather than waiting for the next output.
+                    try { term.refresh(0, term.rows - 1); } catch (e) { }
+                    sendToHost({ type: 'log', level: 'warning', message: 'renderer: webgl context lost, back to dom' });
+                });
+                term.loadAddon(addon);
+                webglAddon = addon;
+                sendToHost({ type: 'log', level: 'info', message: 'renderer: webgl' });
+            } catch (e) {
+                // loadAddon registers the addon before activating it, so a failed start leaves it
+                // registered unless it is disposed here.
+                if (addon) { try { addon.dispose(); } catch (e2) { } }
+                sendToHost({ type: 'log', level: 'info', message: 'renderer: dom (webgl unavailable: ' + (e && e.message ? e.message : e) + ')' });
+            }
+        }
+
+        // &webgl=0 in the URL: the host leaves WebGL off unless MULTITERMINAL_TERMINAL_WEBGL is on, because some
+        // GPUs and drivers misrender it.
+        function webglTurnedOff() {
+            try {
+                return new URLSearchParams(window.location.search).get('webgl') === '0';
+            } catch (e) {
+                return false;
+            }
+        }
 
         // The Windows build number the host puts in the URL (&winbuild=). Tells xterm.js it is talking
         // to ConPTY, which changes how it handles reflow on resize (GitHub #51). Missing or not a
@@ -172,6 +225,9 @@
 
             // Open terminal in container
             term.open(container);
+
+            // The GPU renderer attaches to an opened terminal only.
+            enableWebglRenderer();
 
             // Initial fit
             fitAddon.fit();
@@ -393,16 +449,22 @@
             // tracking or the alternate screen (Claude Code does), xterm.js consumes the wheel
             // and stops propagation, so a bubble-phase listener never saw it. stopPropagation
             // here keeps xterm from also forwarding the wheel to the app.
+            //
+            // A fast spin sends several wheel events in a fraction of a second. Each size change
+            // rebuilds the renderer's glyph cache, and each fit() resizes the pty, which makes the
+            // app (Claude Code) repaint its whole screen; doing all of that per notch flickers. So the
+            // size shown follows the wheel at most once per frame, and the fit, the pty resize and the
+            // save to the host happen once, when the wheel has been still for WHEEL_ZOOM_SETTLE_MS.
             container.addEventListener('wheel', (e) => {
                 if (e.ctrlKey) {
                     e.preventDefault();
                     e.stopPropagation();
                     const delta = e.deltaY > 0 ? -1 : 1;
-                    const newSize = Math.max(6, Math.min(32, currentFontSize + delta));
-                    if (newSize !== currentFontSize) {
-                        setFontSize(newSize);
-                        // Notify C# of font size change so it can be saved
-                        sendToHost({ type: 'fontSizeChanged', fontSize: newSize });
+                    const base = pendingWheelFontSize !== null ? pendingWheelFontSize : currentFontSize;
+                    const newSize = Math.max(6, Math.min(32, base + delta));
+                    if (newSize !== base) {
+                        pendingWheelFontSize = newSize;
+                        scheduleWheelZoom();
                     }
                 }
             }, { capture: true, passive: false });
@@ -600,76 +662,10 @@
             return new TextDecoder('utf-8').decode(bytes);
         }
 
-        // ── Typing queue ────────────────────────────────────────────────────────────────────
-        // Every 'typeInput' payload is typed to completion before the next one starts.
-        //
-        // WHY A QUEUE AND NOT A BARE setTimeout CHAIN (task 7806024f, pipeline Run 1 debugger):
-        // each message used to start its OWN independent chain, with no queue and no mutual
-        // exclusion. Two overlapping senders therefore interleaved their characters into a single
-        // composer — and because every payload carries its own trailing CR (see
-        // WebViewTerminalRenderer.TypeInputViaXterm, which appends the line ending to the text
-        // before base64), the result was not one corrupted line but TWO garbled submissions.
-        // Nothing detected it: the C# side had already recorded the delivery as complete.
-        //
-        // The overlap only became reachable when spawned-helper delivery moved from t+120s to
-        // t+~5s, which put it in the same window as OnClaudeCodeDetected's "initializing..."
-        // injection (banner + 1.5s, 20ms/char). At 120s the two spans could never meet, which is
-        // why this latent race survived until the trigger changed.
-        //
-        // The ordering below IS the fix: drainTypeQueue() runs the next job only from the
-        // completion of the previous one. Do not "optimize" it into a per-message chain.
-        const typeQueue = [];
-        let typeInFlight = false;
-
-        function enqueueTypeInput(decoded, charDelay) {
-            typeQueue.push({ decoded, charDelay });
-            if (!typeInFlight) {
-                drainTypeQueue();
-            }
-        }
-
-        function drainTypeQueue() {
-            const job = typeQueue.shift();
-            if (!job) {
-                typeInFlight = false;
-                return;
-            }
-
-            typeInFlight = true;
-            let charIndex = 0;
-            const typeNextChar = () => {
-                // The try/catch is the UNWEDGE PATH, and it is deliberate belt-and-braces.
-                // Run 2's debugger enumerated the throw sources and found none reachable today:
-                // sendToHost is feature-guarded, btoa only ever sees atob output (all code points
-                // <= 255), and a zero-length payload throws in the handler before it is ever
-                // queued. The code-reviewer still wanted the guard, and that call was taken,
-                // because the cost of being wrong is asymmetric: an escaping throw would leave
-                // typeInFlight true forever and every later keystroke in this pane would queue
-                // and silently never be typed. A per-message failure is recoverable; a permanently
-                // wedged pane is the exact silent-failure class this ticket exists to remove.
-                try {
-                    if (charIndex < job.decoded.length) {
-                        sendToHost({ type: 'input', data: btoa(job.decoded[charIndex]) });
-                        charIndex++;
-                        setTimeout(typeNextChar, job.charDelay);
-                    } else {
-                        // This job's last character — including its trailing CR — has been sent.
-                        // Only now does the next job start. One charDelay has already elapsed since
-                        // that final character, so successive jobs keep the same inter-key spacing.
-                        drainTypeQueue();
-                    }
-                } catch (e) {
-                    // Drop THIS job and keep the pane usable, rather than wedging every future one.
-                    // ⚠️ NOT a clean abort: characters already sent are sitting in the composer with
-                    // no trailing CR, so the next job types onto that same line. This trades a
-                    // permanently dead pane for one corrupted line — deliberately, because the pane
-                    // can be recovered by the human and a wedge cannot.
-                    sendToHost({ type: 'log', level: 'error', message: 'typeInput job aborted: ' + e });
-                    drainTypeQueue();
-                }
-            };
-            typeNextChar();
-        }
+        // Typing paced by MT (ticket f7b472c9): MT types into a pane from C# (Terminal/PacedTyper.cs), one
+        // character at a time through the same "input" route a keystroke takes. The per-character setTimeout
+        // queue that lived here was throttled by Chromium in a hidden pane (about one character a minute), so
+        // a post-clear prompt typed into a background tab was still arriving hours later.
 
         // Handle messages from C#
         function handleHostMessage(message) {
@@ -693,6 +689,8 @@
                             break;
 
                         case 'fontSize':
+                            // A size set by the host wins over a wheel zoom still settling.
+                            cancelWheelZoom();
                             setFontSize(parseFloat(data));
                             break;
 
@@ -729,27 +727,6 @@
                             term.scrollToBottom();
                             break;
 
-                        case 'typeInput':
-                            // Character-by-character injection — mimics real keyboard typing
-                            // (e.g. the "initializing..." banner and prompt auto-answers).
-                            // Format: "typeInput:delayMs:base64data"
-                            // Each character is sent individually through the xterm input path
-                            // with a configurable delay between keystrokes.
-                            {
-                                let charDelay = 15;
-                                let charData = data;
-                                const delayMatch = data.match(/^(\d+):(.+)$/);
-                                if (delayMatch) {
-                                    charDelay = parseInt(delayMatch[1], 10);
-                                    charData = delayMatch[2];
-                                }
-                                // Queued, not started directly: a second typeInput arriving while
-                                // this one is still typing must wait its turn rather than
-                                // interleave its characters into the same composer.
-                                enqueueTypeInput(atob(charData), charDelay);
-                            }
-                            break;
-
                         case 'sendEnter':
                             // Simulate Enter key by sending CR through the input path
                             // This goes through the same channel as physical keypresses
@@ -767,6 +744,15 @@
                             const cursorXBefore = term.buffer.active.cursorX;
 
                             sendToHost({ type: 'input', data: btoa('\r') });
+
+                            // A hidden pane (a background tab) cannot poll: Chromium throttles its timers, and
+                            // the ack below took 17 s and then read as "Enter failed" although the CR had gone
+                            // (Owen, 2026-11-29, ticket f7b472c9). The cursor check proves little anyway (see the
+                            // warning below), so a hidden pane acks as soon as the CR is sent.
+                            if (document.hidden) {
+                                sendToHost({ type: 'enterAck', enterJobId: enterJobId });
+                                break;
+                            }
 
                             // Poll for cursor movement after the CR.
                             // ⚠️ This proves only that SOMETHING moved the cursor within 500ms. It
@@ -815,6 +801,44 @@
             if (term) {
                 term.options.theme = theme;
                 document.body.style.backgroundColor = theme.background;
+            }
+        }
+
+        // Ctrl+wheel zoom, coalesced (see the wheel listener): the newest size is drawn once per
+        // animation frame without a fit; the fit and the host notification run once when the wheel
+        // has been still for WHEEL_ZOOM_SETTLE_MS.
+        const WHEEL_ZOOM_SETTLE_MS = 150;
+        let pendingWheelFontSize = null;
+        let wheelZoomFrame = 0;
+        let wheelZoomSettleTimer = 0;
+
+        function scheduleWheelZoom() {
+            if (!wheelZoomFrame) {
+                wheelZoomFrame = requestAnimationFrame(() => {
+                    wheelZoomFrame = 0;
+                    if (pendingWheelFontSize !== null && term) {
+                        currentFontSize = pendingWheelFontSize;
+                        term.options.fontSize = pendingWheelFontSize;
+                    }
+                });
+            }
+            clearTimeout(wheelZoomSettleTimer);
+            wheelZoomSettleTimer = setTimeout(() => {
+                const size = pendingWheelFontSize;
+                pendingWheelFontSize = null;
+                if (size === null) return;
+                setFontSize(size);
+                // Notify C# of the font size change so it can be saved
+                sendToHost({ type: 'fontSizeChanged', fontSize: size });
+            }, WHEEL_ZOOM_SETTLE_MS);
+        }
+
+        function cancelWheelZoom() {
+            pendingWheelFontSize = null;
+            clearTimeout(wheelZoomSettleTimer);
+            if (wheelZoomFrame) {
+                cancelAnimationFrame(wheelZoomFrame);
+                wheelZoomFrame = 0;
             }
         }
 

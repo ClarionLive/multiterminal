@@ -438,7 +438,23 @@ namespace MultiTerminal.Services
         private readonly Func<TimeSpan, Task> _delay;
         private readonly CompactContinueTiming _timing;
         private readonly DateTime? _ownerInputSinceUtc;
+        private readonly string _text;
+        private readonly string _label;
+        private readonly bool _verifyAfterTyping;
+        private readonly long? _initialWatermark;
 
+        /// <param name="text">What to type once the pane is idle; <see cref="ContinuePrompt"/> when null.</param>
+        /// <param name="label">Prefix of every log line ("compact-continue" when null).</param>
+        /// <param name="verifyAfterTyping">
+        /// False: finish as soon as the text is typed, returning <see cref="CompactContinueStep.Type"/>, with no
+        /// check that a turn started and never a second Enter. An agent's <c>/clear</c> (ticket f7b472c9) starts
+        /// no turn, and MT types the post-clear prompt right after it, which a spare Enter could submit early.
+        /// </param>
+        /// <param name="initialWatermark">
+        /// The feed position to read from, taken by the caller when the request arrived; null takes it at the
+        /// first read. An agent's <c>/clear</c> (ticket f7b472c9, debugger review) passes it so the requesting
+        /// turn's own rows, written while the runner was starting, are seen and the turn is not taken for quiet.
+        /// </param>
         public CompactContinueRunner(
             IActivityFeedReader feed,
             string agentName,
@@ -450,9 +466,17 @@ namespace MultiTerminal.Services
             Func<DateTime> utcNow = null,
             Func<TimeSpan, Task> delay = null,
             CompactContinueTiming timing = null,
-            DateTime? ownerInputSinceUtc = null)
+            DateTime? ownerInputSinceUtc = null,
+            string text = null,
+            string label = null,
+            bool verifyAfterTyping = true,
+            long? initialWatermark = null)
         {
+            _initialWatermark = initialWatermark;
             _feed = feed;
+            _text = text ?? ContinuePrompt;
+            _label = label ?? "compact-continue";
+            _verifyAfterTyping = verifyAfterTyping;
             _ownerInputSinceUtc = ownerInputSinceUtc;
             _agentName = agentName ?? throw new ArgumentNullException(nameof(agentName));
             _paneAlive = paneAlive ?? throw new ArgumentNullException(nameof(paneAlive));
@@ -474,18 +498,18 @@ namespace MultiTerminal.Services
             if (_feed == null)
             {
                 // Without the feed idle can never be shown, and typing blind is what this class exists to avoid.
-                _log($"compact-continue for '{_agentName}': no activity feed; not typing");
+                _log($"{_label} for '{_agentName}': no activity feed; not typing");
                 return CompactContinueStep.GaveUp;
             }
 
             var sequencer = new CompactContinueSequencer(_utcNow(), _timing, _ownerInputSinceUtc);
-            long? watermark = null;
+            long? watermark = _initialWatermark;
 
             while (true)
             {
                 if (!_paneAlive())
                 {
-                    _log($"compact-continue for '{_agentName}': pane gone, stopped");
+                    _log($"{_label} for '{_agentName}': pane gone, stopped");
                     return CompactContinueStep.Wait;
                 }
 
@@ -496,27 +520,28 @@ namespace MultiTerminal.Services
                 switch (step)
                 {
                     case CompactContinueStep.Type:
-                        _log($"compact-continue for '{_agentName}': idle ({sequencer.TypeReason}), typing the continue prompt");
-                        await _type(ContinuePrompt);
+                        _log($"{_label} for '{_agentName}': idle ({sequencer.TypeReason}), typing");
+                        await _type(_text);
+                        if (!_verifyAfterTyping) return CompactContinueStep.Type;
                         sequencer.NoteTyped(_utcNow());
                         break;
 
                     case CompactContinueStep.SendEnterAgain:
                         bool sent = await _sendEnter();
-                        _log($"compact-continue for '{_agentName}': no turn started after typing; sent Enter once more (sent={sent})");
+                        _log($"{_label} for '{_agentName}': no turn started after typing; sent Enter once more (sent={sent})");
                         sequencer.NoteEnterResent(_utcNow());
                         break;
 
                     case CompactContinueStep.Verified:
-                        _log($"compact-continue for '{_agentName}': a turn started");
+                        _log($"{_label} for '{_agentName}': a turn started");
                         return step;
 
                     case CompactContinueStep.NotVerified:
-                        _log($"compact-continue for '{_agentName}': typed, but no turn was seen; no further keys sent");
+                        _log($"{_label} for '{_agentName}': typed, but no turn was seen; no further keys sent");
                         return step;
 
                     case CompactContinueStep.GaveUp:
-                        _log($"compact-continue for '{_agentName}': not typing ({sequencer.GiveUpReason})");
+                        _log($"{_label} for '{_agentName}': not typing ({sequencer.GiveUpReason})");
                         return step;
                 }
 
@@ -571,7 +596,7 @@ namespace MultiTerminal.Services
             catch (Exception ex)
             {
                 sequencer.NoteFeedRead(false, _utcNow());
-                _log($"compact-continue for '{_agentName}': activity read failed ({ex.Message}); will retry");
+                _log($"{_label} for '{_agentName}': activity read failed ({ex.Message}); will retry");
                 return watermark;
             }
         }

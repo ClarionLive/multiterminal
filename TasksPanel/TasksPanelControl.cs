@@ -215,10 +215,22 @@ namespace MultiTerminal.TasksPanel
 
         private void OnTerminalChanged(object sender, TerminalInfo e)
         {
-            // Update terminal list in WebView when terminals change
+            // Update terminal list in WebView when terminals change.
+            // BeginInvoke, not Invoke (task cd0c3383): this is raised on register_terminal's REST thread,
+            // and a synchronous Invoke made the registration wait for a UI thread that is busy at startup.
+            // The handler returns nothing the raiser needs, like the other TerminalRegistered subscribers.
             if (InvokeRequired)
             {
-                Invoke(new Action(() => OnTerminalChanged(sender, e)));
+                if (IsDisposed || !IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(() => OnTerminalChanged(sender, e)));
+                }
+                catch (InvalidOperationException)
+                {
+                    // Handle destroyed between the check and the post (shutdown); nothing to refresh.
+                }
+
                 return;
             }
             SendTerminalsToWebView();

@@ -470,6 +470,24 @@ namespace MultiTerminal.API.Controllers
         private static object UnavailableMarker() => new { status = "unavailable" };
 
         /// <summary>
+        /// Starts both operations before awaiting either, and returns both results (task cd0c3383).
+        /// Each factory goes through <c>Task.Run</c> for the same reason
+        /// <see cref="RaceJanitorFindingsAsync"/> does: an async method runs synchronously up to its
+        /// first await, so calling the second factory directly would still wait for the first one's
+        /// synchronous prologue (the pending-merge scan's DB read) before it even started. If either
+        /// throws, the exception surfaces once both have finished, and the caller's catch turns it into
+        /// the unavailable marker as before.
+        /// </summary>
+        internal static async System.Threading.Tasks.Task<(TFirst First, TSecond Second)> RunConcurrentlyAsync<TFirst, TSecond>(
+            Func<System.Threading.Tasks.Task<TFirst>> first, Func<System.Threading.Tasks.Task<TSecond>> second)
+        {
+            var firstTask = System.Threading.Tasks.Task.Run(first);
+            var secondTask = System.Threading.Tasks.Task.Run(second);
+            await System.Threading.Tasks.Task.WhenAll(firstTask, secondTask).ConfigureAwait(false);
+            return (await firstTask.ConfigureAwait(false), await secondTask.ConfigureAwait(false));
+        }
+
+        /// <summary>
         /// Build the session-start janitor-findings block for the project containing
         /// <paramref name="projectPath"/> (containment resolution, same helper as the
         /// statusline poll — a worktree subfolder resolves to its parent project).
@@ -506,10 +524,17 @@ namespace MultiTerminal.API.Controllers
                 // receives the result built with the FIRST caller's delegates — wiring
                 // these differently would hand a joiner a trunk answer it never asked
                 // for. See the coalescing caveat on ScanPendingMergesAsync.
-                var mergeScan = await janitor.ScanPendingMergesAsync(
-                    id => _broker.TryGetProjectPathForTask(id),
-                    MultiTerminal.Services.WorktreeJanitorService.SessionStartScanStalenessMs,
-                    id => _broker.TryGetConfiguredTrunkForTask(id)).ConfigureAwait(false);
+                //
+                // Both scans run AT THE SAME TIME (task cd0c3383). They are independent (separate
+                // coalescers, no shared state) and were awaited one after the other, which put
+                // ~1.2-1.6s + ~1.7-2.2s end to end inside the 3s budget.
+                var (mergeScan, strandedScan) = await RunConcurrentlyAsync(
+                    () => janitor.ScanPendingMergesAsync(
+                        id => _broker.TryGetProjectPathForTask(id),
+                        MultiTerminal.Services.WorktreeJanitorService.SessionStartScanStalenessMs,
+                        id => _broker.TryGetConfiguredTrunkForTask(id)),
+                    () => janitor.ScanStrandedDirsAsync(
+                        MultiTerminal.Services.WorktreeJanitorService.SessionStartScanStalenessMs)).ConfigureAwait(false);
                 var pendingMerges = new System.Collections.Generic.List<object>();
                 foreach (var pm in mergeScan.Items)
                 {
@@ -547,8 +572,6 @@ namespace MultiTerminal.API.Controllers
                 // slashes ("H:/Repo") otherwise yields a prefix no backslash
                 // scan path can ever start with — silently dropping the
                 // project's own strands from a clean-looking response.
-                var strandedScan = await janitor.ScanStrandedDirsAsync(
-                    MultiTerminal.Services.WorktreeJanitorService.SessionStartScanStalenessMs).ConfigureAwait(false);
                 string rootPrefix = entry.Path.TrimEnd('\\', '/').Replace('/', System.IO.Path.DirectorySeparatorChar)
                     + System.IO.Path.DirectorySeparatorChar;
                 var strandedDirs = new System.Collections.Generic.List<string>();

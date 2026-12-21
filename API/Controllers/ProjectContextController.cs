@@ -134,11 +134,16 @@ namespace MultiTerminal.API.Controllers
                     continue;
                 }
 
-                // Icon and Icon colour get the settings form's check (GitHub #77), with the reason.
-                string iconError = IconFieldError(kvp.Key, kvp.Value);
-                if (iconError != null)
+                // Max helpers at once (ticket 6294c8d9) is the limit on the agents that call this endpoint,
+                // so an agent must not raise its own: Owner-only, like the extra flags above.
+                string fieldError = MaxHelpersFieldError(kvp.Key)
+                    // An agent must not switch off the checks on itself or its project (ticket f5ba0186).
+                    ?? PermissionModeFieldError(kvp.Key)
+                    // Icon and Icon colour get the settings form's check (GitHub #77), with the reason.
+                    ?? IconFieldError(kvp.Key, kvp.Value);
+                if (fieldError != null)
                 {
-                    rejected.Add($"{kvp.Key} ({iconError})");
+                    rejected.Add($"{kvp.Key} ({fieldError})");
                     continue;
                 }
 
@@ -171,6 +176,40 @@ namespace MultiTerminal.API.Controllers
                 return MultiTerminal.Services.ProjectIcon.ValidateColor(value);
             return null;
         }
+
+        /// <summary>
+        /// The refusal for Max helpers at once on this endpoint (ticket 6294c8d9), or null for any other
+        /// field. Every value is refused: the Owner sets it in the project's settings (saved through
+        /// ProjectSettingsService, not this endpoint) or the New Project window.
+        /// </summary>
+        internal static string MaxHelpersFieldError(string field)
+        {
+            if (!string.Equals(field, "maxHelpers", System.StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(field, "max_helpers", System.StringComparison.OrdinalIgnoreCase))
+                return null;
+            return "Max helpers at once is set by the Owner in the project's settings or the New Project window, not here.";
+        }
+
+        /// <summary>
+        /// The refusal for the permission mode on this endpoint (ticket f5ba0186), or null for any other field.
+        /// Every value is refused: the Owner sets it in the project's settings, which do not save through here.
+        /// </summary>
+        internal static string PermissionModeFieldError(string field)
+        {
+            if (!string.Equals(field, "claudePermissionMode", System.StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(field, "claude_permission_mode", System.StringComparison.OrdinalIgnoreCase))
+                return null;
+            return "The permission mode is set by the Owner in the project's settings, not here.";
+        }
+
+        /// <summary>
+        /// Why this endpoint will not delete <paramref name="project"/>, or null when it may. Deleting a project
+        /// and registering its folder again would drop the Owner's permission mode for it, which is the same as
+        /// changing it (ticket f5ba0186, security review). Deleting it in MultiTerminal does not go through here.
+        /// </summary>
+        internal static string PermissionModeDeleteError(MultiTerminal.Models.Project project) =>
+            string.IsNullOrWhiteSpace(project?.ClaudePermissionMode) ? null
+                : "This project has its own Permission mode, so only the Owner can delete it, in MultiTerminal.";
 
         private static bool IsClaudeProfileField(string field) =>
             string.Equals(field, "claudeProfile", System.StringComparison.OrdinalIgnoreCase)
@@ -211,6 +250,10 @@ namespace MultiTerminal.API.Controllers
         [HttpDelete("{projectId}")]
         public IActionResult DeleteProject(string projectId, [FromQuery] bool deleteLocalConfig = false, [FromQuery] string deletedBy = null)
         {
+            string ownerOnly = PermissionModeDeleteError(_projectDb.GetRichProject(projectId));
+            if (ownerOnly != null)
+                return Problem(detail: ownerOnly, statusCode: 403);
+
             var result = _broker.DeleteProject(
                 projectId,
                 string.IsNullOrWhiteSpace(deletedBy) ? "api" : deletedBy,

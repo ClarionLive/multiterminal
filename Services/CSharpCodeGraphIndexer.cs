@@ -179,22 +179,33 @@ namespace MultiTerminal.Services
             for (int start = 0; start < syntaxTrees.Count; start += IndexChunkSize)
             {
                 int end = Math.Min(start + IndexChunkSize, syntaxTrees.Count);
-                using var writeGate = SqliteWriteGate.EnterWrite(
-                    "CodeGraph.ChunkedWritePass", $"files {start}-{end - 1} of {syntaxTrees.Count}");
-                var txn = _db.BeginTransaction();
-                try
+                using (SqliteWriteGate.EnterWrite(
+                    "CodeGraph.ChunkedWritePass", $"files {start}-{end - 1} of {syntaxTrees.Count}"))
                 {
-                    for (int i = start; i < end; i++)
+                    var txn = _db.BeginTransaction();
+                    try
                     {
-                        processTree(syntaxTrees[i]);
-                    }
+                        for (int i = start; i < end; i++)
+                        {
+                            processTree(syntaxTrees[i]);
+                        }
 
-                    txn.Commit();
+                        txn.Commit();
+                    }
+                    finally
+                    {
+                        try { txn.Dispose(); }
+                        finally { _db.EndTransaction(); }
+                    }
                 }
-                finally
+
+                // Between chunks, let a waiting writer in before this loop takes the gate again (task
+                // cd0c3383). Releasing alone was not enough: the semaphore is not FIFO, so this thread
+                // re-won it most times and a 2s-budget writer (register_terminal) fell through behind a
+                // run of 1-2.6s chunks. Costs nothing when nobody is waiting.
+                if (end < syntaxTrees.Count)
                 {
-                    try { txn.Dispose(); }
-                    finally { _db.EndTransaction(); }
+                    SqliteWriteGate.YieldToWaiters();
                 }
             }
         }

@@ -32,6 +32,9 @@ namespace MultiTerminal.Services
     ///   <item><c>MULTITERMINAL_CODEGRAPH_DEBOUNCE_MS</c> — debounce window, default 12000, floor 3000.</item>
     ///   <item><c>MULTITERMINAL_CODEGRAPH_MIN_INTERVAL_MS</c> — freshness floor, default 300000; skip
     ///   reindex if <c>last_indexed</c> is within this window.</item>
+    ///   <item><c>MULTITERMINAL_CODEGRAPH_STARTUP_DELAY_MS</c> — how long after <see cref="Start"/> the
+    ///   startup staleness sweep may begin, default 60000, range [0, 3600000]; 0 restores the old
+    ///   ~2 s sweep. Real <c>.cs</c> edits are not delayed by it.</item>
     /// </list></para>
     /// </summary>
     public sealed class CodeGraphWatcher : IDisposable
@@ -59,6 +62,19 @@ namespace MultiTerminal.Services
         // Delay before the startup staleness sweep (and a newly-registered root's bootstrap) fires —
         // short, so we heal a stale graph promptly on launch / onboarding, but not on the UI thread.
         private const int StartupSweepDelayMs = 2000;
+
+        // The STARTUP sweep alone waits longer (task cd0c3383). Launching MT and its terminals is a
+        // burst of registrations; a stale graph's reindex holds the write gate in 1-2.6s chunks, and
+        // overlapping the two made register_terminal time out. Healing the graph a minute later costs
+        // nothing anyone waits for. Onboarding a project mid-session keeps StartupSweepDelayMs.
+        private const long StartupDelayMaxMs = 3_600_000;
+        private readonly long _startupDelayMs;
+
+        // One-shot timer for the deferred startup sweep, and the roots it will queue. Both mutated only
+        // under _lock. A separate timer, not the shared debounce timer, so the wait can neither push out
+        // a real edit's debounce nor be cut short by one.
+        private Timer _startupSweepTimer;
+        private readonly List<string> _startupSweepRoots = new List<string>();
 
         // G2/G6 bounded retry: a transient RunIndex exception re-queues the root with backoff, but
         // only up to a bounded attempt count so a poison root can't spin forever (it then waits for
@@ -117,6 +133,8 @@ namespace MultiTerminal.Services
             _debounceMs = (int)ReadLongEnv("MULTITERMINAL_CODEGRAPH_DEBOUNCE_MS", 12000, 3000, DebounceMaxMs);
             // Freshness floor ms: floor 0 (0 disables the floor), max 1 day.
             _minIntervalMs = ReadLongEnv("MULTITERMINAL_CODEGRAPH_MIN_INTERVAL_MS", 300000, 0, MinIntervalMaxMs);
+            // Startup sweep delay ms: 0 = the pre-cd0c3383 behaviour (sweep armed at StartupSweepDelayMs).
+            _startupDelayMs = ReadLongEnv("MULTITERMINAL_CODEGRAPH_STARTUP_DELAY_MS", 60000, 0, StartupDelayMaxMs);
         }
 
         // ─── Logging (mirrors TeamWatcherService:92-108) ─────────────────────
@@ -196,9 +214,9 @@ namespace MultiTerminal.Services
                 // (incl. the 83-day-old one) is healed, while an already-fresh graph is left alone.
                 // The index runs on the timer's threadpool thread (off the UI thread), serialized +
                 // skip-if-busy via the coordinator.
-                ReconcileWatchedRoots(bootstrapNewRoots: true);
+                ReconcileWatchedRoots(bootstrapNewRoots: true, isStartupSweep: true);
 
-                LogInfo($"Started — debounce={_debounceMs}ms, minInterval={_minIntervalMs}ms, watching {_watched.Count} root(s).");
+                LogInfo($"Started — debounce={_debounceMs}ms, minInterval={_minIntervalMs}ms, startupDelay={_startupDelayMs}ms, watching {_watched.Count} root(s).");
             }
         }
 
@@ -227,6 +245,9 @@ namespace MultiTerminal.Services
 
                 try { _debounceTimer?.Dispose(); } catch { }
                 _debounceTimer = null;
+                try { _startupSweepTimer?.Dispose(); } catch { }
+                _startupSweepTimer = null;
+                _startupSweepRoots.Clear();
                 _pending.Clear();
             }
         }
@@ -256,7 +277,10 @@ namespace MultiTerminal.Services
         /// reconcile. Only the watcher-error recovery passes false (it already armed a real-edit
         /// recovery, which must not be downgraded to skip-if-fresh).</para>
         /// </summary>
-        private void ReconcileWatchedRoots(bool bootstrapNewRoots = false)
+        /// <param name="isStartupSweep">Only Start's first reconcile: its bootstrap waits
+        /// <c>_startupDelayMs</c> on its own timer instead of arming the shared one at
+        /// <see cref="StartupSweepDelayMs"/> (task cd0c3383).</param>
+        private void ReconcileWatchedRoots(bool bootstrapNewRoots = false, bool isStartupSweep = false)
         {
             if (_disposed) return;
 
@@ -350,9 +374,51 @@ namespace MultiTerminal.Services
                 // caller asked for it (mid-session registration) and the timer exists.
                 if (bootstrapNewRoots && newRoots.Count > 0 && _started && _debounceTimer != null)
                 {
-                    MarkDirtyAndArm(newRoots, StartupSweepDelayMs, bootstrap: true);
-                    LogInfo($"Bootstrapping {newRoots.Count} newly-eligible root(s) for an initial floor-gated index.");
+                    if (isStartupSweep && _startupDelayMs > 0)
+                    {
+                        _startupSweepRoots.AddRange(newRoots);
+                        _startupSweepTimer = new Timer(OnStartupSweepFired, null, TimeSpan.FromMilliseconds(_startupDelayMs), Timeout.InfiniteTimeSpan);
+                        LogInfo($"Startup sweep of {newRoots.Count} root(s) deferred {_startupDelayMs}ms (MULTITERMINAL_CODEGRAPH_STARTUP_DELAY_MS) so it does not overlap terminal launches.");
+                    }
+                    else
+                    {
+                        MarkDirtyAndArm(newRoots, StartupSweepDelayMs, bootstrap: true);
+                        LogInfo($"Bootstrapping {newRoots.Count} newly-eligible root(s) for an initial floor-gated index.");
+                    }
                 }
+            }
+        }
+
+        // The deferred startup sweep (task cd0c3383): queue the sweep's roots as bootstrap work, exactly
+        // what Start used to do at ~2s. Roots that stopped being watched meanwhile are dropped; roots a
+        // real edit already queued merge as before (the edit wins, MergePending). The shared timer is
+        // armed only when nothing is pending: pending work means it is already armed, and re-arming it
+        // here would cut short a real edit's debounce window. The sweep then rides that arm.
+        private void OnStartupSweepFired(object state)
+        {
+            try
+            {
+                lock (_lock)
+                {
+                    if (_disposed || !_started || _debounceTimer == null) return;
+
+                    var roots = _startupSweepRoots.Where(r => _watched.ContainsKey(r)).ToList();
+                    _startupSweepRoots.Clear();
+                    try { _startupSweepTimer?.Dispose(); } catch { }
+                    _startupSweepTimer = null;
+                    if (roots.Count == 0) return;
+
+                    bool alreadyArmed = _pending.Count > 0;
+                    foreach (var r in roots) QueueRoot(r, bootstrap: true);
+                    if (!alreadyArmed)
+                        _debounceTimer.Change(TimeSpan.Zero, Timeout.InfiniteTimeSpan);
+
+                    LogInfo($"Startup sweep: bootstrapping {roots.Count} root(s) for an initial floor-gated index.");
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError($"Startup sweep failed to queue: {ex.Message}");
             }
         }
 
@@ -641,6 +707,29 @@ namespace MultiTerminal.Services
             }
             return false;
         }
+
+        // ─── Test seams (InternalsVisibleTo → MultiTerminal.Tests, task cd0c3383) ──
+
+        /// <summary>Roots the deferred startup sweep will queue when its timer fires.</summary>
+        internal IReadOnlyList<string> StartupSweepRootsForTests
+        {
+            get { lock (_lock) { return _startupSweepRoots.ToList(); } }
+        }
+
+        /// <summary>Null when <paramref name="root"/> has no pending work; else whether it is bootstrap work.</summary>
+        internal bool? PendingBootstrapForTests(string root)
+        {
+            lock (_lock)
+            {
+                return _pending.TryGetValue(root, out var pw) ? pw.Bootstrap : (bool?)null;
+            }
+        }
+
+        /// <summary>What a FileSystemWatcher event for <paramref name="fullPath"/> does, without the file system.</summary>
+        internal void RaiseEditForTests(string root, string fullPath) => OnEvent(root, fullPath);
+
+        /// <summary>Runs the startup sweep's timer callback now.</summary>
+        internal void FireStartupSweepForTests() => OnStartupSweepFired(null);
 
         // ─── Helpers ─────────────────────────────────────────────────────────
 

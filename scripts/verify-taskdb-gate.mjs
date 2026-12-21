@@ -122,6 +122,12 @@ const MANIFEST = [
     gates: [GATE.gateEnter],
     allow: name => initNames(name) || name === 'ActivityFeedService',
   },
+  {
+    // Task 744d5641: brief blocks for spawn_helper jobs; its own table, same DbGate conformance.
+    file: 'Services/BriefBlockStore.cs',
+    gates: [GATE.gateEnter],
+    allow: name => initNames(name) || name === 'BriefBlockStore',
+  },
 ];
 
 // The ONLY sanctioned direct-open site: the factory. Every other `new SQLiteConnection(` must

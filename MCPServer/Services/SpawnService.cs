@@ -13,18 +13,28 @@ namespace MultiTerminal.MCPServer.Services
     {
         /// <summary>
         /// Callback to spawn a new ConPTY terminal.
-        /// Parameters: (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel).
+        /// Parameters: (agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel, helperWorktreePath).
         /// requestedModel is spawn_helper's optional model (ticket b0d2f090); null means the project's or
         /// the global helper model. A name the model allow-pattern rejects is refused with an error and no pane.
         /// spawnerDocId is the pane the caller's launch nonce PROVED, or null (ticket c8ee0eec: a helper
         /// in a folder no project owns inherits that pane's Claude profile); spawnerName is only what
         /// the caller said its name was.
+        /// helperWorktreePath (task dbb3165a) is null, or a worktree SpawnController already made: the helper
+        /// starts inside it, while workingDir stays the repository the project and launch command come from.
         /// Returns: (success, docId, errorMessage, terminalName) — terminalName is the identity the
         /// broker ACTUALLY registered (task 77d1182f): a requested name that was already held comes
         /// back suffixed ("Name-2"), so callers must report and address the returned name, not the
         /// one they asked for.
         /// </summary>
-        public Func<string, string, string, string, string, string, string, Task<(bool success, string docId, string error, string terminalName)>> OnSpawnRequested { get; set; }
+        public Func<string, string, string, string, string, string, string, string, Task<(bool success, string docId, string error, string terminalName)>> OnSpawnRequested { get; set; }
+
+        /// <summary>
+        /// Callback for a terminal the Owner starts from the phone (ticket 00166111):
+        /// (agentName, workingDir, spawnerName). Separate from <see cref="OnSpawnRequested"/> so that "from the
+        /// phone" is decided by the ROUTE that called, never by the spawner name, which any agent can type: such
+        /// a terminal is not limited by, and does not count toward, "Max helpers at once".
+        /// </summary>
+        public Func<string, string, string, Task<(bool success, string docId, string error, string terminalName)>> OnPhoneSpawnRequested { get; set; }
 
         /// <summary>
         /// Callback to spawn a headless AgentProcess.
@@ -45,6 +55,26 @@ namespace MultiTerminal.MCPServer.Services
         /// and authorizes close_helper against it; MainForm forgets a pane when it leaves the dock.
         /// </summary>
         public SpawnedPaneRegistry Panes { get; } = new SpawnedPaneRegistry();
+
+        /// <summary>
+        /// Which helper pane was spawned into which worktree (task dbb3165a): SpawnController records into it,
+        /// WorktreesController answers get_active_worktree from it for a helper with no active task, and
+        /// MainForm forgets a pane when it leaves the dock.
+        /// </summary>
+        public HelperWorktreeRegistry HelperWorktrees { get; } = new HelperWorktreeRegistry();
+
+        /// <summary>
+        /// Which helper pane's job was expanded from which brief block versions (task 744d5641): SpawnController
+        /// records into it, BriefBlocksController reads it to tell helpers a block changed, and MainForm forgets
+        /// a pane when it leaves the dock.
+        /// </summary>
+        public BriefBlockUsageRegistry BlockUsage { get; } = new BriefBlockUsageRegistry();
+
+        /// <summary>
+        /// Graceful closes waiting on a helper (task 7d977b9f): SpawnController begins and ends them and serves
+        /// the helper's ready_to_close acknowledgement.
+        /// </summary>
+        public GracefulCloseCoordinator GracefulClose { get; } = new GracefulCloseCoordinator();
 
         /// <summary>
         /// Callback that closes a terminal pane by DocId, set by MainForm (task 7f389704). It closes the
@@ -87,7 +117,8 @@ namespace MultiTerminal.MCPServer.Services
             string initialPrompt,
             string spawnerName,
             string spawnerDocId = null,
-            string requestedModel = null)
+            string requestedModel = null,
+            string helperWorktreePath = null)
         {
             if (OnSpawnRequested == null)
             {
@@ -117,8 +148,31 @@ namespace MultiTerminal.MCPServer.Services
 
             try
             {
-                var result = await OnSpawnRequested(agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel);
+                var result = await OnSpawnRequested(agentName, agentType, workingDir, initialPrompt, spawnerName, spawnerDocId, requestedModel, helperWorktreePath);
                 return result;
+            }
+            catch (Exception ex)
+            {
+                return (false, null, $"Spawn failed: {ex.Message}", null);
+            }
+        }
+
+        /// <summary>
+        /// Starts a terminal for the Owner's phone. Called ONLY by the phone gateway's <c>/api/spawn</c>
+        /// (ticket 00166111); see <see cref="OnPhoneSpawnRequested"/>.
+        /// </summary>
+        public async Task<(bool success, string docId, string error, string terminalName)> SpawnFromPhoneAsync(
+            string agentName, string workingDir, string spawnerName)
+        {
+            if (OnPhoneSpawnRequested == null)
+                return (false, null, "Spawn callback not registered. MainForm not initialized.", null);
+            if (string.IsNullOrWhiteSpace(agentName))
+                return (false, null, "Agent name is required", null);
+
+            try
+            {
+                // Trimmed for the same reason as SpawnTeammateAsync (task c28e6177).
+                return await OnPhoneSpawnRequested(agentName.Trim(), workingDir, spawnerName);
             }
             catch (Exception ex)
             {

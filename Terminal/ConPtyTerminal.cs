@@ -94,7 +94,7 @@ namespace MultiTerminal.Terminal
         /// <param name="taskWorktreePath">Per-task worktree path resolved from the active task (sets MULTITERMINAL_TASK_WORKTREE env var). Empty when no task worktree is in play.</param>
         /// <param name="launchNonce">Per-launch proof-of-origin nonce (sets MULTITERMINAL_LAUNCH_NONCE env var). The child echoes it back through register_terminal so the broker/MainForm can verify a placeholder adoption comes from the terminal MT actually launched, not a foreign process that leaked the docId (task fd3437e6).</param>
         /// <param name="claudeProfile">The Claude Code config profile this launch runs under (sets or removes CLAUDE_CONFIG_DIR; ticket c8ee0eec). Null means the Default profile. Already resolved by the caller with <see cref="Services.ClaudeProfileResolver"/>.</param>
-        public void Start(int cols, int rows, string shellPath = null, string workingDirectory = null, string docId = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null, Models.ClaudeProfile claudeProfile = null)
+        public void Start(int cols, int rows, string shellPath = null, string workingDirectory = null, string docId = null, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null, Models.ClaudeProfile claudeProfile = null, TerminalLaunchKind launchKind = TerminalLaunchKind.Normal)
         {
             if (_isRunning)
                 throw new InvalidOperationException("Terminal is already running");
@@ -126,7 +126,7 @@ namespace MultiTerminal.Terminal
                 CreatePseudoConsole(cols, rows);
 
                 // Start the shell process
-                StartProcess(shellPath, workingDirectory, docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, launchNonce, claudeProfile);
+                StartProcess(shellPath, workingDirectory, docId, terminalName, autoRunCommand, spawnerName, projectId, isTeamLead, gatewayProfile, taskWorktreePath, launchNonce, claudeProfile, launchKind);
 
                 // Close the pipe ends that belong to the pseudo console.
                 // CreatePseudoConsole() duplicates these handles internally, so our
@@ -304,8 +304,8 @@ namespace MultiTerminal.Terminal
         /// title labels the same role. One resolver, two renderings — a private copy here would let the
         /// tab say PM for a terminal this method never gave the role to.</para>
         /// </summary>
-        internal static string BuildProjectPmEnvAssignment(string projectId, string spawnerName) =>
-            TerminalRoles.IsProjectManager(projectId, spawnerName)
+        internal static string BuildProjectPmEnvAssignment(string projectId, string spawnerName, TerminalLaunchKind launchKind = TerminalLaunchKind.Normal) =>
+            TerminalRoles.IsProjectManager(projectId, spawnerName, launchKind)
                 ? ProjectPmSetAssignment
                 : ProjectPmClearAssignment;
 
@@ -494,7 +494,7 @@ namespace MultiTerminal.Terminal
                     @"(\$env:MULTITERMINAL_LAUNCH_NONCE = ')[^']*(')",
                     "$1***REDACTED***$2");
 
-        private void StartProcess(string shellPath, string workingDirectory, string docId, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null, Models.ClaudeProfile claudeProfile = null)
+        private void StartProcess(string shellPath, string workingDirectory, string docId, string terminalName = null, string autoRunCommand = null, string spawnerName = null, string projectId = null, bool isTeamLead = false, string gatewayProfile = null, string taskWorktreePath = null, string launchNonce = null, Models.ClaudeProfile claudeProfile = null, TerminalLaunchKind launchKind = TerminalLaunchKind.Normal)
         {
             DebugLogService?.Info("ConPtyTerminal", $"StartProcess ===== START =====");
             DebugLogService?.Trace("ConPtyTerminal", $"shellPath: '{shellPath}'");
@@ -631,7 +631,7 @@ namespace MultiTerminal.Terminal
                 DebugLogService?.Trace("ConPtyTerminal", "Clearing inherited MULTITERMINAL_TEAM_LEAD");
             }
 
-            string projectPmAssignment = BuildProjectPmEnvAssignment(projectId, spawnerName);
+            string projectPmAssignment = BuildProjectPmEnvAssignment(projectId, spawnerName, launchKind);
             envSetup += projectPmAssignment;
             DebugLogService?.Trace("ConPtyTerminal", projectPmAssignment == ProjectPmSetAssignment
                 ? "Setting MULTITERMINAL_PROJECT_PM = 'true'"

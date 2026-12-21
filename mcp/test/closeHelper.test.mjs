@@ -58,11 +58,31 @@ test("close_helper POSTs the close endpoint with the nonce read from the environ
   assert.match(body, /"X-MultiTerminal-Launch-Nonce": closerNonce/);
 });
 
-test("close_helper takes only terminalName, so a nonce or docId can never arrive as an argument", () => {
+test("close_helper takes no identity argument, so a nonce or docId can never arrive as one", () => {
+  // Task 7d977b9f added graceful and timeoutSec; the list is still closed, so an identity field cannot creep in.
   const def = defBlock("close_helper");
   const props = def.slice(def.indexOf("properties: {"));
   const names = [...props.matchAll(/^\s{12}(\w+): \{/gm)].map((m) => m[1]);
-  assert.deepEqual(names, ["terminalName"]);
+  assert.deepEqual(names, ["terminalName", "graceful", "timeoutSec"]);
+});
+
+test("a graceful close_helper forwards graceful/timeoutSec and waits longer than the server does", () => {
+  // Task 7d977b9f. The server may wait up to timeoutSec; with the default 15s HTTP timeout the tool would
+  // report a failure for a close that then went ahead.
+  const body = code(handlerBlock("close_helper"));
+  assert.match(body, /graceful,\s*timeoutSec: graceful \? waitSec : null/);
+  assert.match(body, /graceful \? \(waitSec \+ 15\) \* 1000 : API_TIMEOUT_MS/);
+  for (const outcome of ["acknowledged", "turn_ended", "timed_out", "not_connected", "notice_failed", "disconnected"]) {
+    assert.ok(body.includes(`${outcome}:`), `result must word the ${outcome} outcome`);
+  }
+});
+
+test("ready_to_close proves the helper's pane with its own nonce and takes no arguments", () => {
+  const body = code(handlerBlock("ready_to_close"));
+  assert.match(body, /const nonce = process\.env\.MULTITERMINAL_LAUNCH_NONCE;/);
+  assert.match(body, /"\/api\/spawn\/terminal\/ready-to-close", "POST", null, API_TIMEOUT_MS, \{ "X-MultiTerminal-Launch-Nonce": nonce \}/);
+  const def = defBlock("ready_to_close");
+  assert.match(def, /properties: \{\}/, "no arguments: an argument could name another helper");
 });
 
 test("spawn_helper sends its pane's nonce, so the server can record which pane spawned the helper", () => {
