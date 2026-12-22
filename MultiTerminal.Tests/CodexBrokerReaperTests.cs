@@ -767,6 +767,9 @@ namespace MultiTerminal.Tests
             psi.ArgumentList.Add("127.0.0.1");
             var p = Process.Start(psi);
             _holders.Add(p);
+            // Start returns before the child has opened its working directory; its first output line
+            // comes after. Without this wait the folder could still be deleted as if nothing held it.
+            p.StandardOutput.ReadLine();
             return p;
         }
 
