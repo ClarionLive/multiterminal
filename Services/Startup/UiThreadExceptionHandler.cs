@@ -18,6 +18,8 @@ namespace MultiTerminal.Services.Startup
     /// shutting down nothing is shown: layout, session and settings are already saved, and the shutdown
     /// failsafe ends the process. At any other time the same WinForms dialog appears as before (Quit still
     /// quits), but one that cannot open is recorded instead of ending MT.</para>
+    /// <para>Not covered: a second exception while the dialog is open (WinForms drops it before calling any
+    /// subscriber), and an exception on a background thread, which still ends the process.</para>
     /// </remarks>
     internal sealed class UiThreadExceptionHandler
     {
@@ -28,7 +30,6 @@ namespace MultiTerminal.Services.Startup
         private readonly Func<Exception, DialogResult> _showDialog;
         private readonly Action _quit;
         private volatile bool _shuttingDown;
-        private bool _dialogOpen; // UI thread only
 
         internal UiThreadExceptionHandler(
             Action<string, Exception> record, Func<Exception, DialogResult> showDialog, Action quit)
@@ -53,8 +54,8 @@ namespace MultiTerminal.Services.Startup
         }
 
         /// <summary>
-        /// From here on errors are only recorded. Call once everything worth saving is saved and the
-        /// shutdown failsafe is running, so an error earlier in closing is still shown.
+        /// From here on errors are only recorded. Call once everything worth saving is saved, right before
+        /// the shutdown failsafe starts, so an error earlier in closing is still shown.
         /// </summary>
         public static void BeginShutdown() => _installed?.MarkShuttingDown();
 
@@ -69,11 +70,9 @@ namespace MultiTerminal.Services.Startup
         {
             _record(_shuttingDown ? Source + " (while closing)" : Source, exception);
 
-            // One dialog at a time: its own message loop can deliver the next exception. That one is recorded.
-            if (_shuttingDown || _dialogOpen) return;
+            if (_shuttingDown) return;
 
             DialogResult answer;
-            _dialogOpen = true;
             try
             {
                 answer = _showDialog(exception);
@@ -84,10 +83,6 @@ namespace MultiTerminal.Services.Startup
             {
                 _record(Source + " (the error window could not be shown)", dialogFailure);
                 return;
-            }
-            finally
-            {
-                _dialogOpen = false;
             }
 
             if (answer == DialogResult.Abort) _quit();

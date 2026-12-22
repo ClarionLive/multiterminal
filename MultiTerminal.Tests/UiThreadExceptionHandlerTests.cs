@@ -74,22 +74,6 @@ namespace MultiTerminal.Tests
         }
 
         [Fact]
-        public void An_error_while_the_dialog_is_open_is_recorded_without_a_second_dialog()
-        {
-            UiThreadExceptionHandler handler = null;
-            handler = Create(_ =>
-            {
-                if (_log.Count < 10) handler.Handle(new InvalidOperationException("nested"));
-                return DialogResult.Cancel;
-            });
-
-            handler.Handle(new InvalidOperationException("first"));
-
-            Assert.Equal(
-                new[] { "Application.ThreadException: first", "dialog", "Application.ThreadException: nested" }, _log);
-        }
-
-        [Fact]
         public void An_exception_from_a_window_message_reaches_the_handler_and_the_loop_goes_on()
         {
             Exception escaped = null;

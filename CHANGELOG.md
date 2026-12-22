@@ -42,8 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **MT no longer sometimes crashes while closing.** When something failed as the
-  windows were being closed, MT tried to show an error window that could no
+- **A window that fails while MT closes no longer crashes MT.** When something
+  failed as the windows were being closed, MT tried to show an error window that could no
   longer open, and that ended it with a crash. Such an error is now only written
   to the crash log. The first error behind any error window is written there too;
   before, it was not recorded anywhere.
