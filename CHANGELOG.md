@@ -42,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **MT no longer sometimes crashes while closing.** When something failed as the
+  windows were being closed, MT tried to show an error window that could no
+  longer open, and that ended it with a crash. Such an error is now only written
+  to the crash log. The first error behind any error window is written there too;
+  before, it was not recorded anywhere.
 - **Text MT types into a pane no longer crawls when the pane is in a background
   tab.** MT typed one character per browser timer, and Chromium throttles timers
   in hidden pages to about one a minute, so a helper's post-clear prompt could

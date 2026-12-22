@@ -23,8 +23,9 @@ namespace MultiTerminal.Services.Startup
     /// <para>The report is written synchronously with plain file I/O, not through
     /// <see cref="DebugLogService"/>, whose writer is a background queue the dying process may never
     /// drain. Writing never throws: a logger that crashes inside a crash handler hides the original.</para>
-    /// <para>It changes no behaviour. <c>Application.ThreadException</c> (UI-thread exceptions) keeps its
-    /// default dialog; unobserved task exceptions are only logged, as the runtime already ignores them.</para>
+    /// <para>It changes no behaviour: unobserved task exceptions are only logged, as the runtime already
+    /// ignores them. UI-thread exceptions are <see cref="UiThreadExceptionHandler"/>'s, which writes to the
+    /// same file.</para>
     /// </remarks>
     internal static class UnhandledExceptionLogger
     {
@@ -42,7 +43,8 @@ namespace MultiTerminal.Services.Startup
                 Record("TaskScheduler.UnobservedTaskException", e.Exception, isTerminating: false);
         }
 
-        private static void Record(string source, Exception? exception, bool isTerminating)
+        /// <summary>Writes one report to today's crash log. Never throws.</summary>
+        internal static void Record(string source, Exception? exception, bool isTerminating)
         {
             var thread = Thread.CurrentThread;
             DateTime now = DateTime.Now; // one reading, so the report's time and its file's date agree

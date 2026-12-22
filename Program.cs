@@ -81,6 +81,10 @@ namespace MultiTerminal
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
+            // An error in a UI event handler is recorded before its dialog, and never opens one while MT is
+            // closing (task c0cc6b59: that dialog failing to open is what crashed MT on exit).
+            UiThreadExceptionHandler.Install();
+
             // Push WorktreeMode setting into the process env var BEFORE anything reads
             // WorktreeConfig.IsEnabled (it resolves once, on first static access — first
             // touch is MessageBroker construction inside MainForm). Externally-set env
