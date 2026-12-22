@@ -10098,6 +10098,9 @@ namespace MultiTerminal
             // --- Fast shutdown: fire-and-forget blocking waits, kill without waiting ---
             // The Environment.Exit failsafe at the end ensures we never hang.
 
+            // Everything is saved; from here a control that throws while it is torn down is only recorded.
+            Services.Startup.UiThreadExceptionHandler.BeginShutdown();
+
             // Start the failsafe timer FIRST — everything below is best-effort cleanup.
             _ = Task.Run(async () =>
             {
