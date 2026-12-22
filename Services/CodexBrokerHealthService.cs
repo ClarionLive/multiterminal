@@ -234,6 +234,40 @@ namespace MultiTerminal.Services
         }
 
         /// <summary>
+        /// Clears the plugin's <c>broker.json</c> (and its session dir) for a worktree whose
+        /// broker <see cref="CodexBrokerReaper"/> has just stopped, so the file no longer names
+        /// the dead pid — the plugin's SessionEnd hook taskkills that pid unchecked, and it could
+        /// by then belong to an unrelated process. Must run while the folder still exists.
+        ///
+        /// <para>The plugin keys its state by the git root it resolved from the broker's cwd,
+        /// which for an MT worktree is the worktree folder itself. A janitor orphan has lost its
+        /// <c>.git</c> link, so <see cref="ResolveWorkspaceRoot"/> would walk up to the main
+        /// checkout and name the wrong state dir; whenever the walk leaves the folder, the folder
+        /// is used as the root. The fresh-file guard is bypassed (the broker is known dead), but
+        /// a broker.json whose pipe still answers is left alone as always.</para>
+        /// </summary>
+        internal static CleanupResult ClearBrokerStateFor(string worktreePath)
+        {
+            var result = new CleanupResult();
+            if (string.IsNullOrWhiteSpace(worktreePath))
+                return result;
+
+            string folder = TryCanonicalize(worktreePath).TrimEnd('\\', '/');
+            string resolved = ResolveWorkspaceRoot(folder);
+            string workspaceRoot = string.Equals(TryCanonicalize(resolved).TrimEnd('\\', '/'), folder, StringComparison.OrdinalIgnoreCase)
+                ? resolved
+                : folder;
+
+            foreach (string stateDir in ResolveStateDirCandidates(workspaceRoot))
+                CleanStaleBrokerInDir(stateDir, result, bypassFreshGuard: true);
+
+            if (result.DidAnything)
+                Debug.WriteLine($"[CodexBrokerHealthService] Cleared {result.CleanedFiles.Count} broker.json file(s) + {result.CleanedDirs.Count} session dir(s) for stopped broker in {workspaceRoot}");
+
+            return result;
+        }
+
+        /// <summary>
         /// Sweeps EVERY workspace's <c>broker.json</c> in both candidate state roots.
         /// Used by the manual "Reset Codex broker" Settings button as a force-reset:
         /// the user doesn't have to know which workspaces have stale state. Healthy
