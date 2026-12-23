@@ -118,7 +118,7 @@ namespace MultiTerminal
         private void ChooseVoice(TerminalDocument chosenIn, string agent, string voice)
         {
             _settings.SetSpeechVoiceFor(agent, voice);
-            foreach (var doc in _gridManager.GetTerminalDocuments().Where(d => string.Equals(d.OriginalAgentName, agent, StringComparison.OrdinalIgnoreCase)))
+            foreach (var doc in _gridManager.GetAllTerminalDocuments().Where(d => string.Equals(d.OriginalAgentName, agent, StringComparison.OrdinalIgnoreCase)))
                 ShowPaneVoice(doc);
 
             if (!_speechModel.IsPresent) return; // the voice file comes from Settings; the choice is kept meanwhile
@@ -129,7 +129,7 @@ namespace MultiTerminal
         private void OnSpeechFailed(string docId, string problem)
         {
             _debugLogService?.Warning("SpokenReplies", problem);
-            PostUi(() => _gridManager?.GetTerminalDocuments().FirstOrDefault(d => string.Equals(d.DocId, docId, StringComparison.Ordinal))?.TurnSpeakerOff(problem));
+            PostUi(() => _gridManager?.GetAllTerminalDocuments().FirstOrDefault(d => string.Equals(d.DocId, docId, StringComparison.Ordinal))?.TurnSpeakerOff(problem));
         }
 
         /// <summary>The top bar's "is speaking" label: go to that terminal.</summary>
@@ -139,7 +139,7 @@ namespace MultiTerminal
         }
 
         private TerminalDocument FindPane(string docId) =>
-            docId == null ? null : _gridManager?.GetTerminalDocuments().FirstOrDefault(d => string.Equals(d.DocId, docId, StringComparison.Ordinal));
+            docId == null ? null : _gridManager?.GetAllTerminalDocuments().FirstOrDefault(d => string.Equals(d.DocId, docId, StringComparison.Ordinal));
 
         /// <summary>The top bar says who is speaking, and that pane's speaker pulses, while its reply is heard.</summary>
         private void ShowSpeaking(string docId, bool speaking)
@@ -163,7 +163,7 @@ namespace MultiTerminal
         }
 
         private TerminalDocument FindSpeakingPane(string docId) =>
-            _gridManager?.GetTerminalDocuments().FirstOrDefault(d => d.SpeaksReplies && string.Equals(d.DocId, docId, StringComparison.Ordinal));
+            _gridManager?.GetAllTerminalDocuments().FirstOrDefault(d => d.SpeaksReplies && string.Equals(d.DocId, docId, StringComparison.Ordinal));
 
         private void SpeakReply(string docId, IReadOnlyList<string> sentences)
         {
