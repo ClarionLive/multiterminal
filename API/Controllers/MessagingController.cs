@@ -147,13 +147,22 @@ namespace MultiTerminal.API.Controllers
         }
 
         /// <summary>
-        /// List all registered terminals
+        /// List all registered terminals. By default the response is the bare array it has always
+        /// been. With <c>?includeRemote=true</c> it is <c>{ terminals, remote, unreachable }</c>:
+        /// <c>terminals</c> is that same array, <c>remote</c> lists terminals on paired machines as
+        /// <c>{ name: "X@Machine", terminal, machine, remote: true }</c> (GH #108), and
+        /// <c>unreachable</c> names paired machines that did not answer within 2 s. Opt-in so no
+        /// existing caller of the array sees a different shape.
         /// </summary>
         [HttpGet("terminals")]
-        public IActionResult ListTerminals()
+        public async Task<IActionResult> ListTerminals([FromQuery] bool includeRemote = false)
         {
             var terminals = _broker.GetTerminals();
-            return Ok(terminals);
+            if (!includeRemote)
+                return Ok(terminals);
+
+            var listing = await _broker.GetRemoteTerminalsAsync(TimeSpan.FromSeconds(2));
+            return Ok(new { terminals, remote = listing.Remote, unreachable = listing.Unreachable });
         }
 
         /// <summary>

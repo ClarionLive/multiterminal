@@ -25,6 +25,11 @@ namespace MultiTerminal.API.Gateway
             "/health",
             "/api/notifications/runtime",
             "/sw.js",
+
+            // GH #108: paired machines have no phone session. Each request is authenticated by its
+            // HMAC signature, timestamp and nonce instead (GatewayPeerEndpoints). Exact paths only.
+            MultiTerminal.Services.PeerSigning.MessagePath,
+            MultiTerminal.Services.PeerSigning.TerminalsPath,
         };
 
         public SessionAuthMiddleware(RequestDelegate next)
@@ -69,7 +74,8 @@ namespace MultiTerminal.API.Gateway
             await _next(context);
         }
 
-        private static bool IsPublicPath(string path)
+        /// <summary>True when <paramref name="path"/> needs no session. Internal for tests.</summary>
+        internal static bool IsPublicPath(string path)
         {
             return PublicPaths.Contains(path) || path == "/login";
         }

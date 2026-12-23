@@ -355,6 +355,9 @@ namespace MultiTerminal.API.Gateway
                     _app.MapMultiRemotePushEndpoints();
                     _app.MapMultiRemoteNotificationEndpoints();
 
+                    // GH #108 — signed messages and terminal listing from paired machines.
+                    _app.MapMultiRemotePeerEndpoints();
+
                     // fa1101db R4 — wake the phone with a web-push the moment the Cloudflare Worker
                     // confirms a permission-relay request was stored. PermissionRelayService raises
                     // PermissionRelayPushRequested on the SHARED broker (from the :5050 OR the gateway

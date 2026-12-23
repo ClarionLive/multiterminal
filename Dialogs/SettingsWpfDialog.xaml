@@ -1349,6 +1349,103 @@
 
                             </StackPanel>
                         </Grid>
+
+                        <!-- GH #108: paired machines (cross-machine messages). Applied on OK like the rest of the tab. -->
+                        <GroupBox Header="Paired machines (cross-machine messages)"
+                                  Style="{StaticResource DarkGroupBox}"
+                                  Margin="0,0,0,10">
+                            <StackPanel Margin="8,12,8,8">
+                                <TextBlock Text="Agents can message terminals on another MultiTerminal you pair with here, as Name@Machine. Each machine must reach the other's gateway (for example through tailscale serve). Messages arrive as agent messages and never count as your approval. Off by default."
+                                           Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
+                                           TextWrapping="Wrap" Margin="0,0,0,10"/>
+
+                                <CheckBox x:Name="PM_EnabledCheck"
+                                          Content="Enable cross-machine messages"
+                                          Foreground="#E0E0E0" FontFamily="Segoe UI" FontSize="13"
+                                          VerticalContentAlignment="Center"
+                                          Margin="0,0,0,10"/>
+
+                                <TextBlock Text="This machine's name (letters, digits, - and _; up to 32)"
+                                           Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
+                                           FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                <TextBox x:Name="PM_MachineNameText"
+                                         Style="{StaticResource DarkTextBox}"
+                                         Height="28" Width="260" HorizontalAlignment="Left"
+                                         Margin="0,0,0,10"/>
+
+                                <DataGrid x:Name="PM_PeersGrid"
+                                          Style="{StaticResource DarkDataGrid}"
+                                          Height="110"
+                                          Margin="0,0,0,8"
+                                          SelectionMode="Single">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="Machine" Binding="{Binding Name}" Width="160" IsReadOnly="True"/>
+                                        <DataGridTextColumn Header="Address" Binding="{Binding BaseUrl}" Width="*" IsReadOnly="True"/>
+                                        <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="120" IsReadOnly="True"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                    <Button x:Name="PM_RemoveButton"
+                                            Content="Remove"
+                                            Style="{StaticResource SmallActionButton}"
+                                            Width="80" Height="26"
+                                            Margin="0,0,6,0"
+                                            Click="PM_RemoveButton_Click"/>
+                                    <Button x:Name="PM_TestButton"
+                                            Content="Test"
+                                            Style="{StaticResource SmallActionButton}"
+                                            Width="80" Height="26"
+                                            Click="PM_TestButton_Click"/>
+                                </StackPanel>
+
+                                <TextBlock Text="Add a paired machine"
+                                           Foreground="#E0E0E0" FontFamily="Segoe UI" FontSize="12"
+                                           FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="160"/>
+                                        <ColumnDefinition Width="8"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="Machine name" Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11" Margin="0,0,0,4"/>
+                                        <TextBox x:Name="PM_NewNameText" Style="{StaticResource DarkTextBox}" Height="28"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="Address of its gateway (https://host.tailnet.ts.net)" Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11" Margin="0,0,0,4"/>
+                                        <TextBox x:Name="PM_NewAddressText" Style="{StaticResource DarkTextBox}" Height="28"/>
+                                    </StackPanel>
+                                </Grid>
+                                <TextBlock Text="Shared secret: Generate one here and paste it into the other machine, or paste the one it generated"
+                                           Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11" Margin="0,0,0,4"/>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="PM_NewSecretText" Grid.Column="0" Style="{StaticResource DarkTextBox}" Height="28" FontFamily="Consolas"/>
+                                    <Button x:Name="PM_GenerateButton" Grid.Column="1" Content="Generate"
+                                            Style="{StaticResource SmallActionButton}" Width="80" Height="28" Margin="6,0,0,0"
+                                            Click="PM_GenerateButton_Click"/>
+                                    <Button x:Name="PM_CopySecretButton" Grid.Column="2" Content="Copy"
+                                            Style="{StaticResource SmallActionButton}" Width="64" Height="28" Margin="6,0,0,0"
+                                            Click="PM_CopySecretButton_Click"/>
+                                    <Button x:Name="PM_AddButton" Grid.Column="3" Content="Add"
+                                            Style="{StaticResource SmallActionButton}" Width="64" Height="28" Margin="6,0,0,0"
+                                            Click="PM_AddButton_Click"/>
+                                </Grid>
+
+                                <Border Background="#252526" BorderBrush="#3E3E42" BorderThickness="1" CornerRadius="3" MinHeight="32">
+                                    <TextBlock x:Name="PM_StatusText"
+                                               Text="Changes here are saved when you click OK."
+                                               Foreground="#A0A0A0" FontFamily="Segoe UI" FontSize="11"
+                                               TextWrapping="Wrap" Margin="8,6,8,6"/>
+                                </Border>
+                            </StackPanel>
+                        </GroupBox>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>

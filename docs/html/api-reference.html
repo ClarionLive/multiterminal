@@ -248,8 +248,18 @@
     "lastActiveAt": "2026-03-05T10:30:00Z"
   }
 ]</code></pre>
+  <p>With <code>?includeRemote=true</code> the response is an object instead: <code>terminals</code> is the array above,
+  <code>remote</code> lists terminals on paired machines (cross-machine messages, when turned on), and
+  <code>unreachable</code> names paired machines that did not answer within 2 seconds. Without the parameter the
+  response is the bare array, as before.</p>
+  <pre><code>{
+  "terminals": [ ... ],
+  "remote": [ { "name": "Bob@LAPTOP", "terminal": "Bob", "machine": "LAPTOP", "remote": true } ],
+  "unreachable": [ "DESKTOP-2" ]
+}</code></pre>
   <h4>curl</h4>
-  <pre><code>curl http://localhost:5050/api/messaging/terminals</code></pre>
+  <pre><code>curl http://localhost:5050/api/messaging/terminals
+curl "http://localhost:5050/api/messaging/terminals?includeRemote=true"</code></pre>
 
   <div class="endpoint-block">
     <span class="method post">POST</span> <code>/api/messaging/disconnect</code>

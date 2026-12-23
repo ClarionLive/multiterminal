@@ -60,6 +60,15 @@ namespace MultiTerminal.Dialogs
         private string _mcOrigVapidSubject = "";
         private string _mcOrigRelayBaseUrl = "";
 
+        // -------- Paired machines (GH #108), on the Multi-Connect tab --------
+        // Edited in the dialog and written on OK, like every other field here. A row's NewSecret is
+        // set only when it was added or re-keyed this session; a stored secret is never loaded.
+        private PeerPairingService _pmPairing;
+        private readonly ObservableCollection<PairedMachineRow> _pmRows = new ObservableCollection<PairedMachineRow>();
+        private readonly HashSet<string> _pmRemoved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private bool _pmOrigEnabled;
+        private string _pmOrigMachineName = "";
+
         // -------- Claude Profiles tab state (ticket c8ee0eec, GitHub #21) --------
         private readonly ObservableCollection<ClaudeProfileRow> _claudeProfileRows = new ObservableCollection<ClaudeProfileRow>();
         private List<ClaudeProfile> _claudeProfilesStored = new List<ClaudeProfile>();
@@ -1094,10 +1103,205 @@ namespace MultiTerminal.Dialogs
                 _mcRelayApiKeyDirty = false;
 
                 UpdatePhoneUrl();
+                LoadPairedMachines();
             }
             finally
             {
                 _mcLoading = false;
+            }
+        }
+
+        private void LoadPairedMachines()
+        {
+            _pmPairing = new PeerPairingService(_settings);
+            _pmOrigEnabled = _pmPairing.IsEnabled;
+            PM_EnabledCheck.IsChecked = _pmOrigEnabled;
+            _pmOrigMachineName = _pmPairing.MachineName;
+            PM_MachineNameText.Text = _pmOrigMachineName;
+
+            _pmRows.Clear();
+            _pmRemoved.Clear();
+            foreach (var peer in _pmPairing.GetPeers())
+            {
+                _pmRows.Add(new PairedMachineRow
+                {
+                    Name = peer.Name,
+                    BaseUrl = peer.BaseUrl,
+                    Status = _pmPairing.HasSecret(peer.Name) ? "saved" : "no secret",
+                });
+            }
+            PM_PeersGrid.ItemsSource = _pmRows;
+        }
+
+        private string ValidatePairedMachines()
+        {
+            string machine = PM_MachineNameText.Text?.Trim();
+            if (!string.IsNullOrEmpty(machine) && !PeerPairingService.IsValidName(machine))
+                return "This machine's name must be 1 to 32 letters, digits, '-' or '_'.";
+            return null;
+        }
+
+        private void SavePairedMachines()
+        {
+            if (_pmPairing == null)
+                return;
+
+            bool enabled = PM_EnabledCheck.IsChecked == true;
+            if (enabled != _pmOrigEnabled)
+                _pmPairing.SetEnabled(enabled);
+
+            string machine = PM_MachineNameText.Text?.Trim() ?? "";
+            if (!string.Equals(machine, _pmOrigMachineName, StringComparison.Ordinal))
+                _pmPairing.SetMachineName(machine); // blank → back to the default
+
+            foreach (var name in _pmRemoved)
+                _pmPairing.RemovePeer(name);
+
+            foreach (var row in _pmRows.Where(r => r.Changed))
+                _pmPairing.SavePeer(row.Name, row.BaseUrl, row.NewSecret);
+        }
+
+        private void PM_GenerateButton_Click(object sender, RoutedEventArgs e)
+        {
+            PM_NewSecretText.Text = PeerPairingService.GenerateSecret();
+            PM_StatusText.Text = "New secret generated. Copy it to the other machine's Paired machines entry for this machine.";
+        }
+
+        private void PM_CopySecretButton_Click(object sender, RoutedEventArgs e)
+        {
+            string secret = PM_NewSecretText.Text?.Trim();
+            if (string.IsNullOrEmpty(secret))
+            {
+                PM_StatusText.Text = "Nothing to copy: generate or paste a secret first.";
+                return;
+            }
+            try
+            {
+                Clipboard.SetText(secret);
+                PM_StatusText.Text = "Secret copied to the clipboard.";
+            }
+            catch (Exception ex)
+            {
+                PM_StatusText.Text = "Copy failed: " + ex.Message;
+            }
+        }
+
+        private void PM_AddButton_Click(object sender, RoutedEventArgs e)
+        {
+            string name = PM_NewNameText.Text?.Trim();
+            string url = PeerPairingService.NormalizeBaseUrl(PM_NewAddressText.Text);
+            string secret = PM_NewSecretText.Text?.Trim();
+
+            if (!PeerPairingService.IsValidName(name))
+            {
+                PM_StatusText.Text = "Machine name must be 1 to 32 letters, digits, '-' or '_'.";
+                return;
+            }
+            if (url == null)
+            {
+                PM_StatusText.Text = "Address must be an absolute http or https URL, with no query or fragment.";
+                return;
+            }
+
+            var existing = _pmRows.FirstOrDefault(r => string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase));
+            bool needsSecret = existing == null;
+            if (!string.IsNullOrEmpty(secret) && !PeerPairingService.IsValidSecret(secret))
+            {
+                PM_StatusText.Text = $"The secret must be base64 of at least {PeerPairingService.SecretLength} bytes. Use Generate, or paste the one the other machine generated.";
+                return;
+            }
+            if (needsSecret && string.IsNullOrEmpty(secret))
+            {
+                PM_StatusText.Text = "A new paired machine needs a secret: Generate one, or paste the other machine's.";
+                return;
+            }
+
+            _pmRemoved.Remove(name);
+            if (existing != null)
+            {
+                int index = _pmRows.IndexOf(existing);
+                _pmRows[index] = new PairedMachineRow
+                {
+                    Name = existing.Name,
+                    BaseUrl = url,
+                    NewSecret = string.IsNullOrEmpty(secret) ? existing.NewSecret : secret,
+                    Changed = true,
+                    Status = "updated (unsaved)",
+                };
+                PM_StatusText.Text = $"Updated {existing.Name}. Saved when you click OK.";
+            }
+            else
+            {
+                _pmRows.Add(new PairedMachineRow { Name = name, BaseUrl = url, NewSecret = secret, Changed = true, Status = "new (unsaved)" });
+                PM_StatusText.Text = $"Added {name}. Saved when you click OK. The other machine needs this machine paired with the same secret.";
+            }
+
+            PM_NewNameText.Text = "";
+            PM_NewAddressText.Text = "";
+            PM_NewSecretText.Text = "";
+        }
+
+        private void PM_RemoveButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (PM_PeersGrid.SelectedItem is not PairedMachineRow row)
+            {
+                PM_StatusText.Text = "Select a paired machine to remove.";
+                return;
+            }
+            _pmRows.Remove(row);
+            _pmRemoved.Add(row.Name);
+            PM_StatusText.Text = $"Removed {row.Name}. Saved when you click OK.";
+        }
+
+        private async void PM_TestButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (PM_PeersGrid.SelectedItem is not PairedMachineRow row)
+            {
+                PM_StatusText.Text = "Select a paired machine to test.";
+                return;
+            }
+
+            byte[] secret = null;
+            if (!string.IsNullOrEmpty(row.NewSecret))
+                secret = Convert.FromBase64String(row.NewSecret);
+            else if (_pmPairing != null)
+                secret = _pmPairing.GetSecret(row.Name);
+            if (secret == null)
+            {
+                PM_StatusText.Text = $"No secret stored for {row.Name}. Add it again with its secret.";
+                return;
+            }
+
+            string me = PM_MachineNameText.Text?.Trim();
+            if (!PeerPairingService.IsValidName(me))
+                me = _pmPairing?.MachineName ?? PeerPairingService.DefaultMachineName();
+
+            PM_TestButton.IsEnabled = false;
+            PM_StatusText.Text = $"Testing {row.Name}…";
+            try
+            {
+                var outcome = await new PeerClient()
+                    .GetTerminalsAsync(new PeerRecord { Name = row.Name, BaseUrl = row.BaseUrl }, secret, me, TimeSpan.FromSeconds(5))
+                    .ConfigureAwait(true);
+                if (outcome.Ok)
+                {
+                    row.Status = $"ok ({outcome.Names.Count})";
+                    PM_StatusText.Text = $"{row.Name} answered: {outcome.Names.Count} terminal(s). It knows this machine as {me}.";
+                }
+                else
+                {
+                    row.Status = "failed";
+                    PM_StatusText.Text = $"Test failed: {outcome.Error}";
+                }
+            }
+            catch (Exception ex)
+            {
+                row.Status = "failed";
+                PM_StatusText.Text = "Test failed: " + ex.Message;
+            }
+            finally
+            {
+                PM_TestButton.IsEnabled = true;
             }
         }
 
@@ -1137,6 +1341,9 @@ namespace MultiTerminal.Dialogs
 
             if (SecretBoxRules.ShouldWrite(_mcRelayApiKeyDirty, MC_RelayApiKeyBox.Password, SecretPlaceholder))
                 _settings.SetMultiConnectRelayApiKey(MC_RelayApiKeyBox.Password); // relay ApiKey read per-forward, not restart-required
+
+            // Paired machines are read per request by the gateway and the broker: no restart needed.
+            SavePairedMachines();
         }
 
         /// <summary>Writes a trimmed text field only when it differs from its loaded value (blank → setter clears).</summary>
@@ -1178,7 +1385,7 @@ namespace MultiTerminal.Dialogs
             if (!string.IsNullOrWhiteSpace(relay) && !IsAbsoluteHttpUrl(relay))
                 return "Relay BaseUrl must be an absolute http(s) URL.";
 
-            return null;
+            return ValidatePairedMachines();
         }
 
         private static bool IsValidPort(string raw) =>
@@ -1380,6 +1587,39 @@ namespace MultiTerminal.Dialogs
     // =====================================================================
     // One editable row of the Claude Profiles tab
     // =====================================================================
+
+    /// <summary>
+    /// A row in the Multi-Connect tab's Paired machines list (GH #108). View state only; the stored
+    /// record is <see cref="PeerRecord"/>. <see cref="NewSecret"/> holds a secret entered this session
+    /// and is never bound to any column.
+    /// </summary>
+    public sealed class PairedMachineRow : INotifyPropertyChanged
+    {
+        private string _status = "";
+
+        public event PropertyChangedEventHandler PropertyChanged;
+
+        public string Name { get; init; } = "";
+
+        public string BaseUrl { get; init; } = "";
+
+        /// <summary>Base64 secret entered this session, or null to keep the stored one.</summary>
+        internal string NewSecret { get; init; }
+
+        /// <summary>Added or edited this session, so OK must write it.</summary>
+        internal bool Changed { get; init; }
+
+        public string Status
+        {
+            get => _status;
+            set
+            {
+                if (string.Equals(_status, value, StringComparison.Ordinal)) return;
+                _status = value ?? "";
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Status)));
+            }
+        }
+    }
 
     /// <summary>
     /// A row in the Settings dialog's Claude Profiles tab. Public because WPF data binding only reads
