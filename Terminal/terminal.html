@@ -198,11 +198,17 @@
                 // links addon below. xterm's own handler for them opens a blank window and sets its address
                 // afterwards, so the host only ever sees about:blank and refuses it. Keep its question,
                 // because the visible text can differ from the address, then send the address to the host.
+                // The site comes first and on its own: https://github.com@evil.example/ goes to
+                // evil.example, and a long address can push the real site out of view.
                 linkHandler: {
                     activate: (event, uri) => {
                         if (event) event.preventDefault();
-                        if (confirm('Open this link in your browser?\n\n' + uri)) {
-                            sendToHost({ type: 'openLink', url: uri });
+                        let link;
+                        try { link = new URL(uri); } catch (e) { return; }
+                        if (link.protocol !== 'http:' && link.protocol !== 'https:') return;
+                        const shown = link.href.length > 300 ? link.href.slice(0, 300) + '...' : link.href;
+                        if (confirm('Open this link in your browser?\n\nSite: ' + link.host + '\n\n' + shown)) {
+                            sendToHost({ type: 'openLink', url: link.href });
                         }
                     }
                 }

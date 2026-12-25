@@ -85,7 +85,7 @@ function boot(confirmAnswer) {
     clearTimeout: () => {},
     performance: { now: () => 1000 },
     console,
-    btoa, atob, TextEncoder, TextDecoder, Uint8Array, Math, Date,
+    URL, btoa, atob, TextEncoder, TextDecoder, Uint8Array, Math, Date,
   };
   vm.createContext(context);
   vm.runInContext(scripts[0], context, { filename: 'terminal.html' });
@@ -119,6 +119,33 @@ test('Cancel on a marked link opens nothing', () => {
   assert.equal(page.asked.length, 1);
   assert.deepEqual(page.links(), []);
   assert.equal(page.windowsOpened(), 0);
+});
+
+test('the question names the real site first, however the address is dressed up', () => {
+  const cases = [
+    ['https://github.com@evil.example/login', 'evil.example'],
+    ['https://github.com-' + 'a'.repeat(5000) + '@evil.example/', 'evil.example'],
+    ['https://g\u0456thub.com/x', 'xn--gthub-n2e.com'], // Cyrillic i
+    ['https://example.com/\u202Egpj.exe', 'example.com'], // right-to-left override
+  ];
+  for (const [address, site] of cases) {
+    const page = boot(true);
+    page.options.linkHandler.activate(click(), address, {});
+    const question = page.asked[0];
+    assert.equal(question.split('\n').find((l) => l.startsWith('Site: ')), 'Site: ' + site);
+    assert.ok(question.length < 500, 'a long address must be cut short');
+    assert.match(question, /^[\n\x20-\x7e]*$/, 'look-alike and direction-changing characters must not be shown raw');
+    assert.equal(new URL(page.links()[0].url).host, site, 'the address opened must be the site shown');
+  }
+});
+
+test('a marked link that is not a web address asks nothing and opens nothing', () => {
+  for (const address of ['file:///C:/Windows/System32/calc.exe', 'javascript:alert(1)', 'not an address', '']) {
+    const page = boot(true);
+    page.options.linkHandler.activate(click(), address, {});
+    assert.equal(page.asked.length, 0, address);
+    assert.deepEqual(page.links(), []);
+  }
 });
 
 test('an address found in plain text is sent to the host without a question', () => {
