@@ -193,7 +193,25 @@
                 scrollback: 10000,
                 convertEol: false,
                 letterSpacing: -1,
-                lineHeight: 1
+                lineHeight: 1,
+                // Links the program marks itself (OSC 8, as Claude Code does) do not go through the web
+                // links addon below. xterm's own handler for them opens a blank window and sets its address
+                // afterwards, so the host only ever sees about:blank and refuses it. Keep its question,
+                // because the visible text can differ from the address, then send the address to the host.
+                // The site comes first and on its own: https://github.com@evil.example/ goes to
+                // evil.example, and a long address can push the real site out of view.
+                linkHandler: {
+                    activate: (event, uri) => {
+                        if (event) event.preventDefault();
+                        let link;
+                        try { link = new URL(uri); } catch (e) { return; }
+                        if (link.protocol !== 'http:' && link.protocol !== 'https:') return;
+                        const shown = link.href.length > 300 ? link.href.slice(0, 300) + '...' : link.href;
+                        if (confirm('Open this link in your browser?\n\nSite: ' + link.host + '\n\n' + shown)) {
+                            sendToHost({ type: 'openLink', url: link.href });
+                        }
+                    }
+                }
             };
             const windowsPty = readWindowsPty();
             if (windowsPty) options.windowsPty = windowsPty;
